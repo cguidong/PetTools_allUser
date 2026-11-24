@@ -68,9 +68,10 @@ internal static class WindowBackdropCapture
     private static IntPtr desktopHostHwnd = IntPtr.Zero;
     private static DateTime lastDesktopHostCheck = DateTime.MinValue;
 
-    private static IntPtr GetDesktopHostHandle()
+    internal static IntPtr GetDesktopHostHandle()
     {
-        if (desktopHostHwnd != IntPtr.Zero && IsWindow(desktopHostHwnd) && IsWindowVisible(desktopHostHwnd))
+        if (desktopHostHwnd != IntPtr.Zero && IsWindow(desktopHostHwnd) && IsWindowVisible(desktopHostHwnd) &&
+            FindWindowEx(desktopHostHwnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero)
             return desktopHostHwnd;
 
         if (DateTime.UtcNow - lastDesktopHostCheck < TimeSpan.FromSeconds(2))
@@ -272,7 +273,7 @@ internal static class WindowBackdropCapture
     internal static ulong GetLayoutStamp(IntPtr excludedHandle, int x, int y, int width, int height)
         => GetLayoutStamp(excludedHandle, x, y, width, height, out _);
 
-    static ulong GetLayoutStamp(IntPtr excludedHandle, int x, int y, int width, int height, out ulong order)
+    internal static ulong GetLayoutStamp(IntPtr excludedHandle, int x, int y, int width, int height, out ulong order)
     {
         ulong stamp = 14695981039346656037UL;
         ulong stack = stamp;
@@ -286,7 +287,16 @@ internal static class WindowBackdropCapture
             // Reject off-target windows with the cheap screen rect before asking DWM;
             // the extended-frame query is a synchronous cross-process call.
             if (!GetWindowRect(window, out Rect native) || !Intersect(target, native, out Rect _)) return true;
-            if (IsDesktopWindow(window) || IsCloaked(window) || !GetWindowVisualBounds(window, out Rect bounds) || !Intersect(target, bounds, out Rect overlap)) return true;
+            if (IsDesktopWindow(window))
+            {
+                // During Show Desktop (Win+D), Windows raises the desktop host (WorkerW/Progman
+                // owning SHELLDLL_DefView) above windows that stay unminimized (e.g. apps with
+                // open modal dialogs such as SSMS). Stop here so windows behind the desktop
+                // are neither hashed nor sampled.
+                if (!IsCloaked(window) && IsDesktopShellHost(window)) return false;
+                return true;
+            }
+            if (IsCloaked(window) || !GetWindowVisualBounds(window, out Rect bounds) || !Intersect(target, bounds, out Rect overlap)) return true;
             Mix(window.ToInt64());
             unchecked { stack = (stack ^ (ulong)window.ToInt64()) * 1099511628211UL; }
             Mix(bounds.Left); Mix(bounds.Top); Mix(bounds.Right); Mix(bounds.Bottom);
@@ -315,15 +325,19 @@ internal static class WindowBackdropCapture
 
     // On Windows 10, do not ask Chromium to repaint while its GPU capture is unavailable.
     // The previous complete scene is retained until a compositor frame is ready.
+    // Windows 10 (19041-19045) WGC forces a yellow capture border; only use WGC on Win11+ where IsBorderRequired=false exists.
+    internal static readonly bool AllowBorderlessWgc = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
+
     internal static bool AvoidBrowserPrintFallback(string className, bool windows11OrNewer) =>
-        !windows11OrNewer && className.StartsWith("Chrome_WidgetWin_", StringComparison.Ordinal);
+        className is "ControlCenterWindow" or "Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow" or "Shell_InputSwitchTopLevelWindow";
 
     // Diagnostic: the window/reason that kept the last frame incomplete.
     internal static string? LastPendingReason;
 
     internal static Frame CaptureAt(IntPtr excludedHandle, int targetX, int targetY, int width, int height,
         byte[]? reusableOutput = null, byte[]? sliceBuffer = null, bool preservePendingScene = true,
-        bool avoidBlockingSources = false, bool allowPendingFill = false)
+        bool avoidBlockingSources = false, bool allowPendingFill = false,
+        ulong? precomputedLayoutStamp = null, ulong? precomputedSceneOrder = null)
     {
         // Capture underlying windows individually so the widget can remain visible
         // to remote desktop and screenshots without sampling itself.
@@ -337,20 +351,32 @@ internal static class WindowBackdropCapture
             if (ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled)
             {
                 byte[]? pixels = null;
+                bool liveUpdates = false;
                 lock (ScreenCaptureExperiment.RemoteGate)
                 {
                     if (ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.AffinityReady)
                         return Failed("实验采样无法排除挂件，已停止采样。", width, height, captured);
                     if (ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled)
-                        pixels = ScreenCaptureExperiment.Capture(targetX, targetY, width, height, reusableOutput);
+                        pixels = ScreenCaptureExperiment.Capture(targetX, targetY, width, height, out liveUpdates, reusableOutput);
                 }
                 if (pixels != null)
                     return new Frame { Width = width, Height = height, PixelsBGRA = pixels,
                         CapturedWindows = 1, ScreenX = targetX, ScreenY = targetY,
-                        LayoutStamp = GetLayoutStamp(excludedHandle, targetX, targetY, width, height) };
+                        LiveUpdates = liveUpdates,
+                        LayoutStamp = precomputedLayoutStamp ?? 0 };
             }
             var target = new Rect(targetX, targetY, checked(targetX + width), checked(targetY + height));
-            ulong sceneLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out ulong sceneOrder);
+            ulong sceneOrder;
+            ulong sceneLayout;
+            if (precomputedLayoutStamp.HasValue && precomputedSceneOrder.HasValue)
+            {
+                sceneLayout = precomputedLayoutStamp.Value;
+                sceneOrder = precomputedSceneOrder.Value;
+            }
+            else
+            {
+                sceneLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out sceneOrder);
+            }
             var uncovered = new List<Rect> { target };
             var sourceWindows = new List<IntPtr>();
             int liveSources = 0;
@@ -387,7 +413,18 @@ internal static class WindowBackdropCapture
                 // Cheap native rect rejects most windows; only on-target ones pay
                 // the DWM extended-frame round trip.
                 if (!GetWindowRect(window, out Rect nativeHit) || !Intersect(target, nativeHit, out Rect _)) return true;
-                if (!IsWindowAvailable(window) || IsDesktopWindow(window)) return true;
+                if (!IsWindowAvailable(window)) return true;
+                if (IsDesktopWindow(window))
+                {
+                    // Stop once we reach the visible desktop shell host so windows tucked behind
+                    // the desktop by Show Desktop (e.g. SSMS with a modal Connect dialog) never bleed through.
+                    if (IsDesktopShellHost(window))
+                    {
+                        desktopHostHwnd = window;
+                        return false;
+                    }
+                    return true;
+                }
                 if (!GetWindowVisualBounds(window, out Rect bounds)) return true;
 
                 // Check if bounds intersects any piece in uncovered
@@ -408,7 +445,7 @@ internal static class WindowBackdropCapture
                 bool blackOverlay = false;
                 // GPU child surfaces need compositor capture even when their top-level
                 // HWND has ordinary styles. Keep the shell overflow's existing mask.
-                if (!IsTrayOverflowWindow(window) && CompositorWindowCapture.TryGetFrame(window, target.Left, target.Top,
+                if (AllowBorderlessWgc && !IsTrayOverflowWindow(window) && CompositorWindowCapture.TryGetFrame(window, target.Left, target.Top,
                     width, height, out var frame) && frame != null)
                 {
                     using var frameLease = frame;
@@ -432,9 +469,9 @@ internal static class WindowBackdropCapture
                             frameBounds.Left + frame.PixelLeft + frame.PixelWidth, frameBounds.Top + frame.PixelTop + frame.PixelHeight);
                         if (Intersect(target, fullBounds, out Rect needed))
                         {
-                            // Recrop before the 96px read-ahead is exhausted, while this frame
+                            // Recrop well before the 256px read-ahead is exhausted, while this frame
                             // can still be displayed. Ignore edges already at the window limit.
-                            const int lookAhead = 48;
+                            const int lookAhead = 128;
                             if (needed.Left - lookAhead < frameBounds.Left && fullBounds.Left < frameBounds.Left ||
                                 needed.Top - lookAhead < frameBounds.Top && fullBounds.Top < frameBounds.Top ||
                                 needed.Right + lookAhead > frameBounds.Right && fullBounds.Right > frameBounds.Right ||
@@ -486,11 +523,21 @@ internal static class WindowBackdropCapture
                 // Keep a still-valid scene during GPU warm-up; otherwise fill from lower layers. PrintWindow
                 // can synchronously stall the source app's UI (notably Qt windows).
                 if (blackOverlay && (requiresAlpha || avoidBlockingSources)) return true;
-                if (!blackOverlay && !IsTrayOverflowWindow(window) && CompositorWindowCapture.IsStarting(window))
+                if (AllowBorderlessWgc && !blackOverlay && !IsTrayOverflowWindow(window) && CompositorWindowCapture.IsStarting(window))
                 {
                     MarkPending("starting", window);
-                    if (allowPendingFill) return true;
-                    return !preservePendingScene;
+                    // After the brief 150ms warm-up grace window on a stationary frame, let ordinary opaque
+                    // windows (such as Windows Remote Desktop / VMware / ToDesk) fall through to PrintWindow
+                    // instead of skipping them and exposing the stale window underneath.
+                    if (allowPendingFill && !avoidBlockingSources && !requiresAlpha)
+                    {
+                        // Fall through to AvoidBrowserPrintFallback / CaptureWindowSlice below.
+                    }
+                    else
+                    {
+                        if (allowPendingFill) return true;
+                        return !preservePendingScene;
+                    }
                 }
                 // PrintWindow sends paint requests into the source browser. On Windows 10
                 // keep the last valid glass scene instead of repeatedly repainting Chromium.
@@ -505,10 +552,20 @@ internal static class WindowBackdropCapture
                 // Only ordinary opaque windows may use it while compositor capture warms up.
                 if (requiresAlpha)
                 {
-                    // An unavailable GPU source is not uncovered desktop wallpaper.
-                    MarkPending("alpha", window);
-                    if (allowPendingFill) return true;
-                    return !preservePendingScene;
+                    if (!AllowBorderlessWgc)
+                    {
+                        bool noRedirection = (exStyle & 0x00200000 /* WS_EX_NOREDIRECTIONBITMAP */) != 0 ||
+                            windowClass.ToString() == "WinUIDesktopWin32WindowClass";
+                        if (noRedirection) return true; // Skip immediately with 0ms stall (no WGC on Win10)
+                        // ConsoleWindowClass / ordinary WS_EX_LAYERED windows can use cached PrintWindow slice
+                    }
+                    else
+                    {
+                        // An unavailable GPU source is not uncovered desktop wallpaper.
+                        MarkPending("alpha", window);
+                        if (allowPendingFill) return true;
+                        return !preservePendingScene;
+                    }
                 }
 
                 var trayCoverage = IsTrayOverflowWindow(window) ? new List<Rect>() : null;
@@ -524,13 +581,14 @@ internal static class WindowBackdropCapture
                     // PrintWindow is synchronous and can stall the source app (notably
                     // Qt) while it is moving behind the widget. Hold the previous
                     // complete scene instead of repainting a moving source.
-                    if (avoidBlockingSources)
+                    if (avoidBlockingSources && AllowBorderlessWgc)
                     {
                         MarkPending("blocking", window);
                         if (allowPendingFill) return true;
                         return !preservePendingScene;
                     }
-                    byte[]? slice = CaptureWindowSlice(window, bounds, target, sliceBuffer, trayCoverage, windowCoverage);
+                    byte[]? slice = CaptureWindowSlice(window, bounds, target, sliceBuffer, trayCoverage, windowCoverage,
+                        minimumRefreshMilliseconds: avoidBlockingSources ? 500 : 100);
                     // PrintWindow supplies BGR pixels, but its alpha byte is undefined.
                     if (slice != null && Intersect(target, nativeHit, out var screenCrop) &&
                         IsBlackCapture(slice, width, new Rect(screenCrop.Left - target.Left, screenCrop.Top - target.Top,
@@ -701,10 +759,13 @@ internal static class WindowBackdropCapture
 
             for (int index = 3; index < output.Length; index += 4) output[index] = 255;
 
-            // Reject a composite assembled across a source move or Z-order change.
-            ulong latestLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out ulong latestOrder);
-            if (sceneOrder != latestOrder || (!avoidBlockingSources && sceneLayout != latestLayout))
-                return new Frame { Error = "背景窗口位置已变化。", PendingRegion = true };
+            // Skip the redundant third EnumWindows+DWM pass during active drag/motion or when WGC snapshots covered all layers.
+            if (!avoidBlockingSources && (pendingRegion || captured != liveSources))
+            {
+                ulong latestLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out ulong latestOrder);
+                if (sceneOrder != latestOrder || sceneLayout != latestLayout)
+                    return new Frame { Error = "背景窗口位置已变化。", PendingRegion = true };
+            }
 
             // Card and text-region analysis is performed by DesktopGlassSource on the capture worker.
             return new Frame
@@ -732,7 +793,7 @@ internal static class WindowBackdropCapture
         return matched;
     }
 
-    private static bool TryGetCompositorBounds(IntPtr window, int width, int height, out Rect bounds)
+    internal static bool TryGetCompositorBounds(IntPtr window, int width, int height, out Rect bounds)
     {
         if (GetWindowVisualBounds(window, out bounds) && bounds.Right - bounds.Left == width && bounds.Bottom - bounds.Top == height)
             return true;
@@ -835,7 +896,7 @@ internal static class WindowBackdropCapture
     private static Frame Failed(string message, int width, int height, int count) =>
         new Frame { Width = width, Height = height, CapturedWindows = count, Error = message };
 
-    private static bool IsDesktopWindow(IntPtr hWnd)
+    internal static bool IsDesktopWindow(IntPtr hWnd)
     {
         var sb = new StringBuilder(64);
         if (GetClassName(hWnd, sb, sb.Capacity) > 0)
@@ -847,7 +908,10 @@ internal static class WindowBackdropCapture
         return false;
     }
 
-    private static bool IsTrayOverflowWindow(IntPtr window)
+    internal static bool IsDesktopShellHost(IntPtr hWnd) =>
+        FindWindowEx(hWnd, IntPtr.Zero, "SHELLDLL_DefView", null) != IntPtr.Zero;
+
+    internal static bool IsTrayOverflowWindow(IntPtr window)
     {
         var name = new StringBuilder(64);
         return GetClassName(window, name, name.Capacity) > 0 &&
@@ -898,7 +962,7 @@ internal static class WindowBackdropCapture
         }
     }
 
-    private static bool GetWindowVisualBounds(IntPtr window, out Rect bounds)
+    internal static bool GetWindowVisualBounds(IntPtr window, out Rect bounds)
     {
         if (DwmGetWindowAttribute(window, 9 /* DWMWA_EXTENDED_FRAME_BOUNDS */, out bounds, Marshal.SizeOf<Rect>()) == 0)
         {
@@ -929,7 +993,48 @@ internal static class WindowBackdropCapture
     private static bool refreshingSnapshot;
     private const int SnapshotPixelBudget = 12_000_000;
 
-    private static bool IsSunloginWindow(IntPtr window)
+    internal static bool HasActiveRemoteControlSession()
+    {
+        // 1. Windows Remote Desktop (RDP) session
+        if (GetSystemMetrics(0x1000 /* SM_REMOTESESSION */) != 0) return true;
+        // 2. Visible Sunlogin (向日葵) or ToDesk remote-control floating widget/bar
+        bool found = false;
+        var cls = new StringBuilder(64);
+        var title = new StringBuilder(64);
+        EnumWindows((hWnd, _) =>
+        {
+            if (!IsWindowVisible(hWnd) || IsIconic(hWnd)) return true;
+            if (!GetWindowRect(hWnd, out Rect r) || r.Right - r.Left < 16 || r.Bottom - r.Top < 16) return true;
+            cls.Clear();
+            if (GetClassName(hWnd, cls, cls.Capacity) > 0)
+            {
+                string c = cls.ToString();
+                if (c.StartsWith("ORAY_", StringComparison.OrdinalIgnoreCase) ||
+                    ((c.Equals("FlutterMultiWindow", StringComparison.Ordinal) ||
+                      c.Equals("FLUTTER_RUNNER_WIN32_WINDOW", StringComparison.Ordinal)) && IsSunloginWindow(hWnd)))
+                {
+                    found = true;
+                    return false;
+                }
+            }
+            title.Clear();
+            if (GetWindowText(hWnd, title, title.Capacity) > 0)
+            {
+                string t = title.ToString();
+                if (t.Contains("向日葵远程", StringComparison.Ordinal) ||
+                    t.Contains("正在被远控", StringComparison.Ordinal) ||
+                    t.Contains("ToDesk", StringComparison.OrdinalIgnoreCase))
+                {
+                    found = true;
+                    return false;
+                }
+            }
+            return true;
+        }, IntPtr.Zero);
+        return found;
+    }
+
+    internal static bool IsSunloginWindow(IntPtr window)
     {
         if (GetWindowThreadProcessId(window, out uint pid) == 0 || pid == 0) return false;
         try
@@ -978,7 +1083,7 @@ internal static class WindowBackdropCapture
         int width = target.Right - target.Left, height = target.Bottom - target.Top;
         // Observe the shell without asking Explorer to repaint an entire monitor.
         // Retain the compatibility snapshot only as a bounded fallback.
-        if (CompositorWindowCapture.TryGetFrame(window, target.Left, target.Top, width, height, out var frame) && frame != null)
+        if (AllowBorderlessWgc && CompositorWindowCapture.TryGetFrame(window, target.Left, target.Top, width, height, out var frame) && frame != null)
         {
             using var lease = frame;
             if (TryGetCompositorBounds(window, frame.Width, frame.Height, out var origin))
@@ -1309,14 +1414,14 @@ internal static class WindowBackdropCapture
         }
     }
 
-    private static bool Intersect(Rect left, Rect right, out Rect result)
+    internal static bool Intersect(Rect left, Rect right, out Rect result)
     {
         result = new Rect(Math.Max(left.Left, right.Left), Math.Max(left.Top, right.Top),
             Math.Min(left.Right, right.Right), Math.Min(left.Bottom, right.Bottom));
         return result.Right > result.Left && result.Bottom > result.Top;
     }
 
-    private static void Subtract(Rect source, Rect cover, List<Rect> destination)
+    internal static void Subtract(Rect source, Rect cover, List<Rect> destination)
     {
         if (!Intersect(source, cover, out Rect hit)) { destination.Add(source); return; }
         if (source.Top < hit.Top) destination.Add(new Rect(source.Left, source.Top, source.Right, hit.Top));
@@ -1325,7 +1430,7 @@ internal static class WindowBackdropCapture
         if (hit.Right < source.Right) destination.Add(new Rect(hit.Right, hit.Top, source.Right, hit.Bottom));
     }
 
-    [StructLayout(LayoutKind.Sequential)] private struct Rect
+    [StructLayout(LayoutKind.Sequential)] internal struct Rect
     {
         internal int Left, Top, Right, Bottom;
         internal Rect(int left, int top, int right, int bottom) { Left = left; Top = top; Right = right; Bottom = bottom; }

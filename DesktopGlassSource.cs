@@ -33,7 +33,10 @@ internal sealed class DesktopGlassSource : IDisposable
     int motionX, motionY, motionDirectionX, motionDirectionY;
     int displayedWidth, displayedHeight;
     IntPtr renderWindowHandle;
-    byte[]? spareScenePixels, sceneScratchPixels;
+    byte[]? spareScenePixels, sceneScratchPixels, stationaryUploadBuffer;
+    long lastSourceAvailabilityCheck, lastUnavailableCheckAt, fastDragHoldUntil;
+    bool fastDragLatched;
+    uint cachedDpi = 96;
     internal Action? BeforeRender;
     internal Func<bool>? NeedsAnimation;
     bool rendering;
@@ -87,12 +90,27 @@ internal sealed class DesktopGlassSource : IDisposable
     const int MovingLayoutProbeInterval = 32;
     const int LayoutBurstMilliseconds = 180;
     const int CaptureMargin = 256;
-    const int CaptureInterval = 100;
+    const int CaptureInterval = 50;
+    const int LiveIdleInterval = 250;
+    const int BackgroundMotionHoldMs = 360;
+    const int StateChangeMotionHoldMs = 650;
+    const int IdleLayoutProbeInterval = 450;
     // Motion sampling follows the monitor's refresh rate; slower displays keep a
     // 17ms floor so the worker is never asked for more than the compositor shows.
     int motionInterval = 16;
-    const int MovingCaptureMargin = 64;
-    const int FastDragSpeed = 1400, FastMovingCaptureMargin = 128;
+    const int MovingCaptureMargin = 160;
+    const int FastDragSpeed = 1400, FastMovingCaptureMargin = 240;
+    const int Win10DxgiMovingMargin = 192, Win10DxgiFastMargin = 256;
+    bool win10HighResTimerActive;
+
+    void SyncWin10TimerPrecision(bool wantHighRes)
+    {
+        if (!ScreenCaptureExperiment.Enabled) return;
+        if (wantHighRes == win10HighResTimerActive) return;
+        win10HighResTimerActive = wantHighRes;
+        if (wantHighRes) timeBeginPeriod(1);
+        else timeEndPeriod(1);
+    }
     // A window moving under the stationary widget is latency-sensitive; sample
     // at the display cadence for a short burst instead of the idle 100 ms cadence.
     int BackgroundMotionInterval => motionInterval;
@@ -102,25 +120,61 @@ internal sealed class DesktopGlassSource : IDisposable
     int windowMotionDirty;
     Win32Rect motionBounds;
     WinEventProc? windowEventProc;
-    readonly IntPtr[] windowEventHooks = new IntPtr[4];
+    readonly IntPtr[] windowEventHooks = new IntPtr[5];
     // High-resolution monotonic time without requesting a global timer period.
     static long MotionClock => (long)(Stopwatch.GetTimestamp() * (1000.0 / Stopwatch.Frequency));
 
-    // Keep motion sampling on the display cadence instead of a fixed 60 Hz cap.
-    static int DisplayRefreshInterval()
+    static bool PixelsEqualFast(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
-        IntPtr dc = GetDC(IntPtr.Zero);
+        if (a.Length != b.Length) return false;
+        int len = a.Length;
+        if (len >= 96)
+        {
+            int step = (len / 24) & ~3;
+            if (step >= 4)
+            {
+                for (int i = 0; i <= len - 4; i += step)
+                    if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3]) return false;
+            }
+        }
+        return a.SequenceEqual(b);
+    }
+
+    // Query the actual monitor hosting this window so 1-200+ Hz multi-monitor setups match their native cadence.
+    int DisplayRefreshInterval()
+    {
+        int hz = 0;
         try
         {
-            int hz = dc == IntPtr.Zero ? 0 : GetDeviceCaps(dc, 116 /* VREFRESH */);
-            if (hz < 30 || hz > 500) hz = 60;
-            // Floor keeps 60/99/120/144/165 Hz all on their own frame cadence.
-            return Math.Clamp((int)Math.Floor(1000.0 / hz), 5, 17);
+            IntPtr mon = MonitorFromWindow(handle, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if (mon != IntPtr.Zero)
+            {
+                var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+                if (GetMonitorInfoW(mon, ref info) && !string.IsNullOrEmpty(info.DeviceName))
+                {
+                    var dm = new DevMode { Size = (short)Marshal.SizeOf<DevMode>() };
+                    if (EnumDisplaySettingsW(info.DeviceName, -1 /* ENUM_CURRENT_SETTINGS */, ref dm) && dm.DisplayFrequency >= 1)
+                        hz = dm.DisplayFrequency;
+                }
+            }
         }
-        finally
+        catch { }
+        if (hz < 1 || hz > 500)
         {
-            if (dc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, dc);
+            IntPtr dc = GetDC(IntPtr.Zero);
+            try { hz = dc == IntPtr.Zero ? 60 : GetDeviceCaps(dc, 116 /* VREFRESH */); }
+            finally { if (dc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, dc); }
         }
+        if (hz < 1 || hz > 500) hz = 60;
+        // Supports 1-240 Hz cleanly: 200Hz->5ms, 165Hz->6ms, 144Hz->6ms, 120Hz->8ms, 60Hz->16ms, <=30Hz->33ms.
+        return Math.Clamp((int)Math.Floor(1000.0 / hz), 4, 33);
+    }
+
+    void RefreshDisplayMetrics()
+    {
+        motionInterval = DisplayRefreshInterval();
+        uint dpi = GetDpiForWindow(handle);
+        if (dpi >= 96) cachedDpi = dpi;
     }
     internal string? LastError { get; private set; }
     internal Action? FrameUpdated;
@@ -176,6 +230,7 @@ internal sealed class DesktopGlassSource : IDisposable
     {
         if (paused) return;
         paused = true;
+        SyncWin10TimerPrecision(false);
         timer.Stop();
         RestRendering();
         CompositorWindowCapture.ReleaseAll();
@@ -195,6 +250,8 @@ internal sealed class DesktopGlassSource : IDisposable
         handle = WinRT.Interop.WindowNative.GetWindowHandle(window);
         this.surface = surface;
         // The opt-in experiment excludes the widget from screen capture. Normal runs remain visible.
+        if (ScreenCaptureExperiment.IsWin10 && !ScreenCaptureExperiment.ForceTest)
+            ScreenCaptureExperiment.Win10RemoteVisible = WindowBackdropCapture.HasActiveRemoteControlSession();
         if (ScreenCaptureExperiment.Enabled)
         {
             ScreenCaptureExperiment.AffinityReady = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) &&
@@ -218,22 +275,56 @@ internal sealed class DesktopGlassSource : IDisposable
         if (card.IsLoaded) Start();
     }
 
-    internal void UpdateRemoteBackdrop()
+    static readonly string[] RemoteOverlayClasses = { "ORAY_FLUTTER_VIEW_CONTAINER" };
+
+    internal void UpdateRemoteBackdrop(bool triggerCapture = true)
     {
-        if (ScreenCaptureExperiment.Enabled || disposed || !IsActive || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ||
-            Environment.TickCount64 < nextOverlayCheck) return;
-        nextOverlayCheck = Environment.TickCount64 + 600;
+        if (disposed || !IsActive || Environment.TickCount64 < nextOverlayCheck) return;
+        // On Windows 10: automatically switch to borderless visible mode while Sunlogin/ToDesk/RDP is active,
+        // and switch back to ultra-fast GPU DXGI when remote control disconnects.
+        if (ScreenCaptureExperiment.IsWin10 && !ScreenCaptureExperiment.ForceTest)
+        {
+            nextOverlayCheck = Environment.TickCount64 + 600;
+            bool remoteNow = WindowBackdropCapture.HasActiveRemoteControlSession();
+            if (remoteNow == ScreenCaptureExperiment.Win10RemoteVisible) return;
+            lock (ScreenCaptureExperiment.RemoteGate)
+            {
+                if (remoteNow)
+                {
+                    SetWindowDisplayAffinity(handle, 0);
+                    ScreenCaptureExperiment.Win10RemoteVisible = true;
+                    ScreenCaptureExperiment.AffinityReady = false;
+                    SyncWin10TimerPrecision(false);
+                }
+                else
+                {
+                    if (!SetWindowDisplayAffinity(handle, 0x11)) return;
+                    ScreenCaptureExperiment.Win10RemoteVisible = false;
+                    ScreenCaptureExperiment.AffinityReady = true;
+                }
+            }
+            try { App.RecordEvent("win10-remote-visible=" + remoteNow); } catch { }
+            hasCapturedSceneStamp = false;
+            if (triggerCapture && !inFlight) Capture();
+            return;
+        }
+        if (ScreenCaptureExperiment.Enabled || !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+        nextOverlayCheck = Environment.TickCount64 + 250;
         if (!GetWindowRect(handle, out var w)) return;
         bool active = false;
-        IntPtr overlay = IntPtr.Zero;
-        while ((overlay = FindWindowEx(IntPtr.Zero, overlay, "ORAY_FLUTTER_VIEW_CONTAINER", null)) != IntPtr.Zero)
+        foreach (string cls in RemoteOverlayClasses)
         {
-            if (!WindowBackdropCapture.IsWindowAvailable(overlay) || !GetWindowRect(overlay, out var r)) continue;
-            if (r.Left < w.Right && w.Left < r.Right && r.Top < w.Bottom && w.Top < r.Bottom)
+            IntPtr overlay = IntPtr.Zero;
+            while ((overlay = FindWindowEx(IntPtr.Zero, overlay, cls, null)) != IntPtr.Zero)
             {
-                active = true;
-                break;
+                if (!WindowBackdropCapture.IsWindowAvailable(overlay) || !GetWindowRect(overlay, out var r)) continue;
+                if (r.Left < w.Right && w.Left < r.Right && r.Top < w.Bottom && w.Top < r.Bottom)
+                {
+                    active = true;
+                    break;
+                }
             }
+            if (active) break;
         }
         if (active == ScreenCaptureExperiment.RemoteEnabled) return;
         lock (ScreenCaptureExperiment.RemoteGate)
@@ -241,13 +332,14 @@ internal sealed class DesktopGlassSource : IDisposable
             if (!SetWindowDisplayAffinity(handle, active ? 0x11u : 0u)) return;
             ScreenCaptureExperiment.RemoteEnabled = active;
         }
-        Capture();
+        hasCapturedSceneStamp = false;
+        if (triggerCapture && !inFlight) Capture();
     }
 
     internal void Start()
     {
         if (disposed || IsActive) return;
-        motionInterval = DisplayRefreshInterval();
+        RefreshDisplayMetrics();
         image.Background = sourceBrush;
         surface.Children.Insert(0, image);
         IsActive = true;
@@ -272,17 +364,26 @@ internal sealed class DesktopGlassSource : IDisposable
                 lastRenderingTick = GlassProfile.Timestamp();
             }
             BeforeRender?.Invoke();
-            if (!visualDrag && !preparingWindowMove && !followMovingHost &&
+            bool win10LiveNow = ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive;
+            if (!visualDrag && !preparingWindowMove && !followMovingHost && !win10LiveNow &&
                 MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
             {
                 if (!frozen)
-                    timer.Interval = TimeSpan.FromMilliseconds(atlas?.LiveUpdates == true ? 500 : CaptureInterval);
+                {
+                    int restMs = ScreenCaptureExperiment.Enabled
+                        ? CaptureInterval
+                        : (atlas?.LiveUpdates == true ? LiveIdleInterval : CaptureInterval);
+                    timer.Interval = TimeSpan.FromMilliseconds(restMs);
+                }
                 RestRendering();
                 return;
             }
             // Throttle through Capture; requesting a frame every render (144 Hz)
             // was the main source of fast-drag stutter.
-            if (followMovingHost) Capture();
+            if (followMovingHost || (win10LiveNow && !visualDrag)) Capture();
+            else if (visualDrag && !AtlasCovers(visualBounds.Left, visualBounds.Top,
+                Math.Max(1, visualBounds.Right - visualBounds.Left),
+                Math.Max(1, visualBounds.Bottom - visualBounds.Top))) Capture();
             else UpdateBackgroundMotion();
             if (visualDrag) RenderLatest();
             // A stationary widget that has not published for several seconds is
@@ -327,6 +428,7 @@ internal sealed class DesktopGlassSource : IDisposable
         windowEventHooks[1] = SetWinEventHook(0x16, 0x17, IntPtr.Zero, windowEventProc, 0, 0, 0);
         windowEventHooks[2] = SetWinEventHook(0x8001, 0x8003, IntPtr.Zero, windowEventProc, 0, 0, 0);
         windowEventHooks[3] = SetWinEventHook(0x800B, 0x800B, IntPtr.Zero, windowEventProc, 0, 0, 0);
+        windowEventHooks[4] = SetWinEventHook(0x8017, 0x8018, IntPtr.Zero, windowEventProc, 0, 0, 0);
         if (GlassProfile.Enabled)
             GlassProfile.Event("window-motion-hooks " + Array.FindAll(windowEventHooks, h => h != IntPtr.Zero).Length);
     }
@@ -339,12 +441,17 @@ internal sealed class DesktopGlassSource : IDisposable
 
     void OnWindowEventCore(uint kind, IntPtr window, int objectId, int childId)
     {
+        Volatile.Write(ref nextOverlayCheck, 0);
         if (disposed || frozen || paused || !IsActive || window == IntPtr.Zero || window == handle ||
             objectId != 0 || childId != 0 || !IsWindowVisible(handle) || IsIconic(handle)) return;
         // A hidden/minimized/destroyed source can have invalid or offscreen bounds.
         // Keep its removal event even when it no longer intersects the current card.
         bool knownSource = atlas != null && Array.IndexOf(atlas.SourceWindows, window) >= 0;
-        if (!knownSource)
+        // Foreground transitions (e.g. clicking Show Desktop on the taskbar) can raise the
+        // desktop host above unminimized modal-dialog apps even when the focused taskbar window
+        // does not overlap the widget; always let foreground changes re-check the scene.
+        bool foregroundShift = kind == 3 && (atlas != null && atlas.SourceWindows.Length > 0 || WindowBackdropCapture.IsDesktopWindow(window));
+        if (!knownSource && !foregroundShift)
         {
             if (GetAncestor(window, 2 /* GA_ROOT */) != window || !GetWindowRect(window, out Win32Rect bounds) ||
                 bounds.Right <= motionBounds.Left || bounds.Left >= motionBounds.Right ||
@@ -353,12 +460,14 @@ internal sealed class DesktopGlassSource : IDisposable
         Interlocked.Exchange(ref windowMotionDirty, 1);
         // Start the next sampling pass from the event instead of waiting for the
         // render tick; a moving window is already one frame late when it lands.
-        backgroundMotionUntil = MotionClock + 180;
+        bool stateTransition = kind is 3 or 0x16 or 0x17 or 0x8001 or 0x8002 or 0x8003 or 0x8017 or 0x8018;
+        if (stateTransition) hasCapturedSceneStamp = false;
+        backgroundMotionUntil = MotionClock + (stateTransition ? StateChangeMotionHoldMs : BackgroundMotionHoldMs);
         backgroundLayoutUntil = backgroundMotionUntil;
         WakeRendering();
-        // Several location events may arrive in one display frame. The render
-        // callback consumes the dirty flag even when this kick is coalesced.
-        if (MotionClock - lastPassStart >= motionInterval) KickBackgroundFrame();
+        // Always mark a pending frame so an in-flight pass chains immediately on completion with zero idle gap.
+        Volatile.Write(ref backgroundFrameWanted, 1);
+        if (!inFlight || MotionClock - lastPassStart >= motionInterval) KickBackgroundFrame();
     }
 
     void KickBackgroundFrame()
@@ -384,7 +493,11 @@ internal sealed class DesktopGlassSource : IDisposable
             long revision = CompositorWindowCapture.Revision;
             if (revision == contentRevision) return;
             contentRevision = revision;
-            backgroundMotionUntil = MotionClock + 180;
+            long now = MotionClock;
+            backgroundMotionUntil = now + BackgroundMotionHoldMs;
+            backgroundLayoutUntil = Math.Max(backgroundLayoutUntil, backgroundMotionUntil);
+            Volatile.Write(ref backgroundFrameWanted, 1);
+            WakeRendering();
             RequestFrame();
         })) Volatile.Write(ref contentNotificationQueued, 0);
     }
@@ -394,32 +507,57 @@ internal sealed class DesktopGlassSource : IDisposable
         if (disposed || frozen || paused || !IsActive || visualDrag || preparingWindowMove ||
             !IsWindowVisible(handle) || IsIconic(handle)) return;
         long now = MotionClock;
-        // Content and HWND events wake capture directly. Between events the timer
-        // also captures the current layout, so a separate idle probe is redundant.
-        if (now >= backgroundMotionUntil && atlas != null && !atlas.PendingRegion &&
+        // Even when idle, verify that previously captured source windows are still
+        // visible/unminimized and run a low-frequency layout stamp probe so any missed
+        // minimize/hide/cloak animation never leaves a stale ghost backdrop behind.
+        bool sourceDisappeared = false;
+        var activeSources = atlas?.SourceWindows;
+        if (activeSources != null && activeSources.Length > 0 && now - lastSourceAvailabilityCheck >= 120)
+        {
+            lastSourceAvailabilityCheck = now;
+            foreach (IntPtr src in activeSources)
+            {
+                if (!WindowBackdropCapture.IsWindowAvailable(src))
+                {
+                    sourceDisappeared = true;
+                    break;
+                }
+            }
+        }
+        if (sourceDisappeared)
+        {
+            hasCapturedSceneStamp = false;
+            backgroundMotionUntil = now + BackgroundMotionHoldMs;
+            backgroundLayoutUntil = backgroundMotionUntil;
+            WakeRendering();
+            RequestFrame();
+        }
+        else if (now >= backgroundMotionUntil && atlas != null && !atlas.PendingRegion &&
             Volatile.Read(ref windowMotionDirty) == 0 && CompositorWindowCapture.Revision == contentRevision)
         {
-            int idle = atlas.LiveUpdates ? 500 : CaptureInterval;
+            int idle = ScreenCaptureExperiment.Enabled
+                ? (atlas.LiveUpdates || ScreenCaptureExperiment.IsLiveActive ? motionInterval : CaptureInterval)
+                : (atlas.LiveUpdates ? LiveIdleInterval : CaptureInterval);
             if ((int)timer.Interval.TotalMilliseconds != idle) timer.Interval = TimeSpan.FromMilliseconds(idle);
-            return;
+            if (inFlight || layoutProbeInFlight || now - lastLayoutProbe < IdleLayoutProbeInterval) return;
         }
         if (now - lastRefreshProbe > 2000)
         {
             lastRefreshProbe = now;
-            motionInterval = DisplayRefreshInterval();
+            RefreshDisplayMetrics();
         }
         if (!TryGetRenderBounds(out int x, out int y, out int width, out int height)) return;
         motionBounds = new Win32Rect { Left = x - 48, Top = y - 48, Right = x + width + 48, Bottom = y + height + 48 };
         long nextContent = CompositorWindowCapture.Revision;
         if (Volatile.Read(ref windowMotionDirty) != 0)
         {
-            backgroundMotionUntil = now + 180;
-            backgroundLayoutUntil = now + 180;
+            backgroundMotionUntil = now + BackgroundMotionHoldMs;
+            backgroundLayoutUntil = now + BackgroundMotionHoldMs;
         }
         if (nextContent != contentRevision)
         {
             contentRevision = nextContent;
-            backgroundMotionUntil = now + 180;
+            backgroundMotionUntil = now + BackgroundMotionHoldMs;
         }
         // Publish new content without waiting for a separate layout-probe round trip.
         // RequestFrame has its own single-worker guard and validates the live geometry.
@@ -429,12 +567,17 @@ internal sealed class DesktopGlassSource : IDisposable
                 timer.Interval = TimeSpan.FromMilliseconds(BackgroundMotionInterval);
             if (now - lastPassStart >= motionInterval) RequestFrame();
         }
-        else if ((int)timer.Interval.TotalMilliseconds != CaptureInterval)
-            timer.Interval = TimeSpan.FromMilliseconds(CaptureInterval);
-        int interval = now < backgroundMotionUntil ? MovingLayoutProbeInterval : 50;
+        else
+        {
+            int idleInterval = atlas?.LiveUpdates == true ? LiveIdleInterval : CaptureInterval;
+            if ((int)timer.Interval.TotalMilliseconds != idleInterval)
+                timer.Interval = TimeSpan.FromMilliseconds(idleInterval);
+        }
+        int interval = now < backgroundMotionUntil ? 120 : 50;
         // An active capture already probes and stamps the same scene. Only run
-        // the idle discovery probe when no compositor worker is doing that work.
-        if (inFlight || layoutProbeInFlight || now - lastLayoutProbe < interval) return;
+        // the fallback layout probe when no recent capture just covered it.
+        if (inFlight || layoutProbeInFlight || now - lastLayoutProbe < interval ||
+            (now < backgroundMotionUntil && now - lastCaptureAt < 80)) return;
         lastLayoutProbe = now;
         layoutProbeInFlight = true;
         try
@@ -444,8 +587,9 @@ internal sealed class DesktopGlassSource : IDisposable
             now = MotionClock;
             if (hasLayoutStamp && next != layoutStamp)
             {
-                backgroundMotionUntil = now + 180;
-                backgroundLayoutUntil = now + 180;
+                backgroundMotionUntil = now + BackgroundMotionHoldMs;
+                backgroundLayoutUntil = now + BackgroundMotionHoldMs;
+                WakeRendering();
                 RequestFrame();
             }
             layoutStamp = next;
@@ -487,7 +631,10 @@ internal sealed class DesktopGlassSource : IDisposable
         // OnRendering publishes once after the native window has moved.
         BeginVisualDrag(x, y, width, height, renderImmediately: false);
         // Keep native drag sizing unchanged; sample the live child-window origin.
+        RefreshDisplayMetrics();
+        fastDragLatched = false; fastDragHoldUntil = 0;
         followMovingHost = true;
+        SyncWin10TimerPrecision(true);
         motionX = x; motionY = y; motionDirectionX = motionDirectionY = 0;
         Capture();
     }
@@ -495,7 +642,9 @@ internal sealed class DesktopGlassSource : IDisposable
     internal void EndWindowMove()
     {
         preparingWindowMove = false;
-        spareScenePixels = sceneScratchPixels = null;
+        // Keep moderate-sized scene buffers reusable across drags to avoid repeated LOH allocations and Gen2 GC pauses.
+        if (spareScenePixels != null && spareScenePixels.Length > 8 * 1024 * 1024) spareScenePixels = null;
+        if (sceneScratchPixels != null && sceneScratchPixels.Length > 8 * 1024 * 1024) sceneScratchPixels = null;
         if (followMovingHost) EndVisualDrag();
     }
 
@@ -531,6 +680,7 @@ internal sealed class DesktopGlassSource : IDisposable
         Volatile.Write(ref layoutBurstUntil, 0);
         timer.Interval = TimeSpan.FromMilliseconds(CaptureInterval);
         followMovingHost = false;
+        SyncWin10TimerPrecision(ScreenCaptureExperiment.IsLiveActive);
         displayedX = int.MinValue;
         // Publish a complete normal crop in this UI turn; retain the old image
         // and transform when a new screen region has not arrived yet.
@@ -539,21 +689,9 @@ internal sealed class DesktopGlassSource : IDisposable
 
     // A scene whose source window was minimized/hidden must not stay on screen
     // while a replacement frame is pending; clearing it reveals the live tint.
-    void DropUnavailableScene()
-    {
-        if (atlas == null || WindowBackdropCapture.CanReuseFrame(atlas)) return;
-        atlas = null;
-        uploadedVersion = 0;
-        displayedVersion = -1;
-        sourceBrush.ImageSource = null;
-        atlasBitmap = null;
-        atlasStream?.Dispose(); atlasStream = null;
-        bitmap = null;
-        bitmapStream?.Dispose(); bitmapStream = null;
-        GlassProfile.Event("glass-stale-scene-dropped");
-    }
+    bool HasUnavailableSource() => atlas != null && !WindowBackdropCapture.CanReuseFrame(atlas);
 
-    bool FastDrag => followMovingHost && dragSpeed > FastDragSpeed;
+    bool FastDrag => followMovingHost && fastDragLatched;
 
     void SampleDragSpeed(int x, int y)
     {
@@ -565,6 +703,8 @@ internal sealed class DesktopGlassSource : IDisposable
             double seconds = (now - dragSampleAt) / 1000.0;
             double instant = (Math.Abs(x - dragSampleX) + Math.Abs(y - dragSampleY)) / seconds;
             dragSpeed = dragSpeed * .55 + instant * .45;
+            if (dragSpeed > FastDragSpeed) { fastDragLatched = true; fastDragHoldUntil = now + 450; }
+            else if (fastDragLatched && now >= fastDragHoldUntil && dragSpeed < 850) fastDragLatched = false;
         }
         dragSampleAt = now; dragSampleX = x; dragSampleY = y;
     }
@@ -572,7 +712,16 @@ internal sealed class DesktopGlassSource : IDisposable
     // Motion samples a screen-anchored scene without waiting for the source app.
     internal void Capture()
     {
-        DropUnavailableScene();
+        long nowCheck = MotionClock;
+        if (nowCheck - lastUnavailableCheckAt >= 120)
+        {
+            lastUnavailableCheckAt = nowCheck;
+            if (HasUnavailableSource())
+            {
+                hasCapturedSceneStamp = false;
+                Volatile.Write(ref backgroundFrameWanted, 1);
+            }
+        }
         if (followMovingHost)
         {
             if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return;
@@ -583,7 +732,8 @@ internal sealed class DesktopGlassSource : IDisposable
             if (MotionClock - lastSample >= motionInterval) RequestFrame();
             return;
         }
-        int idleInterval = visualDrag || preparingWindowMove ? motionInterval : CaptureInterval;
+        int idleInterval = visualDrag || preparingWindowMove ||
+            (ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive) ? motionInterval : CaptureInterval;
         if (MotionClock - lastCaptureAt >= idleInterval) RequestFrame();
     }
 
@@ -594,7 +744,8 @@ internal sealed class DesktopGlassSource : IDisposable
         if (inFlight)
         {
             long stuck = MotionClock - captureStartedAt;
-            if (stuck <= StuckCaptureMilliseconds)
+            int stuckLimit = followMovingHost ? 350 : StuckCaptureMilliseconds;
+            if (stuck <= stuckLimit)
             {
                 Volatile.Write(ref backgroundFrameWanted, 1);
                 return;
@@ -609,9 +760,11 @@ internal sealed class DesktopGlassSource : IDisposable
             blockingCooldown = Math.Min(300000, blockingCooldown * 2);
             Volatile.Write(ref backgroundFrameWanted, 0);
             try { App.RecordEvent("glass capture abandoned after " + stuck + "ms"); } catch { }
-            DropUnavailableScene();
+            if (HasUnavailableSource()) hasCapturedSceneStamp = false;
         }
         if (disposed || frozen || paused || !IsActive || !IsWindowVisible(handle) || IsIconic(handle)) return;
+        UpdateRemoteBackdrop(triggerCapture: false);
+        bool droppedUnavailable = HasUnavailableSource();
         Volatile.Write(ref backgroundFrameWanted, 0);
         int pass = ++captureGeneration;
         if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return;
@@ -619,23 +772,44 @@ internal sealed class DesktopGlassSource : IDisposable
         SampleDragSpeed(x, y);
         // A static, complete atlas only needs geometry probing every 32ms. Moving
         // the sampling transform still happens every render, without a worker task.
-        if (!ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.RemoteEnabled && followMovingHost && hasCapturedSceneStamp && atlas != null && !atlas.PendingRegion &&
+        bool usingScreenCapture = ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled;
+        if (usingScreenCapture)
+        {
+            // During active drag on Win10, reuse the uploaded atlas at full 1-144Hz via GPU matrix transform
+            // without stalling the UI thread on repeated multi-MB WriteableBitmap uploads, until the card
+            // approaches the atlas edge (40px guard) or a live video refresh window (120ms) elapses.
+            if (followMovingHost && atlas != null && !atlas.PendingRegion && AtlasCovers(x, y, w, h))
+            {
+                bool comfortablyInside =
+                    (x >= atlasX + 40 || atlasX <= GetSystemMetrics(76)) &&
+                    (y >= atlasY + 40 || atlasY <= GetSystemMetrics(77)) &&
+                    (x + w <= atlasX + atlas.Width - 40 || atlasX + atlas.Width >= GetSystemMetrics(76) + GetSystemMetrics(78)) &&
+                    (y + h <= atlasY + atlas.Height - 40 || atlasY + atlas.Height >= GetSystemMetrics(77) + GetSystemMetrics(79));
+                int dragReuseMs = ScreenCaptureExperiment.IsLiveActive ? 120 : 250;
+                if (comfortablyInside && Volatile.Read(ref windowMotionDirty) == 0 &&
+                    MotionClock - lastCaptureAt < dragReuseMs)
+                    return;
+            }
+        }
+        else if (followMovingHost && hasCapturedSceneStamp && atlas != null && !atlas.PendingRegion &&
             AtlasCovers(x, y, w, h) && Volatile.Read(ref windowMotionDirty) == 0 &&
             now >= Volatile.Read(ref layoutBurstUntil) &&
-            now - Volatile.Read(ref lastSceneProbeAt) < MovingLayoutProbeInterval &&
             CompositorWindowCapture.Revision == capturedContentRevision &&
-            MotionClock - lastCaptureAt < CaptureInterval) return;
+            (MotionClock - lastCaptureAt < (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ? CaptureInterval : 250))) return;
         if (preparingWindowMove && !followMovingHost &&
             MotionClock - lastCaptureAt < motionInterval) return;
         if (followMovingHost) ObserveWindowMotion(x, y);
-        // Allow roughly 35ms of travel for a fast drag, with bounded texture size.
-        int movingMargin = FastDrag
-            ? Math.Clamp((int)(dragSpeed * .035), FastMovingCaptureMargin, FastMovingCaptureMargin * 3)
-            : MovingCaptureMargin;
+        // Use a symmetric, hysteresis-stabilized margin tier so atlas dimensions stay constant across turns (zero mid-drag WriteableBitmap thrash).
+        bool dxgiWin10 = ScreenCaptureExperiment.Enabled && DxgiDesktopCapture.IsActive;
+        bool gdiWin10Fallback = ScreenCaptureExperiment.Enabled && !DxgiDesktopCapture.IsActive;
+        int movingMargin = gdiWin10Fallback
+            ? 128
+            : FastDrag
+                ? (dxgiWin10 ? Win10DxgiFastMargin : FastMovingCaptureMargin)
+                : (dxgiWin10 ? Win10DxgiMovingMargin : MovingCaptureMargin);
         int margin = followMovingHost || preparingWindowMove ? movingMargin : visualDrag ? CaptureMargin : 0;
-        // Preserve look-ahead along motion without reading a full margin on the idle axis.
-        int marginX = followMovingHost && motionDirectionX == 0 ? MovingCaptureMargin / 2 : margin;
-        int marginY = followMovingHost && motionDirectionY == 0 ? MovingCaptureMargin / 2 : margin;
+        int marginX = margin;
+        int marginY = margin;
         int leadX = followMovingHost ? motionDirectionX * (movingMargin / 2) : 0;
         int leadY = followMovingHost ? motionDirectionY * (movingMargin / 2) : 0;
         int screenLeft = GetSystemMetrics(76), screenTop = GetSystemMetrics(77);
@@ -694,7 +868,9 @@ internal sealed class DesktopGlassSource : IDisposable
                 long composeStarted = GlassProfile.Timestamp();
                 double layoutMs = 0;
                 bool layoutProbed = false;
-                if (movingScene)
+                ulong? precomputedOrder = null;
+                sceneContent = CompositorWindowCapture.Revision;
+                if (movingScene && !ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.RemoteEnabled)
                 {
                     long probeNow = MotionClock;
                     int probeInterval = probeNow < Volatile.Read(ref layoutBurstUntil) ? 0 : MovingLayoutProbeInterval;
@@ -703,7 +879,8 @@ internal sealed class DesktopGlassSource : IDisposable
                     {
                         ulong previousProbeLayout = lastSceneProbeLayout;
                         long layoutStarted = GlassProfile.Timestamp();
-                        sceneLayout = WindowBackdropCapture.GetLayoutStamp(handle, left, top, right - left, bottom - top);
+                        sceneLayout = WindowBackdropCapture.GetLayoutStamp(handle, left, top, right - left, bottom - top, out ulong probedOrder);
+                        precomputedOrder = probedOrder;
                         layoutMs = GlassProfile.Ms(layoutStarted);
                         Volatile.Write(ref lastSceneProbeAt, probeNow);
                         lastSceneProbeLayout = sceneLayout;
@@ -712,7 +889,7 @@ internal sealed class DesktopGlassSource : IDisposable
                     else sceneLayout = lastSceneProbeLayout;
                     sceneContent = CompositorWindowCapture.Revision;
                     // Only transform the existing texture when its screen-anchored scene is unchanged.
-                    if (!ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.RemoteEnabled && capturedStamp && compareScene && previous != null && !previous.PendingRegion &&
+                    if (capturedStamp && compareScene && previous != null && !previous.PendingRegion &&
                         previous.Width == right - left && previous.Height == bottom - top &&
                         sceneLayout == previousLayout && sceneContent == previousContent && recentlyCaptured)
                     {
@@ -733,8 +910,10 @@ internal sealed class DesktopGlassSource : IDisposable
                     outputBuffer, scratch, preservePendingScene: true, avoidBlockingSources: avoidBlockingSources,
                     // During a drag, a missing source crop must not be replaced by
                     // the wallpaper or a lower window. Keep the last complete texture.
-                    allowPendingFill: !movingScene && pendingSince != 0 &&
-                        MotionClock - pendingSince >= PendingFillAfterMilliseconds);
+                    allowPendingFill: droppedUnavailable || (!movingScene && pendingSince != 0 &&
+                        MotionClock - pendingSince >= PendingFillAfterMilliseconds),
+                    precomputedLayoutStamp: layoutProbed ? sceneLayout : null,
+                    precomputedSceneOrder: precomputedOrder);
                 double composeMs = GlassProfile.Ms(composeStarted);
                 long metricsStarted = GlassProfile.Timestamp();
                 // Adaptive ink metrics are not worth a full pixel sweep on every
@@ -748,7 +927,7 @@ internal sealed class DesktopGlassSource : IDisposable
                 double metricsMs = GlassProfile.Ms(metricsStarted);
                 bool unchanged = compareScene && fresh.Success && previous != null &&
                     fresh.Width == previous.Width && fresh.Height == previous.Height &&
-                    fresh.PixelsBGRA.AsSpan().SequenceEqual(previous.PixelsBGRA);
+                    PixelsEqualFast(fresh.PixelsBGRA, previous.PixelsBGRA);
                 return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, Skipped: false,
                     ComposeMs: composeMs, Pending: fresh.PendingRegion, LayoutMs: layoutMs, Probed: layoutProbed,
                     Analysis: analysis, MetricsMs: metricsMs);
@@ -868,7 +1047,7 @@ internal sealed class DesktopGlassSource : IDisposable
                 frame.Width == previous.Width && frame.Height == previous.Height &&
                 frame.LayoutStamp != previous.LayoutStamp)
             {
-                backgroundMotionUntil = MotionClock + 180;
+                backgroundMotionUntil = MotionClock + BackgroundMotionHoldMs;
                 backgroundLayoutUntil = backgroundMotionUntil;
             }
             if (!captured.Unchanged)
@@ -876,22 +1055,37 @@ internal sealed class DesktopGlassSource : IDisposable
                 atlasX = left; atlasY = top;
                 atlasVersion++;
             }
+            capturedContentRevision = sceneContent;
             if (followMovingHost)
             {
                 capturedLayoutStamp = sceneLayout;
-                capturedContentRevision = sceneContent;
                 hasCapturedSceneStamp = !frame.PendingRegion;
             }
             else hasCapturedSceneStamp = false;
             CapturedWindows = frame.CapturedWindows;
-            if (!rendering && !followMovingHost && !visualDrag && !preparingWindowMove)
+            if (!followMovingHost && !visualDrag && !preparingWindowMove)
             {
-                var interval = TimeSpan.FromMilliseconds(frame.LiveUpdates ? 500 : CaptureInterval);
-                if (timer.Interval != interval) timer.Interval = interval;
+                bool win10Live = ScreenCaptureExperiment.Enabled && (frame.LiveUpdates || ScreenCaptureExperiment.IsLiveActive);
+                SyncWin10TimerPrecision(followMovingHost || win10Live);
+                if (win10Live)
+                {
+                    WakeRendering();
+                }
+                else if (!rendering)
+                {
+                    var interval = TimeSpan.FromMilliseconds(ScreenCaptureExperiment.Enabled
+                        ? CaptureInterval
+                        : (frame.LiveUpdates ? LiveIdleInterval : CaptureInterval));
+                    if (timer.Interval != interval) timer.Interval = interval;
+                }
             }
             LastError = null;
             // The UI continuation can publish before the next render tick; do not hold a ready frame.
-            if (!captured.Unchanged) RenderLatest();
+            if (!captured.Unchanged || droppedUnavailable)
+            {
+                RenderLatest();
+                if (metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil)) MetricsUpdated?.Invoke();
+            }
             else if (metricsChanged) MetricsUpdated?.Invoke();
         }
         catch (Exception ex)
@@ -905,11 +1099,12 @@ internal sealed class DesktopGlassSource : IDisposable
                 inFlight = false;
                 if (retryLatestBounds && !disposed && !frozen && !paused && IsActive)
                     surface.DispatcherQueue.TryEnqueue(RequestFrame);
-                else if (Volatile.Read(ref backgroundFrameWanted) != 0 && !followMovingHost && !visualDrag &&
-                    MotionClock < backgroundMotionUntil &&
-                    (Volatile.Read(ref windowMotionDirty) != 0 || CompositorWindowCapture.Revision != startingContentRevision) &&
+                else if (Volatile.Read(ref backgroundFrameWanted) != 0 &&
+                    ((followMovingHost && (!TryGetRenderBounds(out int cx, out int cy, out int cw, out int ch) || !AtlasCovers(cx, cy, cw, ch))) ||
+                    (!visualDrag && MotionClock < backgroundMotionUntil &&
+                    (ScreenCaptureExperiment.Enabled || Volatile.Read(ref windowMotionDirty) != 0 || CompositorWindowCapture.Revision != capturedContentRevision || CompositorWindowCapture.Revision != startingContentRevision))) &&
                     !disposed && !frozen && !paused && IsActive)
-                    RequestFrame();
+                    surface.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, RequestFrame);
             }
         }
     }
@@ -969,7 +1164,7 @@ internal sealed class DesktopGlassSource : IDisposable
             sourceBrush.AlignmentY = AlignmentY.Top;
             sourceBrush.Transform = samplingTransform;
             if (sourceBrush.ImageSource != atlasBitmap) sourceBrush.ImageSource = atlasBitmap;
-            double pixelRatio = 96.0 / GetDpiForWindow(handle);
+            double pixelRatio = 96.0 / Math.Max(96u, cachedDpi);
             // Reuse the uploaded scene while moving: only its screen-anchored
             // sampling transform changes until a fresh background frame arrives.
             samplingTransform.Matrix = new Matrix(pixelRatio, 0, 0, pixelRatio, -offsetX * pixelRatio, -offsetY * pixelRatio);
@@ -991,8 +1186,15 @@ internal sealed class DesktopGlassSource : IDisposable
             if (w == atlas.Width)
                 stream.Write(atlas.PixelsBGRA, sourceOffset, sourceStride * h);
             else
+            {
+                int rowBytes = w * 4;
+                int totalBytes = rowBytes * h;
+                if (stationaryUploadBuffer == null || stationaryUploadBuffer.Length != totalBytes)
+                    stationaryUploadBuffer = new byte[totalBytes];
                 for (int row = 0; row < h; row++)
-                    stream.Write(atlas.PixelsBGRA, sourceOffset + row * sourceStride, w * 4);
+                    Buffer.BlockCopy(atlas.PixelsBGRA, sourceOffset + row * sourceStride, stationaryUploadBuffer, row * rowBytes, rowBytes);
+                stream.Write(stationaryUploadBuffer, 0, totalBytes);
+            }
             bitmap.Invalidate();
             uploadMs = GlassProfile.Ms(uploadStarted);
             sourceBrush.Transform = null;
@@ -1002,7 +1204,8 @@ internal sealed class DesktopGlassSource : IDisposable
         displayedX = x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
         FrameCount++;
         long appearanceStarted = GlassProfile.Timestamp();
-        FrameUpdated?.Invoke();
+        if (FrameCount <= 2 || (!visualDrag && MotionClock >= backgroundMotionUntil))
+            FrameUpdated?.Invoke();
         double appearanceMs = GlassProfile.Ms(appearanceStarted);
         double intervalMs = lastRenderAt == 0 ? 0 : GlassProfile.Ms(lastRenderAt);
         lastRenderAt = GlassProfile.Timestamp();
@@ -1084,14 +1287,14 @@ internal sealed class DesktopGlassSource : IDisposable
                         double value = (pixels[index] * .0722 + pixels[index + 1] * .7152 + pixels[index + 2] * .2126) / 255;
                         rowLight += value; statsColumns[column] += value;
                     }
-                    allDark &= rowLight / regionW < .44;
-                    allLight &= rowLight / regionW > .56;
+                    allDark &= rowLight / regionW < .52;
+                    allLight &= rowLight / regionW > .60;
                     if (!allDark && !allLight) return new Metrics(luminance, textLuminance, textRegionLuminance, null);
                 }
                 for (int column = 0; column < regionW; column++)
                 {
-                    allDark &= statsColumns[column] / regionH < .44;
-                    allLight &= statsColumns[column] / regionH > .56;
+                    allDark &= statsColumns[column] / regionH < .52;
+                    allLight &= statsColumns[column] / regionH > .60;
                     if (!allDark && !allLight) return new Metrics(luminance, textLuminance, textRegionLuminance, null);
                 }
                 statsDark = allDark;
@@ -1124,6 +1327,8 @@ internal sealed class DesktopGlassSource : IDisposable
     {
         if (disposed) return;
         disposed = true;
+        SyncWin10TimerPrecision(false);
+        ScreenCaptureExperiment.Release();
         IsActive = false;
         timer.Stop();
         CompositionTarget.Rendering -= OnRendering;
@@ -1142,7 +1347,7 @@ internal sealed class DesktopGlassSource : IDisposable
         BeforeRender = null;
         FrameUpdated = MetricsUpdated = null;
         metrics = Metrics.None;
-        spareScenePixels = sceneScratchPixels = null;
+        spareScenePixels = sceneScratchPixels = stationaryUploadBuffer = null;
         surface.Children.Remove(image);
         sourceBrush.ImageSource = null;
         CompositorWindowCapture.ReleaseAll();
@@ -1156,6 +1361,23 @@ internal sealed class DesktopGlassSource : IDisposable
     [StructLayout(LayoutKind.Sequential)] struct Win32Rect { internal int Left, Top, Right, Bottom; }
     [StructLayout(LayoutKind.Sequential)] struct Win32Point { internal int X, Y; }
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint flags);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct MonitorInfoEx { internal int Size; internal Win32Rect Monitor, Work; internal uint Flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] internal string DeviceName; }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfoEx info);
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct DevMode
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] internal string DeviceName;
+        internal short SpecVersion, DriverVersion, Size, DriverExtra;
+        internal int Fields, PosX, PosY, Orientation, FixedOutput;
+        internal short Color, Duplex, YResolution, TTOption, Collate;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] internal string FormName;
+        internal short LogPixels;
+        internal int BitsPerPel, PelsWidth, PelsHeight, DisplayFlags, DisplayFrequency;
+        internal int IcmMethod, IcmIntent, MediaType, DitherType, Reserved1, Reserved2, PanningWidth, PanningHeight;
+    }
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool EnumDisplaySettingsW(string deviceName, int modeNum, ref DevMode devMode);
     [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
     [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
     [DllImport("gdi32.dll")] static extern int GetDeviceCaps(IntPtr dc, int index);
@@ -1167,4 +1389,7 @@ internal sealed class DesktopGlassSource : IDisposable
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr handle);
     [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr handle, uint affinity);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int MessageBoxW(IntPtr handle, string text, string title, uint type);
+
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint uPeriod);
 }

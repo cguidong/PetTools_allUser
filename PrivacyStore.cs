@@ -22,9 +22,9 @@ namespace OffWorkWidget
             8 => new(20, .7, 1, 90, 0),
             9 => new(24, .8, 1, 75, .2),
             10 => new(34, 1.2, 1, 75, -.3),
-            11 => new(8, 1, 1, 92, 0),
+            11 => new(6, 1, 1, 92, 0),
             12 => new(28, 1, 1, 90, .2),
-            13 => new(22, .8, 1, 82, 0),
+            13 => new(26, 1, 1, 90, 0),
             14 => new(22, .8, 1, 86, .3),
             15 => new(18, 1, 1, 72, 0),
             16 => new(9, .9, 1, 92, 0),
@@ -34,11 +34,31 @@ namespace OffWorkWidget
             20 => new(9, .85, 1, 94, 0),
             21 => new(6, .85, 1, 93, .2),
             22 => new(12, .75, 1, 94, .3),
+            23 => new(11, 1, 1, 92, 0),
+            24 => new(18, 1, 1, 92, 0),
             _ => throw new ArgumentOutOfRangeException(nameof(effect))
         };
 
-        internal bool IsValid => Count is >= 6 and <= 55 && Speed is >= .3 and <= 2.2 &&
+        internal static (int Min, int Max) GetCountRange(int effect) => effect switch
+        {
+            1 or 11 or 21 => (2, 12),
+            16 or 20 or 22 or 23 => (3, 16),
+            24 => (6, 28),
+            5 or 7 or 15 or 17 => (4, 26),
+            2 or 8 or 9 or 12 or 13 or 14 or 19 => (6, 35),
+            3 or 10 => (8, 48),
+            _ => (6, 35)
+        };
+
+        internal bool IsValid => Count is >= 2 and <= 55 && Speed is >= .3 and <= 2.2 &&
             Size is >= .5 and <= 1.8 && Opacity is >= 20 and <= 100 && Wind is >= -1.5 and <= 1.5;
+
+        internal bool IsValidFor(int effect)
+        {
+            var (min, max) = GetCountRange(effect);
+            return Count >= min && Count <= max && Speed is >= .3 and <= 2.2 &&
+                Size is >= .5 and <= 1.8 && Opacity is >= 20 and <= 100 && Wind is >= -1.5 and <= 1.5;
+        }
     }
 
     public sealed class PrivacyStore : IDisposable
@@ -75,12 +95,12 @@ namespace OffWorkWidget
         public int SelectedEffect => ReadMetaInt("effect_selected");
         static int ShopPrice(int effect) => effect switch
         {
-            1 => 100, 2 or 8 => 150, 3 or 5 or 7 or 12 or 13 or 14 or 15 => 300, 9 or 11 => 500, 10 => 200, 16 => 1000, 17 => 260, 18 => 300, 19 => 520, 20 => 600, 21 => 640, 22 => 780, _ => 0
+            1 => 100, 2 or 8 => 150, 3 or 5 or 7 or 12 or 14 or 15 => 300, 9 or 11 => 500, 10 => 200, 16 => 1000, 17 => 260, 19 => 520, 20 => 600, 21 => 640, 22 => 780, 13 or 23 => 2000, 24 => 880, _ => 0
         };
         public static int EffectPrice(int effect) => ShopPrice(effect) is > 0 and var price ? price : throw new ArgumentOutOfRangeException(nameof(effect));
         internal bool AllShopEffectsUnlocked()
         {
-            for (int effect = 1; effect <= 22; effect++)
+            for (int effect = 1; effect <= 24; effect++)
                 if (ShopPrice(effect) > 0 && !EffectUnlocked(effect)) return false;
             return true;
         }
@@ -95,14 +115,16 @@ namespace OffWorkWidget
             try
             {
                 var value = System.Text.Json.JsonSerializer.Deserialize<EffectParameters>(json);
-                return value.IsValid ? value : defaults;
+                if (!value.IsValid) return defaults;
+                var (min, max) = EffectParameters.GetCountRange(effect);
+                return value.Count < min || value.Count > max ? value with { Count = Math.Clamp(value.Count, min, max) } : value;
             }
             catch (System.Text.Json.JsonException) { return defaults; }
         }
         internal void SetEffectParameters(int effect, EffectParameters value)
         {
             var defaults = EffectParameters.GetDefaults(effect);
-            if (!EffectUnlocked(effect) || !value.IsValid) throw new ArgumentOutOfRangeException(nameof(value));
+            if (!EffectUnlocked(effect) || !value.IsValidFor(effect)) throw new ArgumentOutOfRangeException(nameof(value));
             string key = "effect_parameters_" + effect;
             if (value == defaults) Execute("DELETE FROM privacy_meta WHERE key=?", key);
             else Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", key, System.Text.Json.JsonSerializer.Serialize(value));
@@ -113,15 +135,15 @@ namespace OffWorkWidget
             Execute("BEGIN IMMEDIATE");
             try
             {
-                int refund = (ReadMetaInt("effect_unlocked_4") == 1 ? 200 : 0) + (ReadMetaInt("effect_unlocked_6") == 1 ? 500 : 0);
+                int refund = (ReadMetaInt("effect_unlocked_4") == 1 ? 200 : 0) + (ReadMetaInt("effect_unlocked_6") == 1 ? 500 : 0) + (ReadMetaInt("effect_unlocked_18") == 1 ? 300 : 0);
                 if (refund > 0)
                 {
-                    WriteMetaInt("effect_unlocked_4", 0); WriteMetaInt("effect_unlocked_6", 0);
+                    WriteMetaInt("effect_unlocked_4", 0); WriteMetaInt("effect_unlocked_6", 0); WriteMetaInt("effect_unlocked_18", 0);
                     int pending = ReadMetaInt("retired_effect_refund_pending");
                     WriteMetaInt("retired_effect_refund_pending", checked(pending + refund));
                 }
                 int selected = ReadMetaInt("effect_selected");
-                if (selected == 4 || selected == 6) WriteMetaInt("effect_selected", 0);
+                if (selected == 4 || selected == 6 || selected == 18) WriteMetaInt("effect_selected", 0);
                 ApplyPendingEffectRefund();
                 Execute("COMMIT");
             }
@@ -174,38 +196,6 @@ namespace OffWorkWidget
             BalanceChanged?.Invoke();
             EffectUnlockedChanged?.Invoke();
             return true;
-        }
-        // Result and payment are committed together so reopening today never charges twice.
-        internal bool DrawDailyWord(DateTime localDate, Settings settings, out bool drawn)
-        {
-            int day = localDate.Year * 10000 + localDate.Month * 100 + localDate.Day;
-            drawn = false;
-            Execute("BEGIN IMMEDIATE");
-            try
-            {
-                if (ReadMetaInt("fortune_day") == day && ReadMetaInt("fortune_result") > 0)
-                {
-                    Execute("COMMIT");
-                    return true;
-                }
-                int balance = CoinBalance;
-                if (balance < 10) { Execute("COMMIT"); return false; }
-                int result = DailyWord.Pick(localDate, settings);
-                WriteMetaInt("coins_balance", balance - 10);
-                WriteMetaInt("fortune_result", result);
-                WriteMetaInt("fortune_day", day);
-                ApplyPendingEffectRefund();
-                Execute("COMMIT");
-                drawn = true;
-            }
-            catch { Execute("ROLLBACK"); throw; }
-            BalanceChanged?.Invoke();
-            return true;
-        }
-        internal int TodayWord(DateTime localDate)
-        {
-            int day = localDate.Year * 10000 + localDate.Month * 100 + localDate.Day;
-            return ReadMetaInt("fortune_day") == day ? ReadMetaInt("fortune_result") : 0;
         }
         public void SelectEffect(int effect)
         {

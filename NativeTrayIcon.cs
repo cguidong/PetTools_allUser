@@ -14,20 +14,23 @@ internal sealed class NativeTrayIcon : IDisposable
     readonly IntPtr hwnd;
     readonly string iconPath;
     readonly DispatcherQueue dispatcher;
-    readonly Action show, settings, exit, toggleClickThrough;
+    readonly Action show, settings, exit, toggleClickThrough, toggleStealthClock;
     readonly uint callbackMessage, taskbarCreated;
     WindowMessageMonitor? monitor;
     IntPtr icon;
     bool disposed, added, version4;
     TrayMenuWindow? menu;
-    readonly Func<bool> isClickThrough;
+    readonly Func<bool> isClickThrough, isStealthClock;
 
     internal NativeTrayIcon(IntPtr hwnd, string path, Action showAction,
-        Action settingsAction, Action exitAction, Action toggleClickThrough, Func<bool> isClickThrough)
+        Action settingsAction, Action exitAction, Action toggleClickThrough, Func<bool> isClickThrough,
+        Action toggleStealthClock, Func<bool> isStealthClock)
     {
         this.hwnd = hwnd;
         this.toggleClickThrough = toggleClickThrough;
         this.isClickThrough = isClickThrough;
+        this.toggleStealthClock = toggleStealthClock;
+        this.isStealthClock = isStealthClock;
         iconPath = path;
         show = showAction; settings = settingsAction; exit = exitAction;
         dispatcher = DispatcherQueue.GetForCurrentThread()
@@ -51,7 +54,7 @@ internal sealed class NativeTrayIcon : IDisposable
     {
         Size = (uint)Marshal.SizeOf<NotifyIconData>(), Window = hwnd, Id = IconId,
         Flags = 0x87, CallbackMessage = callbackMessage, Icon = icon,
-        Tip = "有盼 · 多宠物", Info = "", InfoTitle = ""
+        Tip = "有盼", Info = "", InfoTitle = ""
     };
 
     void AddIcon()
@@ -126,6 +129,7 @@ internal sealed class NativeTrayIcon : IDisposable
                 case 3: QueueAction(settings); break;
                 case 4: QueueAction(exit); break;
                 case 5: QueueAction(toggleClickThrough); break;
+                case 6: QueueAction(toggleStealthClock); break;
             }
         }, () =>
         {
@@ -134,6 +138,7 @@ internal sealed class NativeTrayIcon : IDisposable
             Shell_NotifyIconW(NimSetFocus, ref data);
         });
         menu.SetClickThrough(isClickThrough());
+        menu.SetStealthClockMode(isStealthClock());
         menu.ShowAt(anchor.X, anchor.Y, SystemTheme.IsDark());
     }
     public void Dispose()

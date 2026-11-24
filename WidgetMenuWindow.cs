@@ -14,9 +14,9 @@ namespace OffWorkWidget.WinUI;
 
 internal sealed class WidgetMenuWindow : Window
 {
-    const double MenuWidth = 100, RowHeight = 30, MenuPadding = 4;
+    const double MenuWidth = 142, RowHeight = 28, MenuPadding = 4;
     const double DividerSpace = 7;
-    const double MenuHeight = RowHeight * 3 + DividerSpace + MenuPadding * 2;
+    const double MenuHeight = RowHeight * 5 + DividerSpace + MenuPadding * 2;
     readonly Action<uint> selected;
     readonly Action dismissed;
     readonly IntPtr hwnd;
@@ -25,6 +25,7 @@ internal sealed class WidgetMenuWindow : Window
     readonly StackPanel panel;
     readonly Border divider;
     readonly List<Button> items = new();
+    readonly Button clickThroughItem, stealthClockItem;
     readonly AccessibilitySettings accessibility = new();
     readonly UISettings systemColors = new();
     readonly bool rounded = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
@@ -70,11 +71,13 @@ internal sealed class WidgetMenuWindow : Window
             BorderThickness = new Thickness(1),
             Child = panel
         };
-        AddItem(1, "设置");
-        AddItem(2, "隐藏到托盘");
+        AddItem(1, "设置", "\uE713");
+        clickThroughItem = AddItem(4, "开启鼠标穿透", "\uE962");
+        stealthClockItem = AddItem(5, "开启防窥时钟", "\uE823");
+        AddItem(2, "隐藏到托盘", "\uED1A");
         divider = new Border { Height = 1 };
         panel.Children.Add(divider);
-        AddItem(3, "退出");
+        AddItem(3, "退出", "\uE7E8");
         Content = surface;
         SystemBackdrop = new WinUIEx.TransparentTintBackdrop(Windows.UI.Color.FromArgb(0, 0, 0, 0));
         surface.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnKeyDown), true);
@@ -91,28 +94,61 @@ internal sealed class WidgetMenuWindow : Window
         Closed += (_, __) => { closed = true; IsOpen = false; };
     }
 
-    void AddItem(uint command, string label)
+    internal void SetClickThrough(bool enabled)
     {
+        string label = enabled ? "关闭鼠标穿透" : "开启鼠标穿透";
+        if (clickThroughItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
+            text.Text = label;
+        AutomationProperties.SetName(clickThroughItem, label);
+    }
+
+    internal void SetStealthClockMode(bool enabled)
+    {
+        string label = enabled ? "退出防窥时钟" : "开启防窥时钟";
+        if (stealthClockItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
+            text.Text = label;
+        AutomationProperties.SetName(stealthClockItem, label);
+    }
+
+    Button AddItem(uint command, string label, string glyph)
+    {
+        var row = new Grid { ColumnSpacing = 7 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(16) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var icon = new FontIcon
+        {
+            Glyph = glyph,
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            FontSize = 13,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+        AutomationProperties.SetAccessibilityView(icon, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
+        row.Children.Add(icon);
         var text = new TextBlock
         {
             Text = label,
-            FontFamily = new FontFamily("Microsoft YaHei UI"),
+            FontFamily = AppTypography.Ui,
             FontWeight = Microsoft.UI.Text.FontWeights.Normal,
             VerticalAlignment = VerticalAlignment.Center
         };
+        Grid.SetColumn(text, 1);
+        row.Children.Add(text);
         var button = new Button
         {
-            Content = text,
+            Content = row,
             BorderThickness = new Thickness(0),
-            CornerRadius = new CornerRadius(4),
+            CornerRadius = new CornerRadius(6),
             HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Left,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
             UseSystemFocusVisuals = true
         };
         AutomationProperties.SetName(button, label);
         button.Click += (_, __) => { Hide(); selected(command); };
         items.Add(button);
         panel.Children.Add(button);
+        return button;
     }
 
     internal void ShowAt(int physicalX, int physicalY, bool dark, double scale)
@@ -199,7 +235,14 @@ internal sealed class WidgetMenuWindow : Window
         {
             button.Height = RowHeight * uiScale;
             button.Padding = new Thickness(8 * uiScale, 0, 8 * uiScale, 0);
-            if (button.Content is TextBlock text) text.FontSize = 12.5 * uiScale;
+            button.CornerRadius = new CornerRadius(6 * uiScale);
+            if (button.Content is Grid row)
+            {
+                row.ColumnSpacing = 7 * uiScale;
+                if (row.ColumnDefinitions.Count > 0) row.ColumnDefinitions[0].Width = new GridLength(16 * uiScale);
+                if (row.Children.Count > 0 && row.Children[0] is FontIcon icon) icon.FontSize = 13 * uiScale;
+                if (row.Children.Count > 1 && row.Children[1] is TextBlock text) text.FontSize = 12.5 * uiScale;
+            }
         }
     }
 
@@ -216,7 +259,7 @@ internal sealed class WidgetMenuWindow : Window
             : dark ? Windows.UI.Color.FromArgb(255, 72, 72, 76) : Windows.UI.Color.FromArgb(255, 218, 219, 223);
         var foregroundBrush = new SolidColorBrush(foreground);
         surface.Background = new SolidColorBrush(background);
-        surface.BorderBrush = highContrast ? new SolidColorBrush(line) : null;
+        surface.BorderBrush = new SolidColorBrush(highContrast ? line : dark ? Windows.UI.Color.FromArgb(255, 70, 71, 77) : Windows.UI.Color.FromArgb(255, 220, 221, 226));
         divider.Background = new SolidColorBrush(line);
         foreach (Button button in items)
         {

@@ -10,6 +10,8 @@ public partial class App : Application
     private MainWindow? window;
     public App()
     {
+        try { Directory.SetCurrentDirectory(AppContext.BaseDirectory); } catch { }
+        EnsureInteractiveProcessPriority();
         UnhandledException += (_, e) => RecordFailure(e.Exception);
         // Threads outside the XAML dispatcher do not reach UnhandledException;
         // record them instead of leaving an unexplained process exit.
@@ -25,6 +27,43 @@ public partial class App : Application
         AppDomain.CurrentDomain.ProcessExit += (_, __) => RecordEvent("process-exit");
         InitializeComponent();
     }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct ProcessPowerThrottlingState
+    {
+        public uint Version;
+        public uint ControlMask;
+        public uint StateMask;
+    }
+
+    [DllImport("kernel32.dll")]
+    static extern IntPtr GetCurrentProcess();
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetProcessInformation(IntPtr hProcess, int processInformationClass, ref ProcessPowerThrottlingState processInformation, int processInformationSize);
+
+    internal static void EnsureInteractiveProcessPriority()
+    {
+        try
+        {
+            using var proc = System.Diagnostics.Process.GetCurrentProcess();
+            if (proc.PriorityClass != System.Diagnostics.ProcessPriorityClass.Normal &&
+                proc.PriorityClass != System.Diagnostics.ProcessPriorityClass.AboveNormal)
+            {
+                proc.PriorityClass = System.Diagnostics.ProcessPriorityClass.Normal;
+            }
+        }
+        catch { }
+        try
+        {
+            // Opt out of Windows 11 EcoQoS / Efficiency Mode & timer-resolution throttling
+            // inherited from hidden updaters or installers (PROCESS_POWER_THROTTLING_EXECUTION_SPEED | IGNORE_TIMER_RESOLUTION).
+            var state = new ProcessPowerThrottlingState { Version = 1, ControlMask = 0x5, StateMask = 0 };
+            SetProcessInformation(GetCurrentProcess(), 4 /* ProcessPowerThrottling */, ref state, Marshal.SizeOf<ProcessPowerThrottlingState>());
+        }
+        catch { }
+    }
+
     internal static void RecordEvent(string note)
     {
         try

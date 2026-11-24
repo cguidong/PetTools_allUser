@@ -1,71 +1,106 @@
-using System.Numerics;
-using Microsoft.UI.Composition;
+using Microsoft.UI;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Microsoft.UI.Xaml.Hosting;
+using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 
 namespace OffWorkWidget.WinUI;
 
 internal static class InputFocusShadow
 {
+    static Windows.UI.Color IdleBorderColor(bool dark) =>
+        dark ? Windows.UI.Color.FromArgb(34, 255, 255, 255) : Windows.UI.Color.FromArgb(26, 0, 0, 0);
+
+    static Windows.UI.Color FocusBorderColor(bool dark) =>
+        dark ? Windows.UI.Color.FromArgb(255, 10, 132, 255) : Windows.UI.Color.FromArgb(255, 0, 122, 255);
+
     internal static Grid Wrap(Control input)
     {
         input.UseSystemFocusVisuals = false;
+        var transparent = new SolidColorBrush(Colors.Transparent);
+        foreach (string state in new[] { "", "PointerOver", "Focused", "Disabled" })
+            input.Resources["TextControlBorderBrush" + state] = transparent;
+        input.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
         input.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
-        input.Resources["TextControlBorderBrushFocused"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        var host = new Grid();
-        var shadowHost = new Canvas { IsHitTestVisible = false };
-        host.Children.Add(shadowHost);
-        host.Children.Add(input);
 
-        void Clear() => ElementCompositionPreview.SetElementChildVisual(shadowHost, null);
-
-        void Show()
+        var ringBrush = new SolidColorBrush();
+        var focusRing = new Border
         {
-            if (!input.IsLoaded || input.FocusState == FocusState.Unfocused || input.ActualWidth <= 0 || input.ActualHeight <= 0) return;
-            var compositor = ElementCompositionPreview.GetElementVisual(shadowHost).Compositor;
-            var size = new Vector2((float)input.ActualWidth, (float)input.ActualHeight);
-            var origin = input.TransformToVisual(shadowHost).TransformPoint(default);
-            var rounded = compositor.CreateRoundedRectangleGeometry();
-            rounded.Size = size;
-            rounded.CornerRadius = new Vector2((float)input.CornerRadius.TopLeft);
-            var outline = compositor.CreateSpriteShape(rounded);
-            outline.FillBrush = compositor.CreateColorBrush(Microsoft.UI.Colors.White);
-            var shape = compositor.CreateShapeVisual();
-            shape.Size = size;
-            shape.Shapes.Add(outline);
-            var surface = compositor.CreateVisualSurface();
-            surface.SourceVisual = shape;
-            surface.SourceSize = size;
-            var mask = compositor.CreateSurfaceBrush(surface);
-            var layers = compositor.CreateContainerVisual();
-            layers.Offset = new Vector3((float)origin.X, (float)origin.Y, 0);
-            bool dark = input.ActualTheme == ElementTheme.Dark;
+            IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            CornerRadius = input.CornerRadius,
+            BorderBrush = ringBrush,
+            BorderThickness = new Thickness(1)
+        };
 
-            void AddRing(float radius, float opacity, float offset)
-            {
-                var shadow = compositor.CreateDropShadow();
-                shadow.Mask = mask;
-                shadow.Color = Microsoft.UI.Colors.Black;
-                shadow.BlurRadius = radius;
-                shadow.Opacity = opacity;
-                shadow.Offset = new Vector3(0, offset, 0);
-                var sprite = compositor.CreateSpriteVisual();
-                sprite.Size = size;
-                sprite.Shadow = shadow;
-                layers.Children.InsertAtTop(sprite);
-            }
-            AddRing(12, dark ? .70f : .35f, 2);
-            AddRing(4, dark ? .78f : .42f, 0);
-            ElementCompositionPreview.SetElementChildVisual(shadowHost, layers);
+        var host = new Grid();
+        host.Children.Add(input);
+        host.Children.Add(focusRing);
+
+        void UpdateRing(bool focused)
+        {
+            bool dark = input.ActualTheme == ElementTheme.Dark;
+            focusRing.CornerRadius = input.CornerRadius;
+            focusRing.BorderThickness = focused ? new Thickness(1.5) : new Thickness(1);
+            ringBrush.Color = focused ? FocusBorderColor(dark) : IdleBorderColor(dark);
         }
 
-        input.GotFocus += (_, __) => Show();
-        input.LostFocus += (_, __) => Clear();
-        input.SizeChanged += (_, __) => Show();
-        input.ActualThemeChanged += (_, __) => Show();
-        host.Unloaded += (_, __) => Clear();
+        UpdateRing(false);
+        input.GotFocus += (_, __) => UpdateRing(true);
+        input.LostFocus += (_, __) => UpdateRing(false);
+        input.Loaded += (_, __) => UpdateRing(input.FocusState != FocusState.Unfocused);
+        input.ActualThemeChanged += (_, __) => UpdateRing(input.FocusState != FocusState.Unfocused);
+        host.Unloaded += (_, __) => UpdateRing(false);
         return host;
+    }
+
+    internal static void InstallBlankClickBlur(Panel container)
+    {
+        if (container.Background == null) container.Background = new SolidColorBrush(Colors.Transparent);
+        var sink = new Button
+        {
+            Width = 1,
+            Height = 1,
+            MinWidth = 0,
+            MinHeight = 0,
+            Padding = new Thickness(0),
+            BorderThickness = new Thickness(0),
+            Background = new SolidColorBrush(Colors.Transparent),
+            Opacity = 0,
+            IsHitTestVisible = false,
+            IsTabStop = false,
+            UseSystemFocusVisuals = false,
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top
+        };
+        sink.LostFocus += (_, __) => sink.IsTabStop = false;
+        if (container is Grid)
+        {
+            Grid.SetRow(sink, 0);
+            Grid.SetColumn(sink, 0);
+        }
+        container.Children.Insert(0, sink);
+
+        container.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler((_, args) =>
+        {
+            if (container.XamlRoot == null) return;
+            var focused = FocusManager.GetFocusedElement(container.XamlRoot) as DependencyObject;
+            if (!IsTextInputOrDescendant(focused)) return;
+            if (IsTextInputOrDescendant(args.OriginalSource as DependencyObject)) return;
+
+            sink.IsTabStop = true;
+            sink.Focus(FocusState.Programmatic);
+        }), true);
+    }
+
+    static bool IsTextInputOrDescendant(DependencyObject? element)
+    {
+        while (element != null)
+        {
+            if (element is TextBox or PasswordBox) return true;
+            element = VisualTreeHelper.GetParent(element);
+        }
+        return false;
     }
 }

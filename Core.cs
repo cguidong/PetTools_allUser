@@ -63,6 +63,14 @@ namespace OffWorkWidget
         public int PayDay = 10;
         public bool Topmost = true;
         public bool MouseClickThrough = false;
+        public bool StealthClockMode = false;
+        public string StealthHotkey = "Ctrl+Shift+H";
+        public bool CustomGoalEnabled = false;
+        public string CustomGoalName = "";
+        public string CustomGoalDate = "";
+        public string CustomGoalStartDate = "";
+        public bool WelcomeHintDismissed = false;
+        public int WelcomeHintDismissedVersion = 0;
         public int HoverDragSeconds = 1;
         public string HoverEffect = HoverEffects.Orbit;
         public bool NightMode = false;
@@ -104,6 +112,16 @@ namespace OffWorkWidget
         public int ScaleReferenceVersion = 1;
         public double X = -1;
         public double Y = -1;
+        public string UpdateLastAttemptUtc = "";
+        public string CachedUpdateVersion = "";
+        public string CachedUpdateTag = "";
+        public string CachedUpdateNotes = "";
+        public string CachedUpdateInstallerName = "";
+        public string CachedUpdateInstallerUrl = "";
+        public long CachedUpdateInstallerSize = 0;
+        public string CachedUpdateSha256Name = "";
+        public string CachedUpdateSha256Url = "";
+        public string CachedUpdatePublishedUtc = "";
     }
     public static class Logic
     {

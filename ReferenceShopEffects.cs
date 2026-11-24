@@ -14,9 +14,12 @@ namespace OffWorkWidget.WinUI;
 public sealed partial class MainWindow
 {
     const int GroundBinCount = 56;
+    static readonly double[] GroundAccumWeights = { .25, .60, 1.0, .60, .25 };
     readonly List<ReferenceParticle> referenceParticles = new();
     readonly List<ReferenceParticle> settledParticles = new();
     readonly List<(Ellipse Shape, double X, double Y, double At)> referenceRipples = new();
+    readonly Stack<Ellipse> referenceRipplePool = new();
+    SolidColorBrush? referenceRippleLightBrush, referenceRippleDarkBrush;
     readonly double[] groundHeight = new double[GroundBinCount];
     readonly double[] waterFlux = new double[GroundBinCount - 1];
     Path? groundShape;
@@ -37,7 +40,7 @@ public sealed partial class MainWindow
         internal bool Lifted;
     }
 
-    static bool UsesReferenceRenderer(int effect) => effect is 3 or 5 or 7 or 10 or 13 or 14 or 19 or 20 or 21 or 22;
+    static bool UsesReferenceRenderer(int effect) => effect is 3 or 5 or 7 or 10 or 14 or 19 or 21;
 
     BitmapImage ReferenceSprite(string name, bool light)
     {
@@ -81,6 +84,7 @@ public sealed partial class MainWindow
         referenceParticles.Clear();
         settledParticles.Clear();
         referenceRipples.Clear();
+        referenceRipplePool.Clear();
         Array.Clear(groundHeight);
         Array.Clear(waterFlux);
         groundShape = null;
@@ -103,7 +107,7 @@ public sealed partial class MainWindow
             22 => "feather",
             _ => variant < .5 ? "dust-blue" : "dust-violet"
         };
-        bool magnetic = referenceEffect is 13 or 19;
+        bool magnetic = referenceEffect == 19;
         double size = (magnetic ? 5 + variant * 6 : referenceEffect == 10 ? 13 + variant * 9 :
             referenceEffect == 3 ? 7 + variant * 8 : referenceEffect is >= 20 ? 23 + variant * 14 : 13 + variant * 8) * referenceParameters.Size;
         var motion = new CompositeTransform();
@@ -126,8 +130,8 @@ public sealed partial class MainWindow
 
     static void PlaceReferenceParticle(ReferenceParticle p)
     {
-        Canvas.SetLeft(p.Image, p.X - p.Image.Width / 2);
-        Canvas.SetTop(p.Image, p.Y - p.Image.Height / 2);
+        p.Motion.TranslateX = p.X - p.Image.Width / 2;
+        p.Motion.TranslateY = p.Y - p.Image.Height / 2;
     }
 
     void RenderReferenceEffect(object? sender, object args)
@@ -138,9 +142,14 @@ public sealed partial class MainWindow
             return;
         }
 
+        if (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)
+        {
+            referenceFrame = elapsed.Elapsed.TotalSeconds;
+            return;
+        }
         double now = elapsed.Elapsed.TotalSeconds;
         double dt = now - referenceFrame;
-        if (dt < 1d / 100) return;
+        if (dt < ((isDragging && dragMoved) ? 1d / 60 : batterySaverLowFps ? 1d / 30 : 1d / 200)) return;
         dt = Math.Min(.045, dt);
         referenceFrame = now;
 
@@ -153,6 +162,9 @@ public sealed partial class MainWindow
         double wind = inside && referencePointerInside ? Math.Clamp((pointer.X - previousReferencePointer.X) / dt, -650, 650) : 0;
         previousReferencePointer = pointer;
         referencePointerInside = inside;
+        var (dragVx, dragVy, gatherX, gatherY, gatherBlend) = SampleDragFollow(dt, width, height);
+        double dragSpeed = Math.Sqrt(dragVx * dragVx + dragVy * dragVy);
+        double dragStrength = gatherBlend * Math.Clamp(dragSpeed / 260.0 + 0.35, 0, 1);
 
         bool light = UsesDayEffectPalette();
         if (light != referenceLight)
@@ -162,7 +174,7 @@ public sealed partial class MainWindow
             foreach (var p in settledParticles) p.Image.Source = ReferenceSprite(p.Sprite, light);
             SetGroundPalette();
         }
-        if (referenceEffect is 13 or 19)
+        if (referenceEffect == 19)
         {
             foreach (var p in referenceParticles) MoveMagneticDust(p, pointer, inside, now, dt, width, height);
             return;
@@ -170,7 +182,7 @@ public sealed partial class MainWindow
 
         if (referenceEffect >= 20)
         {
-            foreach (var p in referenceParticles) MoveAirborne(p, pointer, inside, wind, now, dt, width, height);
+            foreach (var p in referenceParticles) MoveAirborne(p, pointer, inside, wind, dragVx, dragVy, dragStrength, gatherX, gatherY, now, dt, width, height);
             return;
         }
 
@@ -182,9 +194,17 @@ public sealed partial class MainWindow
             var p = referenceParticles[i];
             if (p.Lifted)
             {
+                double airDrag = Math.Exp(-dt * 1.4);
+                p.Vx *= airDrag;
                 p.Vy += 155 * dt;
                 p.X += p.Vx * dt;
                 p.Y += p.Vy * dt;
+                if (p.X < -p.Image.Width || p.X > width + p.Image.Width || p.Y < -p.Image.Height * 2)
+                {
+                    ambientEffects.Children.Remove(p.Image);
+                    referenceParticles.RemoveAt(i);
+                    continue;
+                }
             }
             else
             {
@@ -196,15 +216,27 @@ public sealed partial class MainWindow
                     else if (referenceEffect != 10)
                         sway += wind * .32;
                 }
-                p.X += (p.Vx + sway + referenceParameters.Wind * 14) * speed * dt;
-                p.Y += p.Vy * speed * dt;
+                double normalWeight = 1.0 - dragStrength * 0.42;
+                double gatherPull = dragStrength * 0.46;
+                double ringFrac = (p.Phase * 0.61803398875) % 1.0;
+                double spreadX = 34 + ringFrac * Math.Min(92, width * 0.34);
+                double spreadY = 24 + ((p.Phase * 0.38196601125) % 1.0) * Math.Min(58, height * 0.36);
+                double angle = p.Phase * 3.7 + now * (0.45 + ringFrac * 0.35);
+                double targetX = Math.Clamp(gatherX + Math.Cos(angle) * spreadX, 8, Math.Max(8, width - 8));
+                double targetY = Math.Clamp(gatherY + Math.Sin(angle) * spreadY, 8, Math.Max(8, height - 10));
+                double rx = p.X - gatherX, ry = p.Y - gatherY;
+                double dist = Math.Sqrt(rx * rx + ry * ry);
+                double push = dragStrength > 0.02 && dist > 0.5 && dist < 30 ? (30 - dist) * 1.4 * dragStrength / dist : 0;
+                p.X += ((p.Vx + sway + referenceParameters.Wind * 14) * speed * normalWeight + dragVx * 0.05 + (targetX - p.X) * gatherPull + rx * push) * dt;
+                p.Y += (p.Vy * speed * normalWeight + dragVy * 0.05 + (targetY - p.Y) * gatherPull + ry * push) * dt;
+                if (dragStrength > 0.05) p.Y = Math.Max(-p.Image.Height * 0.5, p.Y);
             }
             if (p.X < -p.Image.Width) p.X = width + p.Image.Width;
             if (p.X > width + p.Image.Width) p.X = -p.Image.Width;
             p.Motion.Rotation = referenceEffect == 10 ? -14 :
                 Math.Sin(now * 2.2 * speed + p.Phase) * (referenceEffect == 14 ? 88 : 34);
             p.Motion.ScaleX = referenceEffect is 5 or 7 or 14 ? .3 + .7 * Math.Abs(Math.Sin(now * 2 * speed + p.Phase)) : 1;
-            p.Image.Opacity = opacity * (referenceEffect == 10 ? .73 : .83) *
+            p.Image.Opacity = opacity * (referenceEffect == 10 ? (referenceLight ? .95 : .73) : .83) *
                 Math.Clamp((p.Y + p.Image.Height / 3) / Math.Max(1, p.Image.Height), 0, 1);
 
             double floor = height - 3 - p.Image.Height * .2;
@@ -221,10 +253,32 @@ public sealed partial class MainWindow
             if (groundShape != null)
             {
                 int bin = GroundIndex(p.X, width);
-                groundHeight[bin] = Math.Min(referenceEffect == 3 ? height * .085 : height * .055,
-                    groundHeight[bin] + (referenceEffect == 3 ? .64 : .43));
+                double maxH = referenceEffect == 3 ? height * .085 : Math.Min(13, height * .055);
+                double amt = referenceEffect == 3 ? .42 : .20;
+                for (int offset = -2; offset <= 2; offset++)
+                {
+                    int idx = bin + offset;
+                    if (idx >= 0 && idx < GroundBinCount)
+                        groundHeight[idx] = Math.Min(maxH, groundHeight[idx] + amt * GroundAccumWeights[offset + 2]);
+                }
                 if (referenceEffect == 10) AddReferenceRipple(p.X, floor, now);
-                ambientEffects.Children.Remove(p.Image);
+                if (wasLifted)
+                {
+                    ambientEffects.Children.Remove(p.Image);
+                    referenceParticles.RemoveAt(i);
+                }
+                else
+                {
+                    // Reuse existing XAML Image & CompositeTransform in-place (zero allocation / zero visual tree churn)
+                    double v = Random.Shared.NextDouble();
+                    p.X = width * (.05 + Random.Shared.NextDouble() * .90);
+                    p.Y = -p.Image.Height * (.5 + Random.Shared.NextDouble() * 3);
+                    p.Vy = referenceEffect == 10 ? 140 + v * 100 : 17 + v * 24;
+                    p.Vx = referenceEffect == 10 ? 15 + referenceParameters.Wind * 32 : 0;
+                    p.Lifted = false;
+                    p.Image.Opacity = 0;
+                    PlaceReferenceParticle(p);
+                }
             }
             else
             {
@@ -232,14 +286,14 @@ public sealed partial class MainWindow
                 p.LandedOpacity = p.Image.Opacity;
                 p.Lifted = false;
                 settledParticles.Add(p);
+                if (wasLifted) referenceParticles.RemoveAt(i);
+                else referenceParticles[i] = NewReferenceParticle(width, height, initial: false);
             }
-            if (wasLifted) referenceParticles.RemoveAt(i);
-            else referenceParticles[i] = NewReferenceParticle(width, height, initial: false);
         }
         UpdateReferenceRipples(now, opacity);
     }
 
-    void MoveAirborne(ReferenceParticle p, Point pointer, bool inside, double wind, double now, double dt, double width, double height)
+    void MoveAirborne(ReferenceParticle p, Point pointer, bool inside, double wind, double dragVx, double dragVy, double dragStrength, double gatherX, double gatherY, double now, double dt, double width, double height)
     {
         bool butterfly = referenceEffect == 20, feather = referenceEffect == 22;
         double speed = referenceParameters.Speed;
@@ -249,10 +303,21 @@ public sealed partial class MainWindow
         p.Vx = (p.Vx + (butterfly ? dx / distance * force * 130 : wind * force * .42) * dt) * Math.Exp(-dt * 2);
         p.Vy = (p.Vy + (butterfly ? dy / distance * force * 130 : -Math.Abs(wind) * force * .33) * dt) * Math.Exp(-dt * 2);
         double direction = p.Phase < Math.PI ? 1 : -1;
-        p.X += ((feather ? 6 : 24) * direction + Math.Sin(now * 2 + p.Phase) * 13 + p.Vx +
-            referenceParameters.Wind * 15) * speed * dt;
-        p.Y += ((feather ? 19 : butterfly ? 0 : -4) + p.Vy +
-            Math.Sin(now * 2.5 * speed + p.Phase) * 9) * speed * dt;
+        double normalWeight = 1.0 - dragStrength * 0.42;
+        double gatherPull = dragStrength * 0.42;
+        double ringFrac = (p.Phase * 0.61803398875) % 1.0;
+        double spreadX = 38 + ringFrac * Math.Min(96, width * 0.36);
+        double spreadY = 26 + ((p.Phase * 0.38196601125) % 1.0) * Math.Min(60, height * 0.36);
+        double angle = p.Phase * 3.7 + now * (0.45 + ringFrac * 0.35);
+        double targetX = Math.Clamp(gatherX + Math.Cos(angle) * spreadX, 8, Math.Max(8, width - 8));
+        double targetY = Math.Clamp(gatherY + Math.Sin(angle) * spreadY, 8, Math.Max(8, height - 10));
+        double rx = p.X - gatherX, ry = p.Y - gatherY;
+        double dist = Math.Sqrt(rx * rx + ry * ry);
+        double push = dragStrength > 0.02 && dist > 0.5 && dist < 32 ? (32 - dist) * 1.3 * dragStrength / dist : 0;
+        p.X += (((feather ? 6 : 24) * direction + Math.Sin(now * 2 + p.Phase) * 13 + p.Vx +
+            referenceParameters.Wind * 15) * speed * normalWeight + dragVx * 0.05 + (targetX - p.X) * gatherPull + rx * push) * dt;
+        p.Y += (((feather ? 19 : butterfly ? 0 : -4) + p.Vy +
+            Math.Sin(now * 2.5 * speed + p.Phase) * 9) * speed * normalWeight + dragVy * 0.05 + (targetY - p.Y) * gatherPull + ry * push) * dt;
         double margin = p.Image.Width * .55;
         if (p.X < -margin) p.X = width + margin;
         if (p.X > width + margin) p.X = -margin;
@@ -308,15 +373,16 @@ public sealed partial class MainWindow
     void UpdateSettledParticles(Point pointer, bool inside, double wind, double width, double height, double now)
     {
         int limit = referenceEffect == 5 ? 28 : referenceEffect == 14 ? 32 : 38;
+        double baseOpacity = referenceParameters.Opacity / 100d;
         for (int i = settledParticles.Count - 1; i >= 0; i--)
         {
             var p = settledParticles[i];
-            if (inside && Math.Abs(wind) > 40 && pointer.Y > height - 32 &&
-                Math.Abs(pointer.X - p.X) < 22 && Math.Abs(pointer.Y - p.Y) < 24)
+            if (inside && Math.Abs(wind) > 35 && pointer.Y > height - 36 &&
+                Math.Abs(pointer.X - p.X) < 28 && Math.Abs(pointer.Y - p.Y) < 28)
             {
                 settledParticles.RemoveAt(i);
-                p.Vx = wind * .16;
-                p.Vy = -44 - Random.Shared.NextDouble() * 35;
+                p.Vx = Math.Clamp(wind * .22, -260, 260);
+                p.Vy = -52 - Random.Shared.NextDouble() * 36;
                 p.Lifted = true;
                 referenceParticles.Add(p);
                 continue;
@@ -328,11 +394,18 @@ public sealed partial class MainWindow
                 ambientEffects.Children.Remove(p.Image);
                 continue;
             }
-            p.X = Math.Clamp(p.X, 1, width - 1);
-            p.Y = height - 3 - p.Image.Height * .2;
-            p.Image.Opacity = fade * referenceParameters.Opacity / 100d *
+            double nextX = Math.Clamp(p.X, 1, width - 1);
+            double nextY = height - 3 - p.Image.Height * .2;
+            if (Math.Abs(nextX - p.X) > 0.25 || Math.Abs(nextY - p.Y) > 0.25)
+            {
+                p.X = nextX;
+                p.Y = nextY;
+                PlaceReferenceParticle(p);
+            }
+            double nextOpacity = fade * baseOpacity *
                 (referenceEffect == 14 ? .68 + .15 * Math.Sin(now * 3 + p.Phase) : .82);
-            PlaceReferenceParticle(p);
+            if (Math.Abs(p.Image.Opacity - nextOpacity) > 0.008)
+                p.Image.Opacity = nextOpacity;
         }
     }
 
@@ -345,13 +418,15 @@ public sealed partial class MainWindow
         var fill = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(0, 1) };
         fill.GradientStops.Add(new GradientStop
         {
-            Offset = 0, Color = snow ? Color.FromArgb(215, 219, 242, 255) :
-                referenceLight ? Color.FromArgb(184, 41, 144, 189) : Color.FromArgb(174, 153, 217, 248)
+            Offset = 0, Color = snow
+                ? (referenceLight ? Color.FromArgb(222, 176, 220, 248) : Color.FromArgb(215, 219, 242, 255))
+                : (referenceLight ? Color.FromArgb(184, 41, 144, 189) : Color.FromArgb(174, 153, 217, 248))
         });
         fill.GradientStops.Add(new GradientStop
         {
-            Offset = 1, Color = snow ? Color.FromArgb(151, 136, 192, 225) :
-                referenceLight ? Color.FromArgb(72, 73, 156, 194) : Color.FromArgb(74, 63, 133, 184)
+            Offset = 1, Color = snow
+                ? (referenceLight ? Color.FromArgb(172, 118, 182, 224) : Color.FromArgb(151, 136, 192, 225))
+                : (referenceLight ? Color.FromArgb(72, 73, 156, 194) : Color.FromArgb(74, 63, 133, 184))
         });
         groundShape.Fill = fill;
         groundShape.Opacity = referenceParameters.Opacity / 100d;
@@ -359,32 +434,100 @@ public sealed partial class MainWindow
 
     void UpdateGroundField(Point pointer, bool inside, double wind, double width, double height, double dt, double now)
     {
-        if (inside && pointer.Y > height - 27 && Math.Abs(wind) > 40)
+        bool isSnow = referenceEffect == 3;
+        double maxH = isSnow ? height * .10 : Math.Min(14, height * .06);
+        bool interacted = false;
+
+        if (inside && isSnow && pointer.Y > height - 42 && Math.Abs(wind) > 10)
+        {
+            int center = GroundIndex(pointer.X, width);
+            int dir = wind >= 0 ? 1 : -1;
+            double power = Math.Clamp(Math.Abs(wind) / 140.0, 0.45, 2.8);
+            double totalShoveled = 0;
+
+            for (int i = Math.Max(0, center - 5); i <= Math.Min(GroundBinCount - 1, center + 5); i++)
+            {
+                double falloff = 1.0 - Math.Abs(i - center) / 6.0;
+                double carved = Math.Min(groundHeight[i], dt * 88.0 * power * falloff);
+                if (carved <= 0.001) continue;
+                groundHeight[i] -= carved;
+                totalShoveled += carved;
+
+                // Push ~45% of carved snow into a mound ahead of the shovel; ~55% is flung/cleared away.
+                int dest = center + dir * (5 + Math.Abs(i - center) / 2);
+                if (dest >= 0 && dest < GroundBinCount)
+                {
+                    double room = Math.Max(0, maxH * 1.9 - groundHeight[dest]);
+                    groundHeight[dest] += Math.Min(room, carved * 0.45);
+                }
+            }
+
+            if (totalShoveled > 0.25)
+            {
+                interacted = true;
+                // Kick up flying snow spray particles with gravity & air drag
+                int sprayLimit = referenceParameters.Count + 28;
+                int sprayCount = Math.Min(3, Math.Max(1, (int)(totalShoveled * 0.6)));
+                for (int s = 0; s < sprayCount && referenceParticles.Count < sprayLimit; s++)
+                {
+                    var puff = NewReferenceParticle(width, height, initial: false);
+                    puff.Lifted = true;
+                    puff.X = Math.Clamp(pointer.X + (Random.Shared.NextDouble() - 0.5) * 18, 4, width - 4);
+                    puff.Y = Math.Max(8, height - groundHeight[center] - 4 - Random.Shared.NextDouble() * 6);
+                    puff.Vx = wind * (0.38 + Random.Shared.NextDouble() * 0.35) + (Random.Shared.NextDouble() - 0.5) * 55;
+                    puff.Vy = -(65 + Random.Shared.NextDouble() * 95) * Math.Min(1.6, power);
+                    puff.Image.Opacity = (referenceParameters.Opacity / 100d) * 0.9;
+                    PlaceReferenceParticle(puff);
+                    referenceParticles.Add(puff);
+                }
+            }
+        }
+        else if (inside && !isSnow && pointer.Y > height - 27 && Math.Abs(wind) > 30)
         {
             int center = GroundIndex(pointer.X, width);
             for (int i = Math.Max(0, center - 4); i <= Math.Min(GroundBinCount - 1, center + 4); i++)
             {
-                int destination = Math.Clamp(i + (wind > 0 ? 7 : -7), 0, GroundBinCount - 1);
-                double transfer = Math.Min(groundHeight[i], dt * 18 * (1 - Math.Abs(i - center) / 5d));
+                int destination = Math.Clamp(i + (wind > 0 ? 6 : -6), 0, GroundBinCount - 1);
+                double room = Math.Max(0, maxH * 1.15 - groundHeight[destination]);
+                double transfer = Math.Min(room, Math.Min(groundHeight[i], dt * 22 * (1 - Math.Abs(i - center) / 5d)));
                 groundHeight[i] -= transfer;
                 groundHeight[destination] += transfer;
+                if (transfer > 0.01) interacted = true;
             }
         }
 
-        // Every exchange adds to one cell exactly what it subtracts from the other.
-        for (int i = 0; i < GroundBinCount - 1; i++)
+        // Volume-conserving, CFL-stable solver: snow holds a natural angle of repose so shoveled trenches stay sculpted.
+        if (isSnow)
         {
-            double difference = groundHeight[i] - groundHeight[i + 1];
-            double flow;
-            if (referenceEffect == 3)
-                flow = Math.CopySign(Math.Max(0, Math.Abs(difference) - .38) * dt * 5.2, difference);
-            else
-                flow = waterFlux[i] = (waterFlux[i] + difference * dt * 13) * Math.Exp(-dt * 4.8);
-            double moved = Math.Clamp(flow, -groundHeight[i + 1], groundHeight[i]);
-            groundHeight[i] -= moved;
-            groundHeight[i + 1] += moved;
+            for (int i = 0; i < GroundBinCount - 1; i++)
+            {
+                double difference = groundHeight[i] - groundHeight[i + 1];
+                double flow = Math.CopySign(Math.Max(0, Math.Abs(difference) - 1.15) * dt * 2.2, difference);
+                double moved = Math.Clamp(flow, -groundHeight[i + 1] * .4, groundHeight[i] * .4);
+                groundHeight[i] -= moved;
+                groundHeight[i + 1] += moved;
+            }
         }
-        if (now - groundFrame < 1d / 30 || groundShape == null) return;
+        else
+        {
+            const int subSteps = 5;
+            double subDt = Math.Min(.016, dt) / subSteps;
+            double damp = Math.Pow(.16, subDt);
+            double diffGain = Math.Min(.28, subDt * 18);
+            for (int step = 0; step < subSteps; step++)
+            {
+                for (int i = 0; i < GroundBinCount - 1; i++)
+                {
+                    double difference = groundHeight[i] - groundHeight[i + 1];
+                    waterFlux[i] = (waterFlux[i] + difference * 115 * subDt) * damp;
+                    double flux = waterFlux[i] * subDt + difference * diffGain;
+                    double moved = Math.Clamp(flux, -groundHeight[i + 1] * .45, groundHeight[i] * .45);
+                    groundHeight[i] -= moved;
+                    groundHeight[i + 1] += moved;
+                }
+            }
+        }
+        if ((!interacted && now - groundFrame < 1d / 30) || groundShape == null) return;
         groundFrame = now;
         if (groundOutline == null) return;
         groundOutline.StartPoint = new Point(0, height);
@@ -405,12 +548,24 @@ public sealed partial class MainWindow
     void AddReferenceRipple(double x, double y, double now)
     {
         if (referenceRipples.Count >= 14) return;
-        var ring = new Ellipse
+        var brush = referenceLight
+            ? (referenceRippleLightBrush ??= new SolidColorBrush(Color.FromArgb(255, 16, 102, 162)))
+            : (referenceRippleDarkBrush ??= new SolidColorBrush(Color.FromArgb(255, 161, 218, 247)));
+        double strokeW = referenceLight ? 1.15 : .8;
+        Ellipse ring;
+        if (referenceRipplePool.Count > 0)
         {
-            Stroke = new SolidColorBrush(referenceLight ? Color.FromArgb(255, 41, 130, 172) : Color.FromArgb(255, 161, 218, 247)),
-            StrokeThickness = .8, IsHitTestVisible = false
-        };
-        ambientEffects.Children.Add(ring);
+            ring = referenceRipplePool.Pop();
+            ring.Opacity = 0;
+            ring.Stroke = brush;
+            ring.StrokeThickness = strokeW;
+            ring.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            ring = new Ellipse { Stroke = brush, StrokeThickness = strokeW, IsHitTestVisible = false };
+            ambientEffects.Children.Add(ring);
+        }
         referenceRipples.Add((ring, x, y, now));
     }
 
@@ -422,13 +577,14 @@ public sealed partial class MainWindow
             double t = (now - at) / .64;
             if (t >= 1)
             {
-                ambientEffects.Children.Remove(shape);
+                shape.Visibility = Visibility.Collapsed;
+                referenceRipplePool.Push(shape);
                 referenceRipples.RemoveAt(i);
                 continue;
             }
             shape.Width = 3 + 23 * t;
             shape.Height = shape.Width * .25;
-            shape.Opacity = opacity * (1 - t) * .64;
+            shape.Opacity = opacity * (1 - t) * (referenceLight ? .88 : .64);
             Canvas.SetLeft(shape, x - shape.Width / 2);
             Canvas.SetTop(shape, y - shape.Height / 2);
         }

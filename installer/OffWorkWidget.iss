@@ -5,7 +5,7 @@
   #error OutputDir is required
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.1.3"
+  #define AppVersion "1.1.56"
 #endif
 #ifndef MinWindowsVersion
   #define MinWindowsVersion "10.0.19041"
@@ -18,7 +18,7 @@
 #else
   #define ProductId "{{B312EA3B-93C3-481D-AF00-5F60D9B84B35}"
   #ifndef CustomOutputName
-    #define OutputName "有盼-Setup-" + AppVersion + "-x64"
+    #define OutputName "YouPan-Setup-" + AppVersion + "-x64"
   #else
     #define OutputName CustomOutputName
   #endif
@@ -65,7 +65,7 @@ FinishedLabel=有盼已准备就绪。%n愿每一天，都有值得期待的下�
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："
 [Files]
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "assets\cow-cat-walk.png,assets\cow-cat-wash.frames.br,*.pdb,prerequisites\*,createdump.exe,mscordaccore.dll,mscordaccore_amd64_*.dll,Microsoft.DiaSymReader.Native.amd64.dll,RestartAgent.exe,Microsoft.Windows.Widgets.dll,Microsoft.Windows.Widgets.Projection.dll,Microsoft.Windows.Widgets.winmd"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "assets\*.webm,assets\*.frames.gz,assets\cow-cat-walk.png,assets\polar-bear.png,assets\lihua-office.png,assets\app-icon.png,assets\cow-cat-wash.frames.br,*.pdb,prerequisites\*,createdump.exe,mscordaccore.dll,mscordaccore_amd64_*.dll,Microsoft.DiaSymReader.Native.amd64.dll,RestartAgent.exe,Microsoft.Windows.Widgets.dll,Microsoft.Windows.Widgets.Projection.dll,Microsoft.Windows.Widgets.winmd"; Flags: ignoreversion overwritereadonly recursesubdirs createallsubdirs
 #include "ObsoleteRuntimeFiles.iss"
 [InstallDelete]
 Type: files; Name: "{autodesktop}\下班倒计时.lnk"
@@ -74,7 +74,7 @@ Type: filesandordirs; Name: "{autoprograms}\下班倒计时"
 Name: "{group}\{#ShortcutName}"; Filename: "{app}\OffWorkWidget.WinUI.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#ShortcutName}"; Filename: "{app}\OffWorkWidget.WinUI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
 [Run]
-Filename: "{app}\OffWorkWidget.WinUI.exe"; Description: "启动有盼"; Flags: nowait postinstall skipifsilent runasoriginaluser
+Filename: "{app}\OffWorkWidget.WinUI.exe"; WorkingDir: "{app}"; Description: "启动有盼"; Flags: nowait postinstall skipifsilent
 [Code]
 const
   EventModifyState = $0002;
@@ -328,6 +328,7 @@ begin
   for Attempt := 1 to 100 do begin
     Sleep(100);
     if not CheckForMutexes(MutexName) then begin
+      Sleep(400);
       Result := True;
       exit;
     end;
@@ -358,8 +359,11 @@ var
 begin
   Result := '';
   if not CloseRunningWidget then begin
-    Result := '请先从旧版有盼的托盘菜单选择“退出”，然后重试安装。';
-    exit;
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM OffWorkWidget.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+    Sleep(400);
+  end else begin
+    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM OffWorkWidget.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
+    Sleep(250);
   end;
   // VC++ 2015-2022 x64 runtime ships inside the app folder (app-local), so the
   // per-user installer no longer needs an administrator-only prerequisite step.

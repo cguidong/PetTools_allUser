@@ -1,0 +1,382 @@
+#nullable enable
+using System;
+using System.Runtime.InteropServices;
+using System.Threading;
+
+namespace OffWorkWidget.WinUI;
+
+// Native Windows WASAPI Loopback audio monitor (zero microphone permissions, zero external packages).
+// Captures real-time system playback audio into 20 logarithmic frequency bands for the Neon Music Wave effect.
+internal sealed unsafe class AudioSpectrumMonitor : IDisposable
+{
+    public const int BandCount = 20;
+    private const int FftSize = 256;
+    private const uint AudclntStreamflagsLoopback = 0x00020000;
+    private const uint AudclntBufferflagsSilent = 0x2;
+    private const uint ClsctxAll = 23;
+    private const uint CoinitMultithreaded = 0x0;
+
+    private static readonly Guid ClsidMMDeviceEnumerator = new("BCDE0395-E52F-467C-8E3D-C4579291692E");
+    private static readonly Guid IidMMDeviceEnumerator = new("A95664D2-9614-4F35-A746-DE8DB63617E6");
+    private static readonly Guid IidAudioClient = new("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
+    private static readonly Guid IidAudioCaptureClient = new("C8ADBD64-E71E-48A0-A4DE-185C395CD317");
+    private static readonly Guid SubtypeIeeeFloat = new("00000003-0000-0010-8000-00AA00389B71");
+    private static readonly Guid SubtypePcm = new("00000001-0000-0010-8000-00AA00389B71");
+
+    // COM vtable slots verified against Windows SDK mmdeviceapi.h / audioclient.h
+    private const int EnumGetDefaultEndpointSlot = 4;
+    private const int DeviceActivateSlot = 3;
+    private const int ClientInitializeSlot = 3;
+    private const int ClientGetMixFormatSlot = 8;
+    private const int ClientStartSlot = 10;
+    private const int ClientStopSlot = 11;
+    private const int ClientGetServiceSlot = 14;
+    private const int CaptureGetBufferSlot = 3;
+    private const int CaptureReleaseBufferSlot = 4;
+    private const int CaptureGetNextPacketSizeSlot = 5;
+
+    private readonly object bandGate = new();
+    private readonly float[] sharedBands = new float[BandCount];
+    private float sharedLow, sharedMid, sharedHigh;
+    private long lastActiveAudioTick;
+    private volatile bool running;
+    private bool disposed;
+    private Thread? worker;
+
+    internal void Start()
+    {
+        if (disposed || running) return;
+        running = true;
+        worker = new Thread(CaptureLoop)
+        {
+            IsBackground = true,
+            Priority = ThreadPriority.BelowNormal,
+            Name = "YouPan.AudioSpectrum"
+        };
+        worker.Start();
+    }
+
+    internal void ReadSnapshot(float[] targetBands, out float low, out float mid, out float high, out bool isAudioActive)
+    {
+        lock (bandGate)
+        {
+            int count = Math.Min(BandCount, targetBands.Length);
+            Array.Copy(sharedBands, targetBands, count);
+            low = sharedLow;
+            mid = sharedMid;
+            high = sharedHigh;
+        }
+        isAudioActive = Environment.TickCount64 - Volatile.Read(ref lastActiveAudioTick) < 420;
+    }
+
+    private void CaptureLoop()
+    {
+        int coHr = CoInitializeEx(IntPtr.Zero, CoinitMultithreaded);
+        bool coInit = coHr == 0 || coHr == 1;
+        float[] ring = new float[FftSize];
+        int ringPos = 0;
+        double[] re = new double[FftSize];
+        double[] im = new double[FftSize];
+        double[] window = new double[FftSize];
+        for (int i = 0; i < FftSize; i++)
+            window[i] = 0.5 * (1.0 - Math.Cos(2.0 * Math.PI * i / (FftSize - 1)));
+        float[] localBands = new float[BandCount];
+
+        try
+        {
+            while (running)
+            {
+                IntPtr enumerator = IntPtr.Zero, device = IntPtr.Zero, client = IntPtr.Zero, capture = IntPtr.Zero, formatPtr = IntPtr.Zero;
+                bool started = false;
+                try
+                {
+                    Guid clsid = ClsidMMDeviceEnumerator, iidEnum = IidMMDeviceEnumerator;
+                    if (CoCreateInstance(ref clsid, IntPtr.Zero, ClsctxAll, ref iidEnum, out enumerator) != 0 || enumerator == IntPtr.Zero)
+                    { SleepWithCancel(1500); continue; }
+
+                    // eRender = 0 (playback), eConsole = 0
+                    if (((delegate* unmanaged[Stdcall]<IntPtr, int, int, IntPtr*, int>)Slot(enumerator, EnumGetDefaultEndpointSlot))
+                        (enumerator, 0, 0, &device) != 0 || device == IntPtr.Zero)
+                    { SleepWithCancel(1500); continue; }
+
+                    Guid iidClient = IidAudioClient;
+                    if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint, IntPtr, IntPtr*, int>)Slot(device, DeviceActivateSlot))
+                        (device, &iidClient, ClsctxAll, IntPtr.Zero, &client) != 0 || client == IntPtr.Zero)
+                    { SleepWithCancel(1500); continue; }
+
+                    if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Slot(client, ClientGetMixFormatSlot))
+                        (client, &formatPtr) != 0 || formatPtr == IntPtr.Zero)
+                    { SleepWithCancel(1500); continue; }
+
+                    var fmt = *(WaveFormatEx*)formatPtr;
+                    bool isFloat = fmt.FormatTag == 3 ||
+                        (fmt.FormatTag == 0xFFFE && fmt.CbSize >= 22 && *(Guid*)((byte*)formatPtr + 24) == SubtypeIeeeFloat);
+                    bool isPcm16 = fmt.BitsPerSample == 16 && (fmt.FormatTag == 1 ||
+                        (fmt.FormatTag == 0xFFFE && fmt.CbSize >= 22 && *(Guid*)((byte*)formatPtr + 24) == SubtypePcm));
+                    int channels = Math.Max(1, (int)fmt.Channels);
+                    int sampleRate = Math.Max(8000, (int)fmt.SamplesPerSec);
+
+                    // 40ms buffer in 100ns units (400,000)
+                    int initHr = ((delegate* unmanaged[Stdcall]<IntPtr, int, uint, long, long, IntPtr, IntPtr, int>)Slot(client, ClientInitializeSlot))
+                        (client, 0 /* SHARED */, AudclntStreamflagsLoopback, 400_000, 0, formatPtr, IntPtr.Zero);
+                    if (initHr != 0)
+                    { SleepWithCancel(1500); continue; }
+
+                    Guid iidCapture = IidAudioCaptureClient;
+                    if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)Slot(client, ClientGetServiceSlot))
+                        (client, &iidCapture, &capture) != 0 || capture == IntPtr.Zero)
+                    { SleepWithCancel(1500); continue; }
+
+                    if (((delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(client, ClientStartSlot))(client) != 0)
+                    { SleepWithCancel(1500); continue; }
+                    started = true;
+
+                    while (running)
+                    {
+                        uint packetFrames = 0;
+                        int nextHr = ((delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)Slot(capture, CaptureGetNextPacketSizeSlot))
+                            (capture, &packetFrames);
+                        if (nextHr != 0) break; // Device invalidated / unplugged -> re-init
+
+                        if (packetFrames == 0)
+                        {
+                            DecaySharedBands();
+                            Thread.Sleep(14);
+                            continue;
+                        }
+
+                        bool gotSignal = false;
+                        while (packetFrames > 0 && running)
+                        {
+                            IntPtr dataPtr = IntPtr.Zero;
+                            uint framesRead = 0, flags = 0;
+                            ulong devPos = 0, qpcPos = 0;
+                            int getHr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, uint*, uint*, ulong*, ulong*, int>)Slot(capture, CaptureGetBufferSlot))
+                                (capture, &dataPtr, &framesRead, &flags, &devPos, &qpcPos);
+                            if (getHr != 0) { packetFrames = 0; break; }
+
+                            try
+                            {
+                                bool silent = (flags & AudclntBufferflagsSilent) != 0 || dataPtr == IntPtr.Zero;
+                                if (!silent && framesRead > 0 && (isFloat || isPcm16))
+                                {
+                                    float peak = 0;
+                                    if (isFloat)
+                                    {
+                                        float* samples = (float*)dataPtr;
+                                        for (uint f = 0; f < framesRead; f++)
+                                        {
+                                            float mono = 0;
+                                            int baseIdx = (int)f * channels;
+                                            for (int c = 0; c < channels; c++) mono += samples[baseIdx + c];
+                                            mono /= channels;
+                                            float abs = MathF.Abs(mono);
+                                            if (abs > peak) peak = abs;
+                                            ring[ringPos] = mono;
+                                            ringPos = (ringPos + 1) & (FftSize - 1);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        short* samples = (short*)dataPtr;
+                                        const float inv = 1f / 32768f;
+                                        for (uint f = 0; f < framesRead; f++)
+                                        {
+                                            float mono = 0;
+                                            int baseIdx = (int)f * channels;
+                                            for (int c = 0; c < channels; c++) mono += samples[baseIdx + c] * inv;
+                                            mono /= channels;
+                                            float abs = MathF.Abs(mono);
+                                            if (abs > peak) peak = abs;
+                                            ring[ringPos] = mono;
+                                            ringPos = (ringPos + 1) & (FftSize - 1);
+                                        }
+                                    }
+                                    if (peak > 0.0025f) gotSignal = true;
+                                }
+                            }
+                            finally
+                            {
+                                ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)Slot(capture, CaptureReleaseBufferSlot))(capture, framesRead);
+                            }
+
+                            if (((delegate* unmanaged[Stdcall]<IntPtr, uint*, int>)Slot(capture, CaptureGetNextPacketSizeSlot))
+                                (capture, &packetFrames) != 0)
+                                break;
+                        }
+
+                        if (gotSignal)
+                        {
+                            Volatile.Write(ref lastActiveAudioTick, Environment.TickCount64);
+                            ComputeFftBands(ring, ringPos, window, re, im, sampleRate, localBands);
+                            PublishBands(localBands);
+                        }
+                        else
+                        {
+                            DecaySharedBands();
+                        }
+                        Thread.Sleep(12);
+                    }
+                }
+                catch
+                {
+                    SleepWithCancel(1500);
+                }
+                finally
+                {
+                    if (started && client != IntPtr.Zero)
+                        try { ((delegate* unmanaged[Stdcall]<IntPtr, int>)Slot(client, ClientStopSlot))(client); } catch { }
+                    if (formatPtr != IntPtr.Zero) CoTaskMemFree(formatPtr);
+                    if (capture != IntPtr.Zero) Marshal.Release(capture);
+                    if (client != IntPtr.Zero) Marshal.Release(client);
+                    if (device != IntPtr.Zero) Marshal.Release(device);
+                    if (enumerator != IntPtr.Zero) Marshal.Release(enumerator);
+                }
+            }
+        }
+        finally
+        {
+            if (coInit) CoUninitialize();
+        }
+    }
+
+    private void ComputeFftBands(float[] ring, int ringPos, double[] window, double[] re, double[] im, int sampleRate, float[] outBands)
+    {
+        for (int i = 0; i < FftSize; i++)
+        {
+            int src = (ringPos + i) & (FftSize - 1);
+            re[i] = ring[src] * window[i];
+            im[i] = 0;
+        }
+        FftInPlace(re, im);
+
+        int half = FftSize / 2;
+        double binHz = (double)sampleRate / FftSize;
+        // Map 20 logarithmic bands across 45 Hz .. 11000 Hz
+        const double minFreq = 45.0;
+        double maxFreq = Math.Min(11000.0, sampleRate * 0.45);
+        double logRatio = Math.Log(maxFreq / minFreq);
+
+        for (int b = 0; b < BandCount; b++)
+        {
+            double f0 = minFreq * Math.Exp(logRatio * b / BandCount);
+            double f1 = minFreq * Math.Exp(logRatio * (b + 1) / BandCount);
+            int bin0 = Math.Clamp((int)Math.Floor(f0 / binHz), 1, half - 1);
+            int bin1 = Math.Clamp((int)Math.Ceiling(f1 / binHz), bin0, half - 1);
+            double sum = 0;
+            int cnt = 0;
+            for (int k = bin0; k <= bin1; k++)
+            {
+                double mag = Math.Sqrt(re[k] * re[k] + im[k] * im[k]) / (FftSize * 0.25);
+                sum += mag;
+                cnt++;
+            }
+            double avg = cnt > 0 ? sum / cnt : 0;
+            // Gentle high-frequency tilt compensation + perceptual compression
+            double boost = 1.0 + (b / (double)(BandCount - 1)) * 1.45;
+            double scaled = Math.Log10(1.0 + avg * boost * 14.0) / 1.15;
+            outBands[b] = (float)Math.Clamp(scaled, 0.0, 1.0);
+        }
+    }
+
+    private void PublishBands(float[] bands)
+    {
+        float low = 0, mid = 0, high = 0;
+        for (int i = 0; i < 6; i++) low += bands[i];
+        for (int i = 6; i < 13; i++) mid += bands[i];
+        for (int i = 13; i < BandCount; i++) high += bands[i];
+        low /= 6f; mid /= 7f; high /= 7f;
+
+        lock (bandGate)
+        {
+            for (int i = 0; i < BandCount; i++)
+                sharedBands[i] = sharedBands[i] * 0.45f + bands[i] * 0.55f;
+            sharedLow = sharedLow * 0.50f + low * 0.50f;
+            sharedMid = sharedMid * 0.55f + mid * 0.45f;
+            sharedHigh = sharedHigh * 0.55f + high * 0.45f;
+        }
+    }
+
+    private void DecaySharedBands()
+    {
+        lock (bandGate)
+        {
+            for (int i = 0; i < BandCount; i++) sharedBands[i] *= 0.86f;
+            sharedLow *= 0.86f;
+            sharedMid *= 0.86f;
+            sharedHigh *= 0.86f;
+        }
+    }
+
+    private static void FftInPlace(double[] re, double[] im)
+    {
+        int n = re.Length;
+        int j = 0;
+        for (int i = 1; i < n; i++)
+        {
+            int bit = n >> 1;
+            while ((j & bit) != 0) { j ^= bit; bit >>= 1; }
+            j ^= bit;
+            if (i < j)
+            {
+                (re[i], re[j]) = (re[j], re[i]);
+                (im[i], im[j]) = (im[j], im[i]);
+            }
+        }
+        for (int len = 2; len <= n; len <<= 1)
+        {
+            double ang = -2.0 * Math.PI / len;
+            double wLenRe = Math.Cos(ang), wLenIm = Math.Sin(ang);
+            int half = len >> 1;
+            for (int i = 0; i < n; i += len)
+            {
+                double wRe = 1.0, wIm = 0.0;
+                for (int k = 0; k < half; k++)
+                {
+                    int u = i + k, v = u + half;
+                    double tRe = re[v] * wRe - im[v] * wIm;
+                    double tIm = re[v] * wIm + im[v] * wRe;
+                    re[v] = re[u] - tRe; im[v] = im[u] - tIm;
+                    re[u] += tRe; im[u] += tIm;
+                    double nextRe = wRe * wLenRe - wIm * wLenIm;
+                    wIm = wRe * wLenIm + wIm * wLenRe;
+                    wRe = nextRe;
+                }
+            }
+        }
+    }
+
+    private void SleepWithCancel(int totalMs)
+    {
+        for (int waited = 0; waited < totalMs && running; waited += 50)
+            Thread.Sleep(50);
+    }
+
+    private static IntPtr Slot(IntPtr instance, int slot) => ((IntPtr*)*(IntPtr*)instance)[slot];
+
+    public void Dispose()
+    {
+        if (disposed) return;
+        disposed = true;
+        running = false;
+        try { worker?.Join(300); } catch { }
+        worker = null;
+    }
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    private struct WaveFormatEx
+    {
+        public ushort FormatTag;
+        public ushort Channels;
+        public uint SamplesPerSec;
+        public uint AvgBytesPerSec;
+        public ushort BlockAlign;
+        public ushort BitsPerSample;
+        public ushort CbSize;
+    }
+
+    [DllImport("ole32.dll")] private static extern int CoInitializeEx(IntPtr pvReserved, uint dwCoInit);
+    [DllImport("ole32.dll")] private static extern void CoUninitialize();
+    [DllImport("ole32.dll")] private static extern int CoCreateInstance(ref Guid rclsid, IntPtr pUnkOuter, uint dwClsContext, ref Guid riid, out IntPtr ppv);
+    [DllImport("ole32.dll")] private static extern void CoTaskMemFree(IntPtr pv);
+}

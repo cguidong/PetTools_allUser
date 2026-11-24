@@ -48,14 +48,47 @@ internal static class CompositorWindowCapture
         { if (Interlocked.Decrement(ref references) == 0 && pooled) ArrayPool<byte>.Shared.Return(PixelsBGRA); }
     }
 
+    internal sealed class GpuFrameLease : IDisposable
+    {
+        int references = 1;
+        readonly Direct3D11CaptureFrame frame;
+        internal IDirect3DSurface Surface { get; }
+        internal int Width { get; }
+        internal int Height { get; }
+        internal GpuFrameLease(Direct3D11CaptureFrame frame)
+        {
+            this.frame = frame;
+            Surface = frame.Surface;
+            var size = frame.ContentSize;
+            Width = size.Width;
+            Height = size.Height;
+        }
+        internal bool Retain()
+        {
+            int old;
+            do { old = Volatile.Read(ref references); if (old == 0) return false; }
+            while (Interlocked.CompareExchange(ref references, old + 1, old) != old);
+            return true;
+        }
+        public void Dispose()
+        {
+            if (Interlocked.Decrement(ref references) == 0)
+            {
+                try { frame.Dispose(); } catch { }
+            }
+        }
+    }
+
     sealed class Region
     {
         internal readonly int X, Y, Width, Height;
         internal Region(int x, int y, int width, int height) { X = x; Y = y; Width = width; Height = height; }
     }
 
-    const long PixelBudget = 12_000_000;
+    const long PixelBudget = 16_000_000;
     static readonly object gate = new object();
+    static readonly object sharedDeviceLock = new object();
+    static IDirect3DDevice? sharedCaptureDevice;
     static readonly Dictionary<IntPtr, Source> sources = new Dictionary<IntPtr, Source>();
     static readonly Dictionary<IntPtr, long> retryAfter = new Dictionary<IntPtr, long>();
     // Diagnostic IDs are process-local and do not expose native window handles.
@@ -69,6 +102,22 @@ internal static class CompositorWindowCapture
     static long cachedPixels;
     static string? lastError;
     static long revision;
+
+    static bool PixelsEqualFast(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+    {
+        if (a.Length != b.Length) return false;
+        int len = a.Length;
+        if (len >= 96)
+        {
+            int step = (len / 24) & ~3;
+            if (step >= 4)
+            {
+                for (int i = 0; i <= len - 4; i += step)
+                    if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2] || a[i + 3] != b[i + 3]) return false;
+            }
+        }
+        return a.SequenceEqual(b);
+    }
     internal static long Revision => Interlocked.Read(ref revision);
     internal static event Action? ContentChanged;
     internal static string? LastError => Volatile.Read(ref lastError);
@@ -80,29 +129,27 @@ internal static class CompositorWindowCapture
     internal static bool TryGetFrame(IntPtr hwnd, int x, int y, int width, int height, out Frame? frame)
         => TryGetFrame(hwnd, new Region(x, y, width, height), out frame);
 
-    static bool TryGetFrame(IntPtr hwnd, Region? region, out Frame? frame)
+    static Source? GetOrCreateSource(IntPtr hwnd)
     {
-        frame = null;
-        if (hwnd == IntPtr.Zero || !WindowBackdropCapture.IsWindowAvailable(hwnd)) return false;
-        Source source;
+        if (hwnd == IntPtr.Zero || !WindowBackdropCapture.IsWindowAvailable(hwnd)) return null;
         lock (gate)
         {
             if (retryAfter.TryGetValue(hwnd, out long retry))
             {
-                if (Environment.TickCount64 < retry) return false;
+                if (Environment.TickCount64 < retry) return null;
                 retryAfter.Remove(hwnd);
             }
             if (sources.TryGetValue(hwnd, out var expired) && expired.IsExpired)
             { sources.Remove(hwnd); _ = Task.Run(() => expired.Dispose("expired-on-access")); }
-            if (!sources.TryGetValue(hwnd, out source!))
+            if (!sources.TryGetValue(hwnd, out var source))
             {
-                if (sources.Count >= 4)
+                if (sources.Count >= 6)
                 {
                     Source? oldest = null;
                     foreach (var candidate in sources.Values)
                         if (oldest == null || candidate.LastUse < oldest.LastUse) oldest = candidate;
                     // Do not evict sources still being visited in the same sampling pass.
-                    if (oldest == null || Environment.TickCount64 - oldest.LastUse < 100) return false;
+                    if (oldest == null || Environment.TickCount64 - oldest.LastUse < 100) return null;
                     sources.Remove(oldest.Handle);
                     _ = Task.Run(() => oldest.Dispose("capacity-eviction"));
                 }
@@ -110,8 +157,16 @@ internal static class CompositorWindowCapture
                 sources.Add(hwnd, source);
                 _ = Task.Run(source.Initialize);
             }
-            source.Touch(region);
+            return source;
         }
+    }
+
+    static bool TryGetFrame(IntPtr hwnd, Region? region, out Frame? frame)
+    {
+        frame = null;
+        var source = GetOrCreateSource(hwnd);
+        if (source == null) return false;
+        source.Touch(region);
         frame = source.Latest;
         return frame != null;
     }
@@ -169,17 +224,16 @@ internal static class CompositorWindowCapture
         readonly long createdAt = Environment.TickCount64;
         long lastUse = Environment.TickCount64, lastRead, lastSizeCheck;
         int poolWidth, poolHeight, widthInset, heightInset;
-        bool disposed, inFlight, closed, firstFrameLogged, surfaceMismatchLogged;
+        bool disposed, inFlight, closed, firstFrameLogged, surfaceMismatchLogged, ownsDevice;
         Frame? latest;
+        GpuFrameLease? latestGpu;
         Region? requestedRegion;
         NativeCaptureCrop? crop;
         bool cropDisabled, fastCapture;
         long contentActiveUntil;
         bool regionRefresh;
-        int refreshScheduled, rateChangeScheduled;
-        Direct3D11CaptureFrame? pending;
-        Direct3D11CaptureFrame? retained;
-        IDirect3DSurface? retainedSurface;
+        int rateChangeScheduled;
+        GpuFrameLease? lastCpuReadGpu;
         IDirect3DDevice? device;
         GraphicsCaptureItem? item;
         Direct3D11CaptureFramePool? pool;
@@ -271,7 +325,7 @@ internal static class CompositorWindowCapture
         }
         internal bool IsStarting => !Volatile.Read(ref disposed) && !Volatile.Read(ref closed) &&
             Environment.TickCount64 - createdAt < 500;
-        internal bool IsExpired => Volatile.Read(ref closed) || Environment.TickCount64 - Interlocked.Read(ref lastUse) >= 3000;
+        internal bool IsExpired => Volatile.Read(ref closed) || Environment.TickCount64 - Interlocked.Read(ref lastUse) >= 30000;
         internal Frame? Latest
         {
             get
@@ -288,22 +342,14 @@ internal static class CompositorWindowCapture
 
         internal void RequestRefresh()
         {
-            if (Interlocked.Exchange(ref refreshScheduled, 1) != 0) return;
-            _ = Task.Run(() =>
+            lock (sync)
             {
-                try
-                {
-                    lock (sync)
-                    {
-                        if (disposed) return;
-                        regionRefresh = true;
-                        if (inFlight || retained == null) return;
-                        inFlight = true;
-                        _ = Task.Run(ReadFramesAsync);
-                    }
-                }
-                finally { Volatile.Write(ref refreshScheduled, 0); }
-            });
+                if (disposed) return;
+                regionRefresh = true;
+                if (inFlight || latestGpu == null) return;
+                inFlight = true;
+            }
+            _ = Task.Run(ReadFramesAsync);
         }
 
         internal void Initialize()
@@ -315,12 +361,22 @@ internal static class CompositorWindowCapture
             try
             {
                 if (!IsWindow(Handle) || !GraphicsCaptureSession.IsSupported()) throw new NotSupportedException("Window compositor capture is unavailable.");
-                newDevice = CreateDevice();
+                bool createdOwnedDevice = false;
+                var sharedDev = GetOrCreateSharedDevice();
+                if (sharedDev != null)
+                {
+                    newDevice = sharedDev;
+                }
+                else
+                {
+                    newDevice = CreateDevice();
+                    createdOwnedDevice = true;
+                }
                 newItem = CreateItem(Handle);
                 if (newItem.Size.Width <= 0 || newItem.Size.Height <= 0 || (long)newItem.Size.Width * newItem.Size.Height > PixelBudget)
                     throw new InvalidOperationException("Window capture exceeds the pixel budget.");
-                // One retained frame for recropping, one being read, and one pending producer frame.
-                newPool = Direct3D11CaptureFramePool.CreateFreeThreaded(newDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, newItem.Size);
+                // Four buffers allow holding latestGpu in VRAM while producer & reader overlap with zero stall.
+                newPool = Direct3D11CaptureFramePool.CreateFreeThreaded(newDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 4, newItem.Size);
                 newSession = newPool.CreateCaptureSession(newItem);
                 // The cursor flag only exists from Windows 10 2004 onward.
                 if (Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
@@ -344,6 +400,7 @@ internal static class CompositorWindowCapture
                 {
                     if (disposed) return;
                     device = newDevice; newDevice = null;
+                    ownsDevice = createdOwnedDevice;
                     item = newItem; newItem = null;
                     pool = newPool; newPool = null;
                     session = newSession; newSession = null;
@@ -364,7 +421,8 @@ internal static class CompositorWindowCapture
                 // Each WinRT wrapper may already have been closed by that transition.
                 try { newSession?.Dispose(); } catch (ObjectDisposedException) { }
                 try { newPool?.Dispose(); } catch (ObjectDisposedException) { }
-                try { newDevice?.Dispose(); } catch (ObjectDisposedException) { }
+                if (newDevice != null && !ReferenceEquals(newDevice, Volatile.Read(ref sharedCaptureDevice)))
+                    try { newDevice.Dispose(); } catch (ObjectDisposedException) { }
                 try { if (newItem != null) ((IWinRTObject)newItem).NativeObject.Dispose(); } catch (ObjectDisposedException) { }
             }
         }
@@ -386,11 +444,14 @@ internal static class CompositorWindowCapture
                 {
                     var next = sender.TryGetNextFrame();
                     if (next == null) return;
-                    pending?.Dispose();
-                    pending = next;
-                    if (inFlight) return;
-                    inFlight = true;
-                    _ = Task.Run(ReadFramesAsync);
+                    var gpuLease = new GpuFrameLease(next);
+                    var prevGpu = Interlocked.Exchange(ref latestGpu, gpuLease);
+                    prevGpu?.Dispose();
+                    if (!inFlight)
+                    {
+                        inFlight = true;
+                        _ = Task.Run(ReadFramesAsync);
+                    }
                 }
                 catch (Exception ex) { Fail(ex); }
             }
@@ -405,34 +466,33 @@ internal static class CompositorWindowCapture
                     bool fast = !cropDisabled && crop != null && Environment.TickCount64 < contentActiveUntil;
                     SetCaptureRate(fast);
                     bool refreshRequested;
+                    GpuFrameLease? gpuSnapshot = null;
                     lock (sync)
                     {
-                        // Do not hold the reader active in a timer wait when no newer frame exists.
-                        if (disposed || (pending == null && !regionRefresh)) return;
+                        if (disposed) return;
+                        var curCheck = Volatile.Read(ref latestGpu);
+                        if (curCheck == null) return;
+                        if (!regionRefresh && ReferenceEquals(curCheck, lastCpuReadGpu)) return;
                         refreshRequested = regionRefresh;
                     }
                     int interval = refreshRequested || fast ? FastFrameIntervalMilliseconds : FrameIntervalMilliseconds;
                     int delay = (int)Math.Max(0, interval - (Environment.TickCount64 - lastRead));
                     if (delay > 0) await Task.Delay(delay);
-                    Direct3D11CaptureFrame? captured;
                     lock (sync)
                     {
                         if (disposed) return;
-                        if (pending != null)
-                        {
-                            retainedSurface = null;
-                            retained?.Dispose(); retained = pending; pending = null;
-                        }
-                        else if (!regionRefresh || retained == null) return;
-                        captured = retained; regionRefresh = false;
+                        var cur = Volatile.Read(ref latestGpu);
+                        if (cur == null || (!regionRefresh && ReferenceEquals(cur, lastCpuReadGpu)) || !cur.Retain()) return;
+                        gpuSnapshot = cur;
+                        lastCpuReadGpu = cur;
+                        regionRefresh = false;
                         lastRead = Environment.TickCount64;
                     }
+                    using (gpuSnapshot)
                     {
-                        var size = captured.ContentSize;
+                        var size = new Windows.Graphics.SizeInt32 { Width = gpuSnapshot.Width, Height = gpuSnapshot.Height };
                         if (size.Width <= 0 || size.Height <= 0 || (long)size.Width * size.Height > PixelBudget) continue;
-                        // This surface is borrowed from the frame pool. Closing it also closes
-                        // a recycled texture used by later frames. Only dispose the owning frame.
-                        var surface = retainedSurface ??= captured.Surface;
+                        var surface = gpuSnapshot.Surface;
                         var original = surface.Description;
                         // A frame-pool surface can differ from ContentSize, especially during
                         // resizing. Preserve the session and use only the valid intersection.
@@ -449,10 +509,11 @@ internal static class CompositorWindowCapture
                         if (!cropDisabled && region != null &&
                             WindowBackdropCapture.TryGetCaptureOrigin(Handle, size.Width, size.Height, out int originX, out int originY))
                         {
-                            pixelWidth = Math.Min(validWidth, region.Width + 192);
-                            pixelHeight = Math.Min(validHeight, region.Height + 192);
-                            left = Math.Clamp(region.X - originX - 96, 0, validWidth - pixelWidth);
-                            top = Math.Clamp(region.Y - originY - 96, 0, validHeight - pixelHeight);
+                            const int cropMargin = 256;
+                            pixelWidth = Math.Min(validWidth, region.Width + cropMargin * 2);
+                            pixelHeight = Math.Min(validHeight, region.Height + cropMargin * 2);
+                            left = Math.Clamp(region.X - originX - cropMargin, 0, validWidth - pixelWidth);
+                            top = Math.Clamp(region.Y - originY - cropMargin, 0, validHeight - pixelHeight);
                             try
                             {
                                 crop ??= new NativeCaptureCrop(device!);
@@ -503,13 +564,13 @@ internal static class CompositorWindowCapture
                                     {
                                         bool changed = previousFrame == null || previousFrame.Width != size.Width || previousFrame.Height != size.Height ||
                                             previousFrame.PixelLeft != left || previousFrame.PixelTop != top || previousFrame.PixelWidth != width ||
-                                            previousFrame.PixelHeight != height || !pixels.AsSpan(0, (int)(count * 4)).SequenceEqual(previousFrame.PixelsBGRA.AsSpan(0, (int)(count * 4)));
+                                            previousFrame.PixelHeight != height || !PixelsEqualFast(pixels.AsSpan(0, (int)(count * 4)), previousFrame.PixelsBGRA.AsSpan(0, (int)(count * 4)));
                                         Volatile.Write(ref latest, new Frame(size.Width, size.Height, pixels, started, left, top, width, height, true));
                                         published = true;
                                         previousFrame?.Dispose();
                                         if (changed)
                                         {
-                                            if (cropped) contentActiveUntil = Environment.TickCount64 + 350;
+                                            if (cropped) contentActiveUntil = Environment.TickCount64 + 600;
                                             Interlocked.Increment(ref revision);
                                             ContentChanged?.Invoke();
                                         }
@@ -530,7 +591,8 @@ internal static class CompositorWindowCapture
                 {
                     inFlight = false;
                     if (disposed) ReleaseResources();
-                    else if (pending != null || (regionRefresh && retained != null)) { inFlight = true; _ = Task.Run(ReadFramesAsync); }
+                    else if (latestGpu != null && (regionRefresh || !ReferenceEquals(latestGpu, lastCpuReadGpu)))
+                    { inFlight = true; _ = Task.Run(ReadFramesAsync); }
                 }
             }
         }
@@ -557,7 +619,9 @@ internal static class CompositorWindowCapture
                 if (disposed) return;
                 disposed = true;
                 Trace("stop reason=" + reason);
-                pending?.Dispose(); pending = null;
+                lastCpuReadGpu = null;
+                var oldGpu = Interlocked.Exchange(ref latestGpu, null);
+                oldGpu?.Dispose();
                 if (latest != null) { Interlocked.Add(ref cachedPixels, -latest.PixelCount); latest.Dispose(); latest = null; }
                 if (!inFlight) ReleaseResources();
             }
@@ -569,11 +633,10 @@ internal static class CompositorWindowCapture
             if (pool != null) { try { pool.FrameArrived -= FrameArrived; } catch { } }
             if (session != null) Trace("session-close");
             try { session?.Dispose(); } catch { }
-            retainedSurface = null;
-            retained?.Dispose(); retained = null;
+
             try { pool?.Dispose(); } catch { }
             try { crop?.Dispose(); } catch { }
-            try { device?.Dispose(); } catch { }
+            if (ownsDevice) { try { device?.Dispose(); } catch { } }
             if (item != null) { try { ((IWinRTObject)item).NativeObject.Dispose(); } catch { } }
             session = null; pool = null; device = null; item = null; crop = null;
         }
@@ -592,12 +655,30 @@ internal static class CompositorWindowCapture
         catch (Exception error) when (error is COMException || error is InvalidCastException || error is NotImplementedException)
         { /* Older capture implementations retain the CPU readback limit. */ }
     }
-    static IDirect3DDevice CreateDevice()
+    static IDirect3DDevice? GetOrCreateSharedDevice()
     {
-        IntPtr native = IntPtr.Zero, context = IntPtr.Zero, dxgi = IntPtr.Zero, wrapped = IntPtr.Zero;
+        var existing = Volatile.Read(ref sharedCaptureDevice);
+        if (existing != null) return existing;
+        lock (sharedDeviceLock)
+        {
+            if (sharedCaptureDevice != null) return sharedCaptureDevice;
+            try { sharedCaptureDevice = CreateDevice(); return sharedCaptureDevice; }
+            catch { return null; }
+        }
+    }
+
+    static unsafe IDirect3DDevice CreateDevice()
+    {
+        IntPtr native = IntPtr.Zero, context = IntPtr.Zero, dxgi = IntPtr.Zero, wrapped = IntPtr.Zero, multithread = IntPtr.Zero;
         try
         {
             Marshal.ThrowExceptionForHR(D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out native, out _, out context));
+            var mtIid = new Guid("9b7e4e00-342c-4106-a19f-4f2704f689f0");
+            if (Marshal.QueryInterface(context, ref mtIid, out multithread) >= 0 && multithread != IntPtr.Zero)
+            {
+                IntPtr slot = ((IntPtr*)*(IntPtr*)multithread)[5];
+                ((delegate* unmanaged[Stdcall]<IntPtr, int, int>)slot)(multithread, 1);
+            }
             var iid = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(native, ref iid, out dxgi));
             Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out wrapped));
@@ -605,6 +686,7 @@ internal static class CompositorWindowCapture
         }
         finally
         {
+            if (multithread != IntPtr.Zero) Marshal.Release(multithread);
             if (wrapped != IntPtr.Zero) Marshal.Release(wrapped);
             if (dxgi != IntPtr.Zero) Marshal.Release(dxgi);
             if (context != IntPtr.Zero) Marshal.Release(context);

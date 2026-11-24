@@ -16,14 +16,14 @@ namespace OffWorkWidget.WinUI;
 // Windows 10 uses square corners; high contrast uses system window/highlight colors.
 internal sealed class TrayMenuWindow : Window
 {
-    const double MenuWidth = 136, MenuHeight = 119;
+    const double MenuWidth = 142, MenuHeight = 147;
     readonly Action<uint> selected;
     readonly Action dismissed;
     readonly IntPtr hwnd;
     readonly AppWindow native;
     readonly Border surface;
     readonly Border divider;
-    readonly Button clickThroughItem;
+    readonly Button clickThroughItem, stealthClockItem;
     readonly List<Button> items = new();
     readonly AccessibilitySettings accessibility = new();
     readonly UISettings systemColors = new();
@@ -72,6 +72,7 @@ internal sealed class TrayMenuWindow : Window
         AddItem(panel, 1, "显示挂件", "\uE80F");
         AddItem(panel, 3, "设置", "\uE713");
         clickThroughItem = AddItem(panel, 5, "开启鼠标穿透", "\uE962");
+        stealthClockItem = AddItem(panel, 6, "开启防窥时钟", "\uE823");
         divider = new Border { Height = 1, Margin = new Thickness(4, 2, 4, 2) };
         panel.Children.Add(divider);
         AddItem(panel, 4, "退出", "\uE7E8");
@@ -139,6 +140,14 @@ internal sealed class TrayMenuWindow : Window
         string label = enabled ? "关闭鼠标穿透" : "开启鼠标穿透";
         ((TextBlock)((Grid)clickThroughItem.Content).Children[1]).Text = label;
         AutomationProperties.SetName(clickThroughItem, label);
+    }
+
+    internal void SetStealthClockMode(bool enabled)
+    {
+        string label = enabled ? "退出防窥时钟" : "开启防窥时钟";
+        if (stealthClockItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
+            text.Text = label;
+        AutomationProperties.SetName(stealthClockItem, label);
     }
 
     internal void ShowAt(int physicalX, int physicalY, bool dark)

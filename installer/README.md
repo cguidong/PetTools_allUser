@@ -161,3 +161,34 @@ QA 实际安装：卸载列表显示“下班倒计时 1.0.8 清透”，Display
 
 
 > 当前安装包版本为 1.1.3。金币商城的星星、暖光、雪花和落叶在桌面挂件的圆角边框内播放。
+
+## 应用内更新与 GitHub Release 发布规范
+
+自 **1.1.23** 起，有盼内置应用内静默更新能力。已安装 **1.1.22 及更早版本** 的用户需先手动覆盖安装一次 `1.1.23`，此后只需在「设置 → 关于」点击 **「立即更新」** 即可自动完成升级，本机设置、金币余额、心愿与已购特效均会完整保留。
+
+### 1. 发布仓库与标签规则
+- **公开 GitHub 发布仓库**：`https://github.com/chguidong/PetTools_Installer_Release.git`
+- **客户端查询接口**：`https://api.github.com/repos/chguidong/PetTools_Installer_Release/releases/latest`（无需登录或内置访问令牌；设置页不提供仓库配置入口）
+- **版本标签（Tag）**：正式发布统一使用 `v<Major>.<Minor>.<Patch>` 格式（例如 `v1.1.23`、`v1.1.24`），更新说明直接写在 GitHub Release 正文中。
+- **过滤规则**：客户端按语义版本号比较，仅提示**高于当前版本**的正式 Release；自动忽略草稿（Draft）、预发行版（Pre-release）及普通 Git 提交。
+
+### 2. 每版附件命名规则（必须齐全）
+每个正式 Release 仅上传以下两个 x64 资产（均由 `installer\build-installer.ps1` 自动生成），二者齐全时客户端才会显示更新入口：
+1. x64 安装包：`YouPan-Setup-<version>-x64.exe`（例如 `YouPan-Setup-1.1.24-x64.exe`）
+2. 配套校验文件：`YouPan-Setup-<version>-x64.exe.sha256`（例如 `YouPan-Setup-1.1.24-x64.exe.sha256`，内容格式为 `<64位十六进制SHA256>  YouPan-Setup-<version>-x64.exe`）
+
+### 3. 自动检查频率与安装流程
+- **低频检查**：应用启动约 **2 分钟**后首次尝试检查；两次网络检查至少间隔 **12 小时**，上次尝试时间（UTC）持久化保存在 `%LOCALAPPDATA%\OffWorkWidget\settings.xml`，即使重启、断网或请求失败也严格遵守间隔。
+- **无额外请求**：打开「设置」时仅读取本地缓存中仍高于当前版本的更新信息，不额外请求网络；若设置页已打开，后台检查发现新版后会自动实时刷新。
+- **校验与静默升级**：点击「立即更新」后通过 HTTPS 下载 `.exe` 和 `.exe.sha256` 并显示进度（防重复点击），计算 SHA-256 严格一致后，先保存设置与最新金币余额并正常退出，由独立更新进程（`%LOCALAPPDATA%\OffWorkWidget\updates\apply-update.ps1`）等待退出，再调用 Inno Setup 以 `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="<原安装目录>" /LOG="<日志路径>"` 静默升级并自动启动新版。安装失败时保留日志并在重新启动后的「设置 → 关于」提示原因与重试入口。
+
+### 4. 本地测试与验收变量（仅用于测试，界面不暴露）
+- `OFFWORKWIDGET_UPDATE_API_URL`：指向本地模拟 GitHub Release API 的测试地址。
+- `OFFWORKWIDGET_UPDATE_FIRST_DELAY_SECONDS`：覆盖首次检查延时（默认 120 秒）。
+- `OFFWORKWIDGET_UPDATE_INTERVAL_HOURS`：覆盖检查最小间隔（默认 12 小时）。
+- `OFFWORKWIDGET_UPDATE_CLOCK_OFFSET_HOURS`：模拟时钟偏移小时数（如设为 `12` 或 `24` 用于验证重启与跨日间隔控制）。
+
+### 5. 国内访问加速（Cloudflare Worker 反代 + 自动回退）
+- 仓库已内置现成的 Cloudflare Worker 代理脚本：`installer/cloudflare-worker-proxy.js`（严格限制仅转发 `chguidong/PetTools_Installer_Release` 的最新 Release 元数据与 `.exe`/`.exe.sha256` 下载，并对 `/api/latest` 开启 5 分钟边缘缓存）。
+- 部署后将绑定的自定义域名（如 `https://update.yourdomain.com`）填入 `AppUpdateService.cs` 的 `UpdateProxyBaseUrl` 常量；客户端将**优先走代理加速，代理异常时自动回退直连 GitHub**，且下载完成后均强制执行本地 SHA-256 校验。
+- 本地未重新编译前也可通过环境变量 `OFFWORKWIDGET_UPDATE_PROXY_URL=https://update.yourdomain.com` 抢先测试代理链路。

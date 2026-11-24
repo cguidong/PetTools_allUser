@@ -53,7 +53,7 @@ if ($LASTEXITCODE -ne 0) { throw '安装包编译失败。' }
 if (!$InstallerQATest) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'README.md') -Destination (Join-Path $OutputDir 'README.md') -Force
 }
-$name = if ($InstallerQATest) { 'OffWorkWidget-Installer-QA.exe' } elseif ($OutputName) { "$OutputName.exe" } else { "有盼-Setup-$version-x64.exe" }
+$name = if ($InstallerQATest) { 'OffWorkWidget-Installer-QA.exe' } elseif ($OutputName) { "$OutputName.exe" } else { "YouPan-Setup-$version-x64.exe" }
 $artifact = Join-Path $OutputDir $name
 $hash = Get-FileHash -LiteralPath $artifact -Algorithm SHA256
 [IO.File]::WriteAllText("$artifact.sha256", "$($hash.Hash)  $name`r`n", [Text.UTF8Encoding]::new($true))

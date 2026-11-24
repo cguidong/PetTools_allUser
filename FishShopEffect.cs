@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.IO;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -12,7 +13,7 @@ namespace OffWorkWidget.WinUI;
 public sealed partial class MainWindow
 {
     const int FishShopEffect = 16;
-    const double FishFrameInterval = 1d / 60;
+    const double FishFrameInterval = 1d / 200;
     readonly List<SwimmingFish> shopFish = new();
     readonly List<(Ellipse Shape, Point Origin, double Age, double Reach)> fishRipples = new();
     EffectParameters fishParameters;
@@ -35,6 +36,22 @@ public sealed partial class MainWindow
         fishHuntDelay = Random.Shared.Next(7, 12);
         fishRippleDelay = 0;
         fishStartle = 0;
+        async void PreloadFishFrame(BitmapImage frame, string name)
+        {
+            string filePath = System.IO.Path.Combine(AppContext.BaseDirectory, "assets", "shop-effects", $"{name}.png");
+            try
+            {
+                if (File.Exists(filePath))
+                {
+                    using var stream = File.OpenRead(filePath);
+                    using var ras = stream.AsRandomAccessStream();
+                    await frame.SetSourceAsync(ras);
+                    return;
+                }
+            }
+            catch { }
+            frame.UriSource = new Uri($"ms-appx:///assets/shop-effects/{name}.png");
+        }
         BitmapImage[] LoadFrames(string species)
         {
             var frames = new BitmapImage[8];
@@ -42,7 +59,11 @@ public sealed partial class MainWindow
             {
                 string name = $"fish-{species}-{i}";
                 if (!ambientSprites.TryGetValue(name, out var frame))
-                    ambientSprites[name] = frame = new BitmapImage(new Uri($"ms-appx:///assets/shop-effects/{name}.png"));
+                {
+                    frame = new BitmapImage();
+                    ambientSprites[name] = frame;
+                    PreloadFishFrame(frame, name);
+                }
                 frames[i] = frame;
             }
             return frames;
@@ -53,14 +74,18 @@ public sealed partial class MainWindow
         for (int i = parameters.Count - 1; i >= 0; i--)
         {
             bool hero = i == 0;
-            double size = (hero ? 70 : Random.Shared.Next(22, 31)) * parameters.Size;
+            double size = (hero ? 70 : Random.Shared.Next(22, 31)) * parameters.Size * (238.0 / 204.0);
+            double w = Math.Round(size);
+            double h = Math.Round(w / 1.7);
             var transform = new CompositeTransform();
             var frames = hero ? koi : gold;
             var image = new Image
             {
-                Width = size, Height = size / 1.7, Source = frames[0],
+                Width = w, Height = h, Source = frames[0],
+                Stretch = Stretch.Uniform, UseLayoutRounding = false,
                 Opacity = parameters.Opacity / 100d * (hero ? 1 : .85),
-                IsHitTestVisible = false, RenderTransform = transform, RenderTransformOrigin = new Point(.5, .5)
+                IsHitTestVisible = false, RenderTransform = transform, RenderTransformOrigin = new Point(.5, .5),
+                Clip = new RectangleGeometry { Rect = new Rect(1.5, 1.5, Math.Max(1, w - 3), Math.Max(1, h - 3)) }
             };
             var fish = new SwimmingFish(image, transform, frames)
             {
@@ -93,12 +118,18 @@ public sealed partial class MainWindow
             ClearAmbientShopEffects();
             return;
         }
+        if (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)
+        {
+            lastFishFrame = elapsed.Elapsed.TotalSeconds;
+            return;
+        }
         double now = elapsed.Elapsed.TotalSeconds;
         if (now < nextFishFrame) return;
         double dt = Math.Min(now - lastFishFrame, .05);
         lastFishFrame = now;
         // Carry the deadline forward so slightly early 60 Hz frames do not repeatedly halve the update rate.
-        nextFishFrame = Math.Max(nextFishFrame + FishFrameInterval, now + FishFrameInterval / 2);
+        double frameInterval = (isDragging && dragMoved) ? Math.Max(FishFrameInterval, 1d / 60) : batterySaverLowFps ? (1d / 30) : FishFrameInterval;
+        nextFishFrame = Math.Max(nextFishFrame + frameInterval, now + frameInterval / 2);
         double speed = fishParameters.Speed, size = fishParameters.Size;
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;
         if (width < 32 || height < 32) return;
@@ -179,7 +210,7 @@ public sealed partial class MainWindow
             fish.Y = Math.Clamp(fish.Y + Math.Sin(fish.Heading) * swimSpeed * dt * speed, 2, height - 2);
             fish.Phase = (fish.Phase + dt * speed * (fleeing ? 3.6 : isHero ? 1.65 : 2.3)) % 1;
             int frame = (int)(fish.Phase * fish.Frames.Length);
-            if (frame != fish.Frame)
+            if (frame != fish.Frame && fish.Frames[frame].PixelWidth > 0)
             {
                 fish.Frame = frame;
                 fish.Image.Source = fish.Frames[frame];

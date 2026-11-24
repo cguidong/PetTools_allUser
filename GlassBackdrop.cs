@@ -14,7 +14,7 @@ internal sealed class GlassBackdrop : IDisposable
     private bool disposed;
     private readonly Stopwatch interactionClock = Stopwatch.StartNew();
     private double lastInteractionTime, glareAngle = -55, glareTargetAngle = -55;
-    private double glareFactor = 4, glareTargetFactor = 4;
+    private double glareFactor = 6.2, glareTargetFactor = 6.2;
     private double opticalScale = -1;
     internal LiquidGlassBrush Brush { get; }
     internal bool IsAnimating => glareAngle != glareTargetAngle || glareFactor != glareTargetFactor;
@@ -30,18 +30,18 @@ internal sealed class GlassBackdrop : IDisposable
             // The package blur mirrors texture edges, creating repeated edge content.
             // Keep the liquid-glass refraction and its own multi-sample smoothing.
             BlurAmount = 0,
-            RefThickness = 24,
-            RefFactor = 1.014,
-            RefDispersion = .16,
-            GlareRange = 60,
+            RefThickness = 22,
+            RefFactor = 1.024,
+            RefDispersion = .18,
+            GlareRange = 56,
             GlareHardness = 0,
-            GlareFactor = 4,
+            GlareFactor = 6.2,
             GlareAngle = -55,
-            GlareConvergence = 40,
-            GlareOppositeFactor = 36,
-            RefFresnelRange = 56,
+            GlareConvergence = 48,
+            GlareOppositeFactor = 46,
+            RefFresnelRange = 42,
             RefFresnelHardness = 0,
-            RefFresnelFactor = 2,
+            RefFresnelFactor = 2.4,
             ShapeRadius = 0.38,
             ShapeRoundness = 2,
             TintA = 0
@@ -60,7 +60,7 @@ internal sealed class GlassBackdrop : IDisposable
     internal void SetInteraction(double x, double y, bool active)
     {
         glareTargetAngle = active ? -55 + Math.Clamp(x, -1, 1) * 10 - Math.Clamp(y, -1, 1) * 5 : -55;
-        glareTargetFactor = active ? 5 : 4;
+        glareTargetFactor = active ? 8.5 : 6.2;
         if (IsAnimating) InteractionChanged?.Invoke();
     }
 
@@ -85,12 +85,12 @@ internal sealed class GlassBackdrop : IDisposable
         {
             opticalScale = scale;
             double rangeScale = Math.Sqrt(scale);
-            Brush.RefThickness = 24 * scale;
-            Brush.RefFactor = Math.Sqrt(1 + (1.014 * 1.014 - 1) * scale * scale);
-            Brush.RefDispersion = .16;
+            Brush.RefThickness = 22 * scale;
+            Brush.RefFactor = Math.Sqrt(1 + (1.024 * 1.024 - 1) * scale * scale);
+            Brush.RefDispersion = .18;
             // The shader's spatial falloff width is proportional to Range squared.
-            Brush.GlareRange = 60 * rangeScale;
-            Brush.RefFresnelRange = 56 * rangeScale;
+            Brush.GlareRange = 56 * rangeScale;
+            Brush.RefFresnelRange = 42 * rangeScale;
         }
     }
 

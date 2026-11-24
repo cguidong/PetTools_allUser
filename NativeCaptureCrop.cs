@@ -11,9 +11,8 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
 {
     // ID3D11Device / ID3D11DeviceContext / ID3D11Texture2D slots from the Windows SDK d3d11.h.
     const int CreateTexture2DSlot = 5, ImmediateContextSlot = 40, CopyRegionSlot = 46, TextureDescriptionSlot = 10;
-    const int MapSlot = 14, UnmapSlot = 15, CopyResourceSlot = 47;
-    IntPtr device, context, texture, staging;
-    IDirect3DSurface? surface;
+    const int MapSlot = 14, UnmapSlot = 15;
+    IntPtr device, context, staging;
     int width, height;
     uint format;
     bool disposed;
@@ -38,7 +37,7 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
         catch { Dispose(); throw; }
     }
 
-    internal IDirect3DSurface Copy(IDirect3DSurface source, int left, int top, int cropWidth, int cropHeight)
+    internal void Copy(IDirect3DSurface source, int left, int top, int cropWidth, int cropHeight)
     {
         ObjectDisposedException.ThrowIf(disposed, this);
         if (left < 0 || top < 0 || cropWidth <= 0 || cropHeight <= 0)
@@ -52,15 +51,15 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
             ((delegate* unmanaged[Stdcall]<IntPtr, TextureDescription*, void>)Slot(input, TextureDescriptionSlot))(input, &original);
             if ((long)left + cropWidth > original.Width || (long)top + cropHeight > original.Height || original.SampleCount != 1)
                 throw new ArgumentOutOfRangeException(nameof(cropWidth), "Crop must fit the source texture.");
-            EnsureTexture(cropWidth, cropHeight, original.Format);
+            EnsureStaging(cropWidth, cropHeight, original.Format);
             var box = new Box
             {
                 Left = (uint)left, Top = (uint)top, Front = 0,
                 Right = checked((uint)(left + cropWidth)), Bottom = checked((uint)(top + cropHeight)), Back = 1
             };
+            // Single-step GPU region copy directly into the CPU-readable staging texture.
             ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, Box*, void>)Slot(context, CopyRegionSlot))
-                (context, texture, 0, 0, 0, 0, input, 0, &box);
-            return surface!;
+                (context, staging, 0, 0, 0, 0, input, 0, &box);
         }
         finally
         {
@@ -75,25 +74,12 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
         ObjectDisposedException.ThrowIf(disposed, this);
         long profileStarted = GlassProfile.Timestamp();
         ArgumentNullException.ThrowIfNull(destination);
-        if (texture == IntPtr.Zero) throw new InvalidOperationException("Copy a capture region before reading pixels.");
+        if (staging == IntPtr.Zero) throw new InvalidOperationException("Copy a capture region before reading pixels.");
         int rowBytes = checked(width * 4);
         if (destination.Length < checked(rowBytes * height))
             throw new ArgumentException("Destination does not fit the capture region.", nameof(destination));
         if (format != 87 && format != 91) // DXGI_FORMAT_B8G8R8A8_UNORM / UNORM_SRGB.
             throw new InvalidOperationException("Expected a BGRA8 capture texture.");
-        if (staging == IntPtr.Zero)
-        {
-            var description = new TextureDescription
-            {
-                Width = (uint)width, Height = (uint)height, MipLevels = 1, ArraySize = 1,
-                Format = format, SampleCount = 1, Usage = 3, CpuAccessFlags = 0x20000
-            };
-            IntPtr created = IntPtr.Zero;
-            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, TextureDescription*, IntPtr, IntPtr*, int>)Slot(device, CreateTexture2DSlot))
-                (device, &description, IntPtr.Zero, &created));
-            staging = created;
-        }
-        ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, void>)Slot(context, CopyResourceSlot))(context, staging, texture);
         MappedResource mapped;
         Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, MappedResource*, int>)Slot(context, MapSlot))
             (context, staging, 0, 1, 0, &mapped));
@@ -113,33 +99,20 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
             GlassProfile.Readback(profileStarted, (long)width * height);
         }
     }
-    void EnsureTexture(int cropWidth, int cropHeight, uint pixelFormat)
+    void EnsureStaging(int cropWidth, int cropHeight, uint pixelFormat)
     {
-        if (surface != null && width == cropWidth && height == cropHeight && format == pixelFormat) return;
+        if (staging != IntPtr.Zero && width == cropWidth && height == cropHeight && format == pixelFormat) return;
         ReleaseTexture();
         var description = new TextureDescription
         {
             Width = (uint)cropWidth, Height = (uint)cropHeight, MipLevels = 1, ArraySize = 1,
-            Format = pixelFormat, SampleCount = 1, BindFlags = 0x28 // Shader resource and render target; GPU-only default usage.
+            Format = pixelFormat, SampleCount = 1, Usage = 3, CpuAccessFlags = 0x20000
         };
-        IntPtr created = IntPtr.Zero, dxgi = IntPtr.Zero, wrapped = IntPtr.Zero;
-        try
-        {
-            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, TextureDescription*, IntPtr, IntPtr*, int>)Slot(device, CreateTexture2DSlot))
-                (device, &description, IntPtr.Zero, &created));
-            var iid = new Guid("cafcb56c-6ac3-4889-bf47-9e23bbd260ec");
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(created, ref iid, out dxgi));
-            Marshal.ThrowExceptionForHR(CreateDirect3D11SurfaceFromDXGISurface(dxgi, out wrapped));
-            surface = MarshalInterface<IDirect3DSurface>.FromAbi(wrapped);
-            texture = created; created = IntPtr.Zero;
-            width = cropWidth; height = cropHeight; format = pixelFormat;
-        }
-        finally
-        {
-            if (wrapped != IntPtr.Zero) Marshal.Release(wrapped);
-            if (dxgi != IntPtr.Zero) Marshal.Release(dxgi);
-            if (created != IntPtr.Zero) Marshal.Release(created);
-        }
+        IntPtr created = IntPtr.Zero;
+        Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, TextureDescription*, IntPtr, IntPtr*, int>)Slot(device, CreateTexture2DSlot))
+            (device, &description, IntPtr.Zero, &created));
+        staging = created;
+        width = cropWidth; height = cropHeight; format = pixelFormat;
     }
 
     // Copies directly from the locked CPU bitmap; avoids a second WinRT buffer and array marshaling.
@@ -186,9 +159,7 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
 
     void ReleaseTexture()
     {
-        surface?.Dispose(); surface = null;
         if (staging != IntPtr.Zero) { Marshal.Release(staging); staging = IntPtr.Zero; }
-        if (texture != IntPtr.Zero) { Marshal.Release(texture); texture = IntPtr.Zero; }
     }
 
     public void Dispose()
@@ -221,6 +192,5 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
     {
         [PreserveSig] int GetBuffer(out IntPtr memory, out uint capacity);
     }
-    [DllImport("d3d11.dll", ExactSpelling = true)]
-    static extern int CreateDirect3D11SurfaceFromDXGISurface(IntPtr dxgiSurface, out IntPtr graphicsSurface);
+
 }

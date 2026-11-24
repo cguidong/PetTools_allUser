@@ -39,12 +39,15 @@ internal sealed class StreamingText : Grid
         if (!animate || !animationSettings.AnimationsEnabled || !IsLoaded || TextWidth <= 0 ||
             string.IsNullOrWhiteSpace(value) || text.Foreground is not SolidColorBrush ink) return;
 
+        var align = text.HorizontalAlignment == HorizontalAlignment.Center ? TextAlignment.Center
+            : text.HorizontalAlignment == HorizontalAlignment.Right ? TextAlignment.Right
+            : text.TextAlignment;
         var line = new RichTextBlock
         {
-            Width = TextWidth, TextWrapping = text.TextWrapping, IsTextSelectionEnabled = false,
+            Width = TextWidth, TextWrapping = text.TextWrapping, TextAlignment = align, IsTextSelectionEnabled = false,
             IsHitTestVisible = false, IsTextScaleFactorEnabled = text.IsTextScaleFactorEnabled, Opacity = 0
         };
-        var paragraph = new Paragraph();
+        var paragraph = new Paragraph { TextAlignment = align };
         var glyphs = new List<(Grid Host, TextBlock Letter)>();
         var characters = StringInfo.GetTextElementEnumerator(value);
         while (characters.MoveNext())

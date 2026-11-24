@@ -11,6 +11,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
 
 namespace OffWorkWidget.WinUI
 {
@@ -49,78 +50,114 @@ namespace OffWorkWidget.WinUI
             try { return await ShowAsync(root, store, mode, theme: theme); }
             finally { activeRoots.Remove(root); }
         }
+
         static async Task<bool> ShowAsync(XamlRoot root, PrivacyStore store, Mode mode, bool allowHost = true, Window? hostedWindow = null, ElementTheme? theme = null)
         {
             if (root == null) throw new ArgumentNullException(nameof(root));
             if (store == null) throw new ArgumentNullException(nameof(store));
-            if (allowHost && (root.Size.Width < 320 || root.Size.Height < RequiredHeight(mode)))
+            if (allowHost && (root.Size.Width < 340 || root.Size.Height < RequiredHeight(mode)))
                 return await ShowHostedAsync(root, store, mode, theme);
             var selectedTheme = ResolveTheme(root, theme);
             bool dark = selectedTheme == ElementTheme.Dark;
             var current = CreatePasswordBox(dark);
             var next = CreatePasswordBox(dark);
             var confirm = CreatePasswordBox(dark);
-            var consent = new CheckBox
-            {
-                Content = new TextBlock { Text = "我确认清除原密码，并将薪资归零", TextWrapping = TextWrapping.Wrap }
-            };
+            bool consentChecked = false;
+            var consent = CreateAnimatedCheckBox("确认清除原密码并将薪资归零", dark, checkedState => consentChecked = checkedState);
             var error = new TextBlock
             {
+                FontSize = 12,
                 TextWrapping = TextWrapping.Wrap,
-                Foreground = new SolidColorBrush(Colors.OrangeRed),
+                Foreground = DangerBrush(dark),
                 Visibility = Visibility.Collapsed
             };
-            var panel = new StackPanel { Spacing = 10, Width = Math.Min(284, Math.Max(200, root.Size.Width - 40)) };
-            string help = mode == Mode.Unlock ? "验证后显示当前请求查看的金额。" :
-                mode == Mode.Reset ? "重置会清除原密码并将薪资归零，无法恢复。" :
-                mode == Mode.Change ? "输入原密码后修改，已有薪资会保留。" :
-                "首次使用：请设置 4–20 位金额密码。隐藏金额无需密码，重新显示时需要验证。";
-            var description = new TextBlock { Text = help, FontSize = 12, TextWrapping = TextWrapping.Wrap };
-            if (mode == Mode.Reset) description.Foreground = new SolidColorBrush(Colors.OrangeRed);
-            panel.Children.Add(description);
-            if (mode == Mode.Unlock || mode == Mode.Change)
-                AddPassword(panel, mode == Mode.Unlock ? "金额密码" : "原密码", current);
-            if (mode != Mode.Unlock)
+
+            var panel = new StackPanel
             {
-                AddPassword(panel, "新密码 · 4–20 位", next);
-                AddPassword(panel, "再次输入新密码", confirm);
-            }
-            if (mode == Mode.Reset) panel.Children.Add(consent);
-            panel.Children.Add(error);
+                Spacing = 12,
+                HorizontalAlignment = HorizontalAlignment.Stretch
+            };
+            string help = mode == Mode.Unlock ? "验证后显示当前请求的金额。" :
+                mode == Mode.Reset ? "将清除原密码并归零薪资，无法恢复。" :
+                mode == Mode.Change ? "输入原密码后修改，薪资将保留。" :
+                "请设置 4–20 位密码，重新显示金额时需验证。";
+            var description = new TextBlock
+            {
+                Text = help,
+                FontSize = 12.5,
+                LineHeight = 18,
+                Foreground = mode == Mode.Reset ? DangerBrush(dark) : SubInkBrush(dark),
+                TextWrapping = TextWrapping.Wrap
+            };
+            panel.Children.Add(description);
+
             bool resetRequested = false;
             bool submitting = false, closed = false;
             using var cancellation = new CancellationTokenSource();
-            var form = new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+
+            var form = new ScrollViewer
+            {
+                Content = panel,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+                HorizontalScrollMode = ScrollMode.Disabled,
+                VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            };
+            var formHost = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+            formHost.Children.Add(form);
+            WinUI.InputFocusShadow.InstallBlankClickBlur(formHost);
+
             var dialog = new ContentDialog
             {
                 XamlRoot = root,
                 RequestedTheme = selectedTheme,
-                Background = SurfaceBrush(dark), BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(14),
+                FontFamily = AppTypography.Ui,
+                Background = SurfaceBrush(dark),
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(14),
                 Title = mode == Mode.Unlock ? "验证密码" : mode == Mode.Create ? "设置金额密码" :
                     mode == Mode.Change ? "修改金额密码" : "忘记密码 · 重置",
-                Content = form,
+                Content = formHost,
                 PrimaryButtonText = mode == Mode.Unlock ? "验证并显示" : mode == Mode.Reset ? "归零并重设" : "保存密码",
                 CloseButtonText = "取消",
-                DefaultButton = ContentDialogButton.Primary
+                DefaultButton = ContentDialogButton.None
             };
-            StyleDialog(dialog, dark, hostedWindow != null);
+
+            Button? forgotButton = null;
             if (mode == Mode.Unlock || mode == Mode.Change)
             {
-                var forgot = new Button
-                {
-                    Content = "忘记密码？",
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    Padding = new Thickness(8, 6, 8, 6),
-                    BorderThickness = new Thickness(0),
-                    Background = FieldBrush(dark)
-                };
-                forgot.Click += (_, _) => { if (submitting) return; resetRequested = true; dialog.Hide(); };
-                panel.Children.Add(forgot);
+                forgotButton = CreateLinkButton("忘记密码？", dark);
+                forgotButton.Click += (_, _) => { if (submitting) return; resetRequested = true; dialog.Hide(); };
             }
+
+            if (mode == Mode.Unlock || mode == Mode.Change)
+                AddPassword(panel, mode == Mode.Unlock ? "金额密码" : "原密码", current, dark, forgotButton);
+            if (mode != Mode.Unlock)
+            {
+                AddPassword(panel, "新密码 · 4–20 位", next, dark);
+                AddPassword(panel, "再次输入新密码", confirm, dark);
+            }
+            if (mode == Mode.Reset) panel.Children.Add(consent);
+            panel.Children.Add(error);
+
+            StyleDialog(dialog, dark, hostedWindow != null, mode == Mode.Reset);
             WinUI.UiTypography.Apply(dialog, dark);
             bool succeeded = false;
+            Button? primaryBtnRef = null;
+            void HandleEnter(object sender, Microsoft.UI.Xaml.Input.KeyRoutedEventArgs e)
+            {
+                if (e.Key != Windows.System.VirtualKey.Enter || submitting || primaryBtnRef == null) return;
+                e.Handled = true;
+                var peer = new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(primaryBtnRef);
+                (peer.GetPattern(Microsoft.UI.Xaml.Automation.Peers.PatternInterface.Invoke) as Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)?.Invoke();
+            }
+            current.KeyDown += HandleEnter;
+            next.KeyDown += HandleEnter;
+            confirm.KeyDown += HandleEnter;
             dialog.Opened += delegate
             {
+                primaryBtnRef = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is Button b && b.Name == "PrimaryButton") as Button;
                 (mode == Mode.Unlock || mode == Mode.Change ? current : next).Focus(FocusState.Programmatic);
                 if (hostedWindow != null) FitHostedDialog(hostedWindow, root, dialog, panel);
             };
@@ -162,7 +199,7 @@ namespace OffWorkWidget.WinUI
                     {
                         PrivacyStore.ValidatePassword(next.Password);
                         if (next.Password != confirm.Password) throw new ArgumentException("两次输入的新密码不一致。");
-                        if (mode == Mode.Reset && consent.IsChecked != true)
+                        if (mode == Mode.Reset && !consentChecked)
                             throw new ArgumentException("请先确认清除原密码并将薪资归零。");
                         if (mode == Mode.Create) await store.SetInitialPasswordAsync(next.Password, cancellation.Token);
                         else if (mode == Mode.Change) await store.ChangePasswordAsync(current.Password, next.Password, cancellation.Token);
@@ -219,7 +256,7 @@ namespace OffWorkWidget.WinUI
 
         static async Task<bool> ShowHostedAsync(XamlRoot source, PrivacyStore store, Mode mode, ElementTheme? requestedTheme)
         {
-            var theme = ElementTheme.Light;
+            var theme = ResolveTheme(source, requestedTheme);
             var host = new Window { Title = "薪资隐私" };
             var content = new Grid
             {
@@ -301,7 +338,7 @@ namespace OffWorkWidget.WinUI
             var owner = AppWindow.GetFromWindowId(ownerId);
             double scale = Math.Max(1, GetDpiForWindow(Win32Interop.GetWindowFromWindowId(ownerId)) / 96.0);
             var area = DisplayArea.GetFromWindowId(ownerId, DisplayAreaFallback.Nearest).WorkArea;
-            int width = Math.Min(area.Width, (int)Math.Ceiling(324 * scale));
+            int width = Math.Min(area.Width, (int)Math.Ceiling(344 * scale));
             int height = Math.Min(area.Height, (int)Math.Ceiling((RequiredHeight(mode) + 12) * scale));
             int x = Math.Clamp(owner.Position.X + (owner.Size.Width - width) / 2, area.X, area.X + area.Width - width);
             int y = Math.Clamp(owner.Position.Y + (owner.Size.Height - height) / 2, area.Y, area.Y + area.Height - height);
@@ -315,7 +352,7 @@ namespace OffWorkWidget.WinUI
                 HideDialogs(VisualTreeHelper.GetChild(element, i));
         }
 
-        static double RequiredHeight(Mode mode) => mode == Mode.Unlock ? 272 : mode == Mode.Create ? 308 : mode == Mode.Change ? 416 : 352;
+        static double RequiredHeight(Mode mode) => mode == Mode.Unlock ? 264 : mode == Mode.Create ? 326 : mode == Mode.Change ? 416 : 362;
 
         [DllImport("user32.dll")]
         static extern bool EnableWindow(IntPtr window, bool enabled);
@@ -329,7 +366,13 @@ namespace OffWorkWidget.WinUI
         static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);
         [DllImport("user32.dll")]
         static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
-        static ElementTheme ResolveTheme(XamlRoot root, ElementTheme? requested) => ElementTheme.Light;
+
+        static ElementTheme ResolveTheme(XamlRoot root, ElementTheme? requested)
+        {
+            if (requested is ElementTheme.Dark or ElementTheme.Light) return requested.Value;
+            if (root?.Content is FrameworkElement fe && fe.ActualTheme is ElementTheme.Dark or ElementTheme.Light) return fe.ActualTheme;
+            return ElementTheme.Light;
+        }
 
         static void FitHostedDialog(Window host, XamlRoot root, ContentDialog dialog, StackPanel panel)
         {
@@ -340,25 +383,234 @@ namespace OffWorkWidget.WinUI
                 var title = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is ContentControl c && c.Name == "Title") as FrameworkElement;
                 var command = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is Grid g && g.Name == "CommandSpace") as FrameworkElement;
                 if (title == null || command == null) return;
-                panel.Measure(new Windows.Foundation.Size(panel.Width, double.PositiveInfinity));
+                double measureWidth = Math.Max(220, root.Size.Width - 40);
+                panel.Measure(new Windows.Foundation.Size(measureWidth, double.PositiveInfinity));
                 double dpi = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(host)) / 96d;
                 int inset = Math.Max(0, host.AppWindow.Size.Height - (int)Math.Round(root.Size.Height * dpi));
-                int height = (int)Math.Ceiling((panel.DesiredSize.Height + title.ActualHeight + 8 + 32 + command.ActualHeight + 16) * dpi) + inset;
+                int height = (int)Math.Ceiling((panel.DesiredSize.Height + title.ActualHeight + 12 + 36 + command.ActualHeight + 20) * dpi) + inset;
                 var area = DisplayArea.GetFromWindowId(host.AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
                 height = Math.Min(height, area.Height);
                 int y = Math.Clamp(host.AppWindow.Position.Y + (host.AppWindow.Size.Height - height) / 2, area.Y, area.Y + area.Height - height);
                 host.AppWindow.MoveAndResize(new RectInt32(host.AppWindow.Position.X, y, host.AppWindow.Size.Width, height));
             });
         }
-        static SolidColorBrush SurfaceBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 37, 38, 43) : Colors.White);
-        static SolidColorBrush FieldBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 53, 54, 61) : ColorHelper.FromArgb(255, 230, 231, 237));
 
-        static void StyleDialog(ContentDialog dialog, bool dark, bool hosted)
+        static SolidColorBrush SurfaceBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 37, 38, 43) : Colors.White);
+        static SolidColorBrush InkBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 242, 242, 247) : ColorHelper.FromArgb(255, 28, 28, 30));
+        static SolidColorBrush SubInkBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 174, 174, 182) : ColorHelper.FromArgb(255, 107, 107, 116));
+        static SolidColorBrush AccentBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 10, 132, 255) : ColorHelper.FromArgb(255, 0, 122, 255));
+        static SolidColorBrush DangerBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 255, 105, 97) : ColorHelper.FromArgb(255, 217, 48, 37));
+        static SolidColorBrush FieldBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 50, 52, 59) : ColorHelper.FromArgb(255, 243, 244, 247));
+        static SolidColorBrush FieldFocusBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 58, 60, 68) : Colors.White);
+        static SolidColorBrush SecondaryButtonBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 58, 60, 68) : ColorHelper.FromArgb(255, 236, 238, 242));
+        static SolidColorBrush SecondaryButtonHoverBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 69, 72, 82) : ColorHelper.FromArgb(255, 226, 229, 235));
+        static SolidColorBrush SecondaryButtonPressedBrush(bool dark) => new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 80, 83, 94) : ColorHelper.FromArgb(255, 216, 220, 228));
+
+        static Button CreateAnimatedCheckBox(string text, bool dark, Action<bool> onChanged)
+        {
+            bool isChecked = false;
+            var transparent = new SolidColorBrush(Colors.Transparent);
+            var idleBorder = new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 92, 95, 106) : ColorHelper.FromArgb(255, 194, 198, 208));
+            var checkedFill = new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 255, 69, 58) : ColorHelper.FromArgb(255, 229, 57, 53));
+            var boxScale = new ScaleTransform { ScaleX = 1, ScaleY = 1 };
+
+            var fillLayer = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(5.5),
+                Background = checkedFill,
+                Opacity = 0,
+                IsHitTestVisible = false
+            };
+
+            var checkGeom = new PathGeometry();
+            var fig = new PathFigure { StartPoint = new Windows.Foundation.Point(4.0, 9.2), IsClosed = false };
+            fig.Segments.Add(new LineSegment { Point = new Windows.Foundation.Point(7.4, 12.6) });
+            fig.Segments.Add(new LineSegment { Point = new Windows.Foundation.Point(14.0, 5.6) });
+            checkGeom.Figures.Add(fig);
+
+            var checkPath = new Microsoft.UI.Xaml.Shapes.Path
+            {
+                Data = checkGeom,
+                Stroke = new SolidColorBrush(Colors.White),
+                StrokeThickness = 2.0,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                StrokeLineJoin = PenLineJoin.Round,
+                StrokeDashArray = new DoubleCollection { 16, 16 },
+                StrokeDashOffset = 16,
+                Opacity = 0,
+                IsHitTestVisible = false
+            };
+
+            var boxBorder = new Border
+            {
+                Width = 18,
+                Height = 18,
+                CornerRadius = new CornerRadius(5.5),
+                BorderThickness = new Thickness(1.5),
+                BorderBrush = idleBorder,
+                Background = transparent,
+                IsHitTestVisible = false
+            };
+            var boxGrid = new Grid
+            {
+                Width = 18,
+                Height = 18,
+                RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5),
+                RenderTransform = boxScale,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            boxGrid.Children.Add(boxBorder);
+            boxGrid.Children.Add(fillLayer);
+            boxGrid.Children.Add(checkPath);
+
+            var row = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 9,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            row.Children.Add(boxGrid);
+            row.Children.Add(new TextBlock
+            {
+                Text = text,
+                FontSize = 12.5,
+                Foreground = InkBrush(dark),
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.Wrap
+            });
+
+            var btn = new Button
+            {
+                Content = row,
+                Background = transparent,
+                BorderThickness = new Thickness(0),
+                Padding = new Thickness(0, 4, 4, 4),
+                MinWidth = 0,
+                MinHeight = 28,
+                Margin = new Thickness(0, 2, 0, 0),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                CornerRadius = new CornerRadius(6)
+            };
+            AutomationProperties.SetName(btn, text);
+            foreach (string state in new[] { "", "PointerOver", "Pressed" })
+            {
+                btn.Resources["ButtonBackground" + state] = transparent;
+                btn.Resources["ButtonBorderBrush" + state] = transparent;
+            }
+
+            Storyboard? activeAnim = null;
+            btn.Click += (_, _) =>
+            {
+                isChecked = !isChecked;
+                onChanged(isChecked);
+                activeAnim?.Stop();
+                boxBorder.BorderBrush = isChecked ? checkedFill : idleBorder;
+
+                var sb = new Storyboard();
+                var easeOut = new CubicEase { EasingMode = EasingMode.EaseOut };
+
+                var fillAnim = new DoubleAnimation
+                {
+                    To = isChecked ? 1.0 : 0.0,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(isChecked ? 150 : 120)),
+                    EasingFunction = easeOut
+                };
+                Storyboard.SetTarget(fillAnim, fillLayer);
+                Storyboard.SetTargetProperty(fillAnim, "Opacity");
+                sb.Children.Add(fillAnim);
+
+                var pathOpacity = new DoubleAnimation
+                {
+                    To = isChecked ? 1.0 : 0.0,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(isChecked ? 120 : 90))
+                };
+                Storyboard.SetTarget(pathOpacity, checkPath);
+                Storyboard.SetTargetProperty(pathOpacity, "Opacity");
+                sb.Children.Add(pathOpacity);
+
+                var dashAnim = new DoubleAnimation
+                {
+                    From = isChecked ? 16.0 : checkPath.StrokeDashOffset,
+                    To = isChecked ? 0.0 : 16.0,
+                    BeginTime = isChecked ? TimeSpan.FromMilliseconds(55) : TimeSpan.Zero,
+                    Duration = new Duration(TimeSpan.FromMilliseconds(isChecked ? 210 : 120)),
+                    EasingFunction = easeOut,
+                    EnableDependentAnimation = true
+                };
+                Storyboard.SetTarget(dashAnim, checkPath);
+                Storyboard.SetTargetProperty(dashAnim, "StrokeDashOffset");
+                sb.Children.Add(dashAnim);
+
+                foreach (string prop in new[] { "ScaleX", "ScaleY" })
+                {
+                    var pop = new DoubleAnimationUsingKeyFrames();
+                    if (isChecked)
+                    {
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(0), Value = 1.0 });
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(75), Value = 0.85, EasingFunction = easeOut });
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(165), Value = 1.10, EasingFunction = easeOut });
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(245), Value = 1.0, EasingFunction = easeOut });
+                    }
+                    else
+                    {
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(0), Value = 1.0 });
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(80), Value = 0.92, EasingFunction = easeOut });
+                        pop.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(170), Value = 1.0, EasingFunction = easeOut });
+                    }
+                    Storyboard.SetTarget(pop, boxScale);
+                    Storyboard.SetTargetProperty(pop, prop);
+                    sb.Children.Add(pop);
+                }
+
+                activeAnim = sb;
+                sb.Begin();
+            };
+            return btn;
+        }
+
+        static Button CreateLinkButton(string text, bool dark)
         {
             var transparent = new SolidColorBrush(Colors.Transparent);
-            dialog.Resources["ContentDialogMinWidth"] = 300d;
-            dialog.Resources["ContentDialogPadding"] = new Thickness(16);
-            dialog.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 8);
+            var accent = AccentBrush(dark);
+            var hoverBg = new SolidColorBrush(dark ? ColorHelper.FromArgb(30, 10, 132, 255) : ColorHelper.FromArgb(20, 0, 122, 255));
+            var pressedBg = new SolidColorBrush(dark ? ColorHelper.FromArgb(48, 10, 132, 255) : ColorHelper.FromArgb(36, 0, 122, 255));
+            var btn = new Button
+            {
+                Content = text,
+                FontSize = 12.5,
+                Foreground = accent,
+                Background = transparent,
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(6, 2, 6, 2),
+                MinWidth = 0,
+                MinHeight = 0,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Right
+            };
+            btn.Resources["ButtonBackground"] = transparent;
+            btn.Resources["ButtonBackgroundPointerOver"] = hoverBg;
+            btn.Resources["ButtonBackgroundPressed"] = pressedBg;
+            btn.Resources["ButtonForeground"] = accent;
+            btn.Resources["ButtonForegroundPointerOver"] = accent;
+            btn.Resources["ButtonForegroundPressed"] = accent;
+            btn.Resources["ButtonBorderBrush"] = transparent;
+            btn.Resources["ButtonBorderBrushPointerOver"] = transparent;
+            btn.Resources["ButtonBorderBrushPressed"] = transparent;
+            return btn;
+        }
+
+        static void StyleDialog(ContentDialog dialog, bool dark, bool hosted, bool destructive)
+        {
+            var transparent = new SolidColorBrush(Colors.Transparent);
+            dialog.Resources["ContentDialogMinWidth"] = hosted ? 320d : 316d;
+            dialog.Resources["ContentDialogMaxWidth"] = 356d;
+            dialog.Resources["ContentDialogPadding"] = new Thickness(20, 18, 20, 18);
+            dialog.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 6);
             dialog.Resources["ContentDialogTopOverlay"] = transparent;
             dialog.Resources["ContentDialogSeparatorThickness"] = new Thickness(0);
             dialog.Resources["ContentDialogBorderWidth"] = new Thickness(0);
@@ -369,23 +621,77 @@ namespace OffWorkWidget.WinUI
                 dialog.Resources["ContentDialogSmokeFill"] = transparent;
                 dialog.Resources["ContentDialogLightDismissOverlayBackground"] = transparent;
             }
-            dialog.Resources["AccentButtonBackground"] = new SolidColorBrush(ColorHelper.FromArgb(255, 0, 122, 255));
-            dialog.Resources["AccentButtonBackgroundPointerOver"] = new SolidColorBrush(ColorHelper.FromArgb(255, 0, 112, 240));
-            dialog.Resources["AccentButtonBackgroundPressed"] = new SolidColorBrush(ColorHelper.FromArgb(255, 0, 100, 220));
+
+            var primaryBg = destructive
+                ? new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 255, 69, 58) : ColorHelper.FromArgb(255, 229, 57, 53))
+                : new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 10, 132, 255) : ColorHelper.FromArgb(255, 0, 122, 255));
+            var primaryHover = destructive
+                ? new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 255, 92, 82) : ColorHelper.FromArgb(255, 211, 47, 47))
+                : new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 41, 151, 255) : ColorHelper.FromArgb(255, 0, 110, 235));
+            var primaryPressed = destructive
+                ? new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 224, 58, 48) : ColorHelper.FromArgb(255, 198, 40, 40))
+                : new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 0, 113, 227) : ColorHelper.FromArgb(255, 0, 96, 210));
+
+            dialog.Resources["AccentButtonBackground"] = primaryBg;
+            dialog.Resources["AccentButtonBackgroundPointerOver"] = primaryHover;
+            dialog.Resources["AccentButtonBackgroundPressed"] = primaryPressed;
+
+            dialog.Resources["ButtonBackground"] = SecondaryButtonBrush(dark);
+            dialog.Resources["ButtonBackgroundPointerOver"] = SecondaryButtonHoverBrush(dark);
+            dialog.Resources["ButtonBackgroundPressed"] = SecondaryButtonPressedBrush(dark);
+            var secondaryFg = InkBrush(dark);
             foreach (string state in new[] { "", "PointerOver", "Pressed" })
             {
                 dialog.Resources["AccentButtonForeground" + state] = new SolidColorBrush(Colors.White);
                 dialog.Resources["AccentButtonBorderBrush" + state] = transparent;
+                dialog.Resources["ButtonForeground" + state] = secondaryFg;
                 dialog.Resources["ButtonBorderBrush" + state] = transparent;
             }
-            var primary = ActionStyle(dark, true);
-            dialog.PrimaryButtonStyle = primary;
-            dialog.CloseButtonStyle = ActionStyle(dark, false);
+
+            var primaryStyle = ActionStyle(dark, true, primaryBg);
+            var closeStyle = ActionStyle(dark, false, SecondaryButtonBrush(dark));
+            dialog.Resources["AccentButtonStyle"] = primaryStyle;
+            dialog.PrimaryButtonStyle = primaryStyle;
+            dialog.CloseButtonStyle = closeStyle;
             dialog.Opened += (_, _) =>
             {
                 foreach (var element in Descendants(dialog))
                 {
-                    if (element is ContentControl title && title.Name == "Title") title.FontSize = 18;
+                    if (element is ContentControl title && title.Name == "Title")
+                    {
+                        title.FontFamily = AppTypography.Ui;
+                        title.FontSize = 18;
+                        title.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                    }
+                    if (element is Button actionBtn && (actionBtn.Name == "PrimaryButton" || actionBtn.Name == "CloseButton"))
+                    {
+                        bool isPrimary = actionBtn.Name == "PrimaryButton";
+                        actionBtn.Height = 38;
+                        actionBtn.MinHeight = 38;
+                        actionBtn.CornerRadius = new CornerRadius(10);
+                        actionBtn.FontFamily = AppTypography.Ui;
+                        actionBtn.FontSize = 14;
+                        actionBtn.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                        actionBtn.Padding = new Thickness(12, 0, 12, 0);
+                        actionBtn.BorderThickness = new Thickness(0);
+                        var fg = isPrimary ? new SolidColorBrush(Colors.White) : InkBrush(dark);
+                        actionBtn.Background = isPrimary ? primaryBg : SecondaryButtonBrush(dark);
+                        actionBtn.Foreground = fg;
+                        actionBtn.Resources["ButtonBackground"] = isPrimary ? primaryBg : SecondaryButtonBrush(dark);
+                        actionBtn.Resources["ButtonBackgroundPointerOver"] = isPrimary ? primaryHover : SecondaryButtonHoverBrush(dark);
+                        actionBtn.Resources["ButtonBackgroundPressed"] = isPrimary ? primaryPressed : SecondaryButtonPressedBrush(dark);
+                        actionBtn.Resources["ButtonForeground"] = fg;
+                        actionBtn.Resources["ButtonForegroundPointerOver"] = fg;
+                        actionBtn.Resources["ButtonForegroundPressed"] = fg;
+                        actionBtn.Resources["ButtonBorderBrush"] = transparent;
+                        actionBtn.Resources["ButtonBorderBrushPointerOver"] = transparent;
+                        actionBtn.Resources["ButtonBorderBrushPressed"] = transparent;
+                    }
+                    if (element is Grid command && command.Name == "CommandSpace")
+                    {
+                        command.Padding = new Thickness(20, 4, 20, 18);
+                        command.Background = transparent;
+                    }
                     if (hosted && element is Border body && body.Name == "BackgroundElement")
                     {
                         body.Margin = new Thickness(0); body.CornerRadius = new CornerRadius(0);
@@ -395,17 +701,20 @@ namespace OffWorkWidget.WinUI
             };
         }
 
-        static Style ActionStyle(bool dark, bool primary)
+        static Style ActionStyle(bool dark, bool primary, SolidColorBrush background)
         {
             var style = new Style(typeof(Button));
             style.Setters.Add(new Setter(Control.MinWidthProperty, 0d));
-            style.Setters.Add(new Setter(Control.MinHeightProperty, 36d));
-            style.Setters.Add(new Setter(Control.FontSizeProperty, 13d));
-            style.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(8)));
+            style.Setters.Add(new Setter(FrameworkElement.HeightProperty, 38d));
+            style.Setters.Add(new Setter(Control.MinHeightProperty, 38d));
+            style.Setters.Add(new Setter(Control.FontFamilyProperty, AppTypography.Ui));
+            style.Setters.Add(new Setter(Control.FontSizeProperty, 14d));
+            style.Setters.Add(new Setter(Control.FontWeightProperty, Microsoft.UI.Text.FontWeights.SemiBold));
+            style.Setters.Add(new Setter(Control.CornerRadiusProperty, new CornerRadius(10)));
             style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(0)));
-            style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(10, 6, 10, 6)));
-            style.Setters.Add(new Setter(Control.BackgroundProperty, primary ? new SolidColorBrush(ColorHelper.FromArgb(255, 0, 122, 255)) : FieldBrush(dark)));
-            style.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(primary || dark ? Colors.White : ColorHelper.FromArgb(255, 28, 28, 30))));
+            style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(12, 0, 12, 0)));
+            style.Setters.Add(new Setter(Control.BackgroundProperty, background));
+            style.Setters.Add(new Setter(Control.ForegroundProperty, primary ? new SolidColorBrush(Colors.White) : InkBrush(dark)));
             return style;
         }
 
@@ -424,23 +733,33 @@ namespace OffWorkWidget.WinUI
 
         static PasswordBox CreatePasswordBox(bool dark)
         {
+            var fieldBg = FieldBrush(dark);
+            var focusBg = FieldFocusBrush(dark);
+            var transparent = new SolidColorBrush(Colors.Transparent);
             var input = new PasswordBox
             {
-                MaxLength = 20, FontSize = 13, MinHeight = 38,
-                BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(8),
-                Background = FieldBrush(dark),
-                VerticalContentAlignment = VerticalAlignment.Center, Padding = new Thickness(10, 7, 10, 7)
+                MaxLength = 20,
+                FontSize = 13.5,
+                MinHeight = 38,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(9),
+                Background = fieldBg,
+                Foreground = InkBrush(dark),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Padding = new Thickness(11, 7, 11, 7)
             };
             foreach (string state in new[] { "", "PointerOver", "Focused", "Disabled" })
             {
-                input.Resources["TextControlBorderBrush" + state] = new SolidColorBrush(Colors.Transparent);
-                input.Resources["TextControlBackground" + state] = FieldBrush(dark);
+                input.Resources["TextControlBorderBrush" + state] = transparent;
+                input.Resources["TextControlBackground" + state] = state == "Focused" ? focusBg : fieldBg;
             }
             input.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
             input.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
             input.Loaded += (_, _) => { input.ApplyTemplate(); CenterPasswordContent(input); };
             return input;
         }
+
         static void CenterPasswordContent(DependencyObject element)
         {
             // The native template does not bind VerticalContentAlignment to its editor.
@@ -453,12 +772,40 @@ namespace OffWorkWidget.WinUI
                 CenterPasswordContent(VisualTreeHelper.GetChild(element, i));
         }
 
-        static void AddPassword(StackPanel panel, string label, PasswordBox input)
+        static void AddPassword(StackPanel panel, string label, PasswordBox input, bool dark, Button? trailingAction = null)
         {
             AutomationProperties.SetName(input, label);
-            var field = new StackPanel { Spacing = 6 };
-            field.Children.Add(new TextBlock { Text = label, FontSize = 13 });
-            field.Children.Add(WinUI.InputFocusShadow.Wrap(input));
+            var field = new StackPanel { Spacing = 6, HorizontalAlignment = HorizontalAlignment.Stretch };
+            if (trailingAction != null)
+            {
+                var header = new Grid { HorizontalAlignment = HorizontalAlignment.Stretch };
+                header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                header.Children.Add(new TextBlock
+                {
+                    Text = label,
+                    FontSize = 13,
+                    FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                    Foreground = InkBrush(dark),
+                    VerticalAlignment = VerticalAlignment.Center
+                });
+                Grid.SetColumn(trailingAction, 1);
+                header.Children.Add(trailingAction);
+                field.Children.Add(header);
+            }
+            else
+            {
+                field.Children.Add(new TextBlock
+                {
+                    Text = label,
+                    FontSize = 13,
+                    FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                    Foreground = InkBrush(dark)
+                });
+            }
+            var wrapped = WinUI.InputFocusShadow.Wrap(input);
+            wrapped.HorizontalAlignment = HorizontalAlignment.Stretch;
+            field.Children.Add(wrapped);
             panel.Children.Add(field);
         }
     }

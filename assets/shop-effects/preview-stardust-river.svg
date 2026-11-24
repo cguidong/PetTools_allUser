@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="sbg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#111827"/>
+      <stop offset="100%" stop-color="#1e1b3a"/>
+    </linearGradient>
+    <linearGradient id="sriv" x1="10" y1="48" x2="54" y2="16" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.25"/>
+      <stop offset="50%" stop-color="#a78bfa" stop-opacity="0.78"/>
+      <stop offset="100%" stop-color="#7dd3fc" stop-opacity="0.25"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#sbg)"/>
+  <path d="M10 46 C22 38, 34 36, 54 18" stroke="url(#sriv)" stroke-width="6" stroke-linecap="round"/>
+  <path d="M12 50 C26 42, 38 30, 52 22" stroke="#93c5fd" stroke-opacity="0.35" stroke-width="3" stroke-linecap="round"/>
+  <circle cx="20" cy="40" r="2" fill="#e0f2fe"/>
+  <circle cx="31" cy="34" r="2.4" fill="#ddd6fe"/>
+  <circle cx="42" cy="26" r="2" fill="#bae6fd"/>
+  <circle cx="48" cy="20" r="1.6" fill="#ffffff"/>
+</svg>
