@@ -10,7 +10,7 @@ namespace OffWorkWidget.WinUI;
 internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 {
     public const int BandCount = 20;
-    private const int FftSize = 256;
+    private const int FftSize = 1024;
     private const uint AudclntStreamflagsLoopback = 0x00020000;
     private const uint AudclntBufferflagsSilent = 0x2;
     private const uint ClsctxAll = 23;
@@ -37,6 +37,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 
     private readonly object bandGate = new();
     private readonly float[] sharedBands = new float[BandCount];
+    private readonly double[] bandMeanDb = new double[BandCount];
+    private bool bandMeanInitialized;
     private float sharedLow, sharedMid, sharedHigh;
     private long lastActiveAudioTick;
     private volatile bool running;
@@ -252,30 +254,66 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 
         int half = FftSize / 2;
         double binHz = (double)sampleRate / FftSize;
-        // Map 20 logarithmic bands across 45 Hz .. 11000 Hz
-        const double minFreq = 45.0;
-        double maxFreq = Math.Min(11000.0, sampleRate * 0.45);
+        // Map 20 distinct logarithmic bands across 60 Hz .. 4800 Hz (active musical core across all genres)
+        const double minFreq = 60.0;
+        double maxFreq = Math.Min(4800.0, sampleRate * 0.40);
         double logRatio = Math.Log(maxFreq / minFreq);
+
+        Span<double> rawBars = stackalloc double[BandCount];
+        int prevBin = 0;
 
         for (int b = 0; b < BandCount; b++)
         {
             double f0 = minFreq * Math.Exp(logRatio * b / BandCount);
             double f1 = minFreq * Math.Exp(logRatio * (b + 1) / BandCount);
-            int bin0 = Math.Clamp((int)Math.Floor(f0 / binHz), 1, half - 1);
+            int bin0 = Math.Clamp(Math.Max(prevBin + 1, (int)Math.Floor(f0 / binHz)), 1, half - 1);
             int bin1 = Math.Clamp((int)Math.Ceiling(f1 / binHz), bin0, half - 1);
-            double sum = 0;
-            int cnt = 0;
+            prevBin = bin0;
+
+            double sumSq = 0;
+            double peak = 0;
+            int cnt = bin1 - bin0 + 1;
             for (int k = bin0; k <= bin1; k++)
             {
                 double mag = Math.Sqrt(re[k] * re[k] + im[k] * im[k]) / (FftSize * 0.25);
-                sum += mag;
-                cnt++;
+                sumSq += mag * mag;
+                if (mag > peak) peak = mag;
             }
-            double avg = cnt > 0 ? sum / cnt : 0;
-            // Gentle high-frequency tilt compensation + perceptual compression
-            double boost = 1.0 + (b / (double)(BandCount - 1)) * 1.45;
-            double scaled = Math.Log10(1.0 + avg * boost * 14.0) / 1.15;
-            outBands[b] = (float)Math.Clamp(scaled, 0.0, 1.0);
+            double rms = Math.Sqrt(sumSq / cnt);
+            double energy = 0.65 * peak + 0.35 * rms;
+
+            // True logarithmic dB scale + gentle +18 dB treble shelf neutralizes 30x linear bass-vs-treble ratio
+            double t = b / (double)(BandCount - 1);
+            double db = 20.0 * Math.Log10(Math.Max(energy, 1e-6)) + t * 18.0;
+
+            // Per-band adaptive running mean in dB: adapts automatically to any system volume & song EQ
+            if (!bandMeanInitialized)
+            {
+                bandMeanDb[b] = db;
+            }
+            else if (db > -72.0)
+            {
+                bandMeanDb[b] = bandMeanDb[b] * 0.96 + db * 0.04;
+            }
+
+            // Center a 12.5 dB dynamic window on each band's own running mean:
+            // valleys (-5 dB) drop low, steady notes sit mid-height, beats/vocals/cymbals (+7 dB) punch to the top!
+            double norm = (db - (bandMeanDb[b] - 5.0)) / 12.5;
+            if (db < -72.0) norm = 0.0;
+            else if (db < -58.0) norm *= (db + 72.0) / 14.0;
+
+            double v = Math.Pow(Math.Clamp(norm, 0.0, 1.0), 1.45);
+            rawBars[b] = v;
+        }
+        bandMeanInitialized = true;
+
+        // Subtle spatial smoothing (76% self + 12% each neighbor) for organic undulating waves across all 20 bars
+        for (int b = 0; b < BandCount; b++)
+        {
+            double prev = b > 0 ? rawBars[b - 1] : rawBars[b];
+            double next = b < BandCount - 1 ? rawBars[b + 1] : rawBars[b];
+            double smooth = rawBars[b] * 0.76 + (prev + next) * 0.12;
+            outBands[b] = (float)Math.Clamp(smooth, 0.0, 1.0);
         }
     }
 
@@ -290,7 +328,10 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
         lock (bandGate)
         {
             for (int i = 0; i < BandCount; i++)
-                sharedBands[i] = sharedBands[i] * 0.45f + bands[i] * 0.55f;
+            {
+                float alpha = bands[i] > sharedBands[i] ? 0.68f : 0.34f;
+                sharedBands[i] = sharedBands[i] * (1f - alpha) + bands[i] * alpha;
+            }
             sharedLow = sharedLow * 0.50f + low * 0.50f;
             sharedMid = sharedMid * 0.55f + mid * 0.45f;
             sharedHigh = sharedHigh * 0.55f + high * 0.45f;

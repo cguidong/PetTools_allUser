@@ -17,7 +17,7 @@ public sealed partial class MainWindow
     Task<int>? activityBatch;
 
     bool EarnsFromGlobalActivity => !activitySessionLocked && !activityShopComplete && activityInput?.Listening == true;
-    static bool SupportsTypingBreath(int id) => id is 2 or 8 or 12 or 13 or 15 or 19 or Koi3DShopEffect or MusicNoteShopEffect;
+    static bool SupportsTypingBreath(int id) => id is 2 or 8 or 12 or 13 or 15 or 19 or MusicNoteShopEffect;
 
     void InitializeActivityInput()
     {
@@ -76,8 +76,7 @@ public sealed partial class MainWindow
             if (now - lastActivityBreath >= 75 && SupportsTypingBreath(ambientEffectKind))
             {
                 lastActivityBreath = now;
-                if (ambientEffectKind == Koi3DShopEffect) TriggerKoi3DBreathFeed();
-                else if (ambientEffectKind != MusicNoteShopEffect && now + 200 < nextAmbientEffectAt) nextAmbientEffectAt = now + 200;
+                if (ambientEffectKind != MusicNoteShopEffect && now + 200 < nextAmbientEffectAt) nextAmbientEffectAt = now + 200;
             }
         }
         // Leave WM_INPUT unhandled so the original window procedure can clean it up.

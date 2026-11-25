@@ -35,13 +35,22 @@ public sealed partial class MainWindow
     double musicLastFrame, musicNextFrame, musicSpawnCooldown;
     bool musicActive, musicLastLightTheme;
 
+    double musicLastOpacity = -1;
+
     void StartMusicNoteEffect(EffectParameters parameters, double width, double height)
     {
         musicParameters = parameters;
         bool lightTheme = UsesDayEffectPalette();
         if (musicActive)
         {
-            if (lightTheme != musicLastLightTheme) ApplyMusicBarPalette(lightTheme);
+            while (musicNotes.Count > parameters.Count)
+            {
+                int last = musicNotes.Count - 1;
+                ambientEffects.Children.Remove(musicNotes[last].Text);
+                musicNotes.RemoveAt(last);
+            }
+            if (lightTheme != musicLastLightTheme || Math.Abs(parameters.Opacity - musicLastOpacity) > 0.5)
+                ApplyMusicBarPalette(lightTheme);
             LayoutMusicBars(width, height);
             return;
         }
@@ -110,6 +119,7 @@ public sealed partial class MainWindow
     void ApplyMusicBarPalette(bool lightTheme)
     {
         musicLastLightTheme = lightTheme;
+        musicLastOpacity = musicParameters.Opacity;
         double opacity = musicParameters.Opacity / 100.0;
         for (int i = 0; i < musicBars.Count; i++)
         {
@@ -217,7 +227,7 @@ public sealed partial class MainWindow
                 if (dx < 42)
                     target = Math.Max(target, (1.0 - dx / 42.0) * 0.55);
             }
-            double lerp = hasAudio ? 0.36 : typingActive ? 0.32 : 0.14;
+            double lerp = hasAudio ? (target > musicSmoothBands[i] ? 0.56 : 0.22) : typingActive ? 0.32 : 0.14;
             musicSmoothBands[i] += (target - musicSmoothBands[i]) * lerp;
 
             double bh = 3.0 + musicSmoothBands[i] * maxBarH;
@@ -236,7 +246,8 @@ public sealed partial class MainWindow
 
         // 2. Spawn glowing musical notes from peak frequency bars (paused while actively dragging)
         musicSpawnCooldown -= dt;
-        double spawnInterval = Math.Clamp(0.56 - rate * 0.18, 0.075, 0.72);
+        double countScale = 14.0 / Math.Max(4, musicParameters.Count);
+        double spawnInterval = Math.Clamp((0.46 - rate * 0.14) * countScale, 0.035, 0.50);
         if (!isDragging && musicSpawnCooldown <= 0 && musicNotes.Count < musicParameters.Count)
         {
             int peakIdx = Random.Shared.Next(MusicBarCount);
@@ -247,7 +258,8 @@ public sealed partial class MainWindow
                         peakIdx = i;
             }
             double energy = musicSmoothBands[peakIdx];
-            if ((hasAudio || typingActive) ? energy > 0.10 : Random.Shared.NextDouble() < 0.35)
+            double silentChance = Math.Clamp(0.35 + (musicParameters.Count - 6) * 0.025, 0.35, 0.92);
+            if ((hasAudio || typingActive) ? energy > 0.08 : Random.Shared.NextDouble() < silentChance)
             {
                 double hue = 185.0 + (peakIdx / (double)(MusicBarCount - 1)) * 145.0;
                 double fontSize = (11.5 + energy * 8.5) * sizeParam;
@@ -290,7 +302,7 @@ public sealed partial class MainWindow
         {
             var n = musicNotes[i];
             n.Y -= n.Vy * (0.55 + rate * 0.45) * dt;
-            n.X += n.Vx * dt;
+            n.X += (n.Vx + musicParameters.Wind * 16.0) * dt;
             if (inside)
             {
                 double dx = n.X - pointer.X, dy = n.Y - pointer.Y;

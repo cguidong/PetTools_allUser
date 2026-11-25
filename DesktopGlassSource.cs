@@ -618,13 +618,6 @@ internal sealed class DesktopGlassSource : IDisposable
         if (renderImmediately) RenderLatest();
     }
 
-    internal void PrepareWindowMove()
-    {
-        WakeRendering();
-        preparingWindowMove = true;
-        Capture();
-    }
-
     internal void BeginWindowMove()
     {
         if (!TryGetHostRenderBounds(out int x, out int y, out int width, out int height)) return;
@@ -802,11 +795,10 @@ internal sealed class DesktopGlassSource : IDisposable
         // Use a symmetric, hysteresis-stabilized margin tier so atlas dimensions stay constant across turns (zero mid-drag WriteableBitmap thrash).
         bool dxgiWin10 = ScreenCaptureExperiment.Enabled && DxgiDesktopCapture.IsActive;
         bool gdiWin10Fallback = ScreenCaptureExperiment.Enabled && !DxgiDesktopCapture.IsActive;
+        // Keep drag atlas margin constant across direction reversals to prevent repeated LOH WriteableBitmap reallocations & Gen2 GC pauses.
         int movingMargin = gdiWin10Fallback
             ? 128
-            : FastDrag
-                ? (dxgiWin10 ? Win10DxgiFastMargin : FastMovingCaptureMargin)
-                : (dxgiWin10 ? Win10DxgiMovingMargin : MovingCaptureMargin);
+            : (dxgiWin10 ? Win10DxgiMovingMargin : MovingCaptureMargin);
         int margin = followMovingHost || preparingWindowMove ? movingMargin : visualDrag ? CaptureMargin : 0;
         int marginX = margin;
         int marginY = margin;
@@ -1142,10 +1134,12 @@ internal sealed class DesktopGlassSource : IDisposable
             sourceBrush.ImageSource != null) return false;
         if (visualDrag)
         {
-            if (atlasBitmap == null || atlasBitmap.PixelWidth != atlas.Width || atlasBitmap.PixelHeight != atlas.Height)
+            if (atlasBitmap == null || atlasBitmap.PixelWidth < atlas.Width || atlasBitmap.PixelHeight < atlas.Height)
             {
                 atlasStream?.Dispose();
-                atlasBitmap = new WriteableBitmap(atlas.Width, atlas.Height);
+                int allocW = Math.Max(atlas.Width, atlasBitmap?.PixelWidth ?? 0);
+                int allocH = Math.Max(atlas.Height, atlasBitmap?.PixelHeight ?? 0);
+                atlasBitmap = new WriteableBitmap(allocW, allocH);
                 atlasStream = atlasBitmap.PixelBuffer.AsStream();
                 uploadedVersion = 0;
             }
@@ -1153,8 +1147,21 @@ internal sealed class DesktopGlassSource : IDisposable
             if (uploadedVersion != atlasVersion)
             {
                 long uploadStarted = GlassProfile.Timestamp();
-                atlasStream.Position = 0;
-                atlasStream.Write(atlas.PixelsBGRA, 0, atlas.PixelsBGRA.Length);
+                if (atlasBitmap.PixelWidth == atlas.Width && atlasBitmap.PixelHeight == atlas.Height)
+                {
+                    atlasStream.Position = 0;
+                    atlasStream.Write(atlas.PixelsBGRA, 0, atlas.PixelsBGRA.Length);
+                }
+                else
+                {
+                    int srcStride = atlas.Width * 4;
+                    int dstStride = atlasBitmap.PixelWidth * 4;
+                    for (int row = 0; row < atlas.Height; row++)
+                    {
+                        atlasStream.Position = (long)row * dstStride;
+                        atlasStream.Write(atlas.PixelsBGRA, row * srcStride, srcStride);
+                    }
+                }
                 atlasBitmap.Invalidate();
                 uploadedVersion = atlasVersion;
                 uploadMs = GlassProfile.Ms(uploadStarted);

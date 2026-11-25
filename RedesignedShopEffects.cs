@@ -13,7 +13,7 @@ namespace OffWorkWidget.WinUI;
 
 public sealed partial class MainWindow
 {
-    static bool UsesRedesignedRenderer(int effect) => effect is 1 or 2 or 9 or 11 or 12 or 13 or 17 or 20 or 22;
+    static bool UsesRedesignedRenderer(int effect) => effect is 1 or 2 or 9 or 11 or 12 or 13 or 17 or 20 or 22 or 25 or 26;
 
     int redesignedEffect;
     EffectParameters redesignedParams;
@@ -48,6 +48,10 @@ public sealed partial class MainWindow
     // #13 Magma Asteroid Ring (single-Image WriteableBitmap renderer — zero XAML DP churn or vector tessellation)
     MagmaRingRenderer? magmaRenderer;
     Image? magmaImage;
+
+    // #25 Blue Earth & #26 Serene Moon (100% offline single-Image WriteableBitmap 3D planet renderer)
+    Planet3DRenderer? planetRenderer;
+    Image? planetImage;
 
     // #17 Silk-Trail Fireworks
     sealed class FwRocket { public double X, Y, TargetY, Vy, Hue; public required Line Trail; }
@@ -87,6 +91,18 @@ public sealed partial class MainWindow
                 magmaRenderer.UpdateConfig(parameters, light);
                 return;
             }
+            if ((effect == 25 || effect == 26) && planetRenderer != null && planetImage != null)
+            {
+                redesignedLightTheme = light;
+                double lw = Math.Max(32, WidgetLogicalWidth);
+                double lh = Math.Max(32, WidgetLogicalHeight);
+                planetImage.Width = lw;
+                planetImage.Height = lh;
+                planetRenderer.UpdateConfig(parameters, light, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
+                UpdateTextTransition();
+                UpdateStatsTransition();
+                return;
+            }
             if (light != redesignedLightTheme)
             {
                 StopRedesignedEffect();
@@ -109,6 +125,8 @@ public sealed partial class MainWindow
             case 17: fwCooldown = 0.15; break;
             case 20: InitButterflies(width, height, light); break;
             case 22: InitPrismSunbeams(width, height, light); break;
+            case 25: InitPlanet3D(false, width, height, light); break;
+            case 26: InitPlanet3D(true, width, height, light); break;
         }
 
         redesignedLastFrame = elapsed.Elapsed.TotalSeconds;
@@ -131,6 +149,17 @@ public sealed partial class MainWindow
         magmaRenderer?.Dispose();
         magmaRenderer = null;
         magmaImage = null;
+        planetSpinDragging = false;
+        if (planetRenderer != null)
+        {
+            planetRenderer.Dispose();
+            planetRenderer = null;
+            int nextEff = shopEffectPreview ?? privacy.SelectedEffect;
+            Planet3DRenderer.ReleaseUnusedCache(nextEff);
+        }
+        planetImage = null;
+        UpdateTextTransition();
+        UpdateStatsTransition();
         fwRockets.Clear(); fwSparks.Clear();
         butterflyItems.Clear();
         prismRays.Clear(); prismMotes.Clear();
@@ -384,14 +413,16 @@ public sealed partial class MainWindow
         }
 
         double now = elapsed.Elapsed.TotalSeconds;
-        if (batterySaverLowFps && now < redesignedNextFrame) return;
-        double dt = Math.Clamp(now - redesignedLastFrame, 0.001, 0.033);
+        bool cpuRasterEffect = redesignedEffect is 13 or 25 or 26;
+        double targetInterval = batterySaverLowFps
+            ? (1d / 30)
+            : (isDragging && dragMoved)
+                ? (cpuRasterEffect ? (1d / 30) : (1d / 60))
+                : (1d / 60);
+        if (now < redesignedNextFrame) return;
+        double dt = Math.Clamp(now - redesignedLastFrame, 0.001, 0.05);
         redesignedLastFrame = now;
-        if (batterySaverLowFps)
-        {
-            double interval = 1d / 30;
-            redesignedNextFrame = Math.Max(redesignedNextFrame + interval, now + interval * 0.5);
-        }
+        redesignedNextFrame = Math.Max(redesignedNextFrame + targetInterval, now + targetInterval * 0.5);
 
         double w = surface.Width / PhysicalScale;
         double h = surface.Height / PhysicalScale;
@@ -429,6 +460,8 @@ public sealed partial class MainWindow
             case 17: StepFireworks(now, dt, w, h, speed, opacity, light, pointer, inside); break;
             case 20: StepButterflies(now, dt, w, h, speed, opacity, pointer, inside); break;
             case 22: StepPrismSunbeams(now, dt, w, h, speed, opacity, pointer, inside); break;
+            case 25:
+            case 26: StepPlanet3D(now, dt, w, h, speed, opacity); break;
         }
     }
 
@@ -898,5 +931,41 @@ public sealed partial class MainWindow
             magmaImage.Height = h;
         }
         magmaRenderer.StepAndPresent(now, dt, w, h, speed, op, pointer, inside);
+    }
+
+    void InitPlanet3D(bool moon, double w, double h, bool light)
+    {
+        double lw = Math.Max(32, WidgetLogicalWidth);
+        double lh = Math.Max(32, WidgetLogicalHeight);
+        planetRenderer = new Planet3DRenderer(moon, redesignedParams, light, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
+        UpdateTextTransition();
+        UpdateStatsTransition();
+        planetImage = new Image
+        {
+            Source = planetRenderer.Bitmap,
+            Width = lw,
+            Height = lh,
+            Stretch = Stretch.Fill,
+            IsHitTestVisible = false
+        };
+        AddRedesigned(planetImage);
+    }
+
+    void StepPlanet3D(double now, double dt, double w, double h, double speed, double op)
+    {
+        if (planetRenderer == null || planetImage == null) return;
+        double lw = Math.Max(32, (petTransitionActive || stealthTransitionActive) && card.Width > 32
+            ? card.Width / PhysicalScale
+            : WidgetLogicalWidth);
+        double lh = Math.Max(32, WidgetLogicalHeight);
+        if (Math.Abs(planetImage.Width - lw) > 0.5 || Math.Abs(planetImage.Height - lh) > 0.5)
+        {
+            planetImage.Width = lw;
+            planetImage.Height = lh;
+            planetRenderer.UpdateConfig(redesignedParams, redesignedLightTheme, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
+        }
+        if (isDragging && dragMoved)
+            planetRenderer.ApplyWindowDragVelocity(dragVelX, dragVelY, dt);
+        planetRenderer.StepAndRender(now, dt, speed, op);
     }
 }

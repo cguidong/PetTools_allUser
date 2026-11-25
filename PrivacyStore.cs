@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -36,13 +37,15 @@ namespace OffWorkWidget
             22 => new(12, .75, 1, 94, .3),
             23 => new(11, 1, 1, 92, 0),
             24 => new(18, 1, 1, 92, 0),
+            25 => new(8, 1, 1, 96, 0),
+            26 => new(8, 1, 1, 96, 0),
             _ => throw new ArgumentOutOfRangeException(nameof(effect))
         };
 
         internal static (int Min, int Max) GetCountRange(int effect) => effect switch
         {
             1 or 11 or 21 => (2, 12),
-            16 or 20 or 22 or 23 => (3, 16),
+            16 or 20 or 22 or 23 or 25 or 26 => (3, 16),
             24 => (6, 28),
             5 or 7 or 15 or 17 => (4, 26),
             2 or 8 or 9 or 12 or 13 or 14 or 19 => (6, 35),
@@ -64,8 +67,12 @@ namespace OffWorkWidget
     public sealed class PrivacyStore : IDisposable
     {
         const int Rounds = 210000;
+        const string MetaMasterKeyRow = "__yp_mk_v2";
+        const string MetaValuePrefix = "v2:";
         IntPtr db;
+        byte[]? metaKey;
         static readonly byte[] Entropy = Encoding.UTF8.GetBytes("OffWorkWidget.salary.v1");
+        static readonly byte[] MetaKeyEntropy = Encoding.UTF8.GetBytes("OffWorkWidget.meta.key.v2");
         public PrivacyStore(string path, decimal initialSalary)
         {
             try
@@ -75,11 +82,12 @@ namespace OffWorkWidget
                 Check(Native.sqlite3_open_v2(Utf8(path), out db, 6, IntPtr.Zero));
                 Check(Native.sqlite3_busy_timeout(db, 3000));
                 Execute("PRAGMA secure_delete=ON");
+                Execute("PRAGMA synchronous=NORMAL");
                 Execute("CREATE TABLE IF NOT EXISTS privacy (id INTEGER PRIMARY KEY CHECK(id=1), salt TEXT NOT NULL, hash TEXT NOT NULL, rounds TEXT NOT NULL, salary TEXT NOT NULL)");
                 Execute("CREATE TABLE IF NOT EXISTS privacy_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
-                // Existing cumulative coins become spendable once, only when the balance is first created.
-                Execute("INSERT OR IGNORE INTO privacy_meta(key,value) SELECT 'coins_balance',value FROM privacy_meta WHERE key='coins_total'");
-                Execute("INSERT OR IGNORE INTO privacy_meta(key,value) VALUES('coins_balance','0')");
+                InitializeMetaEncryption(path);
+                if (ReadMeta("coins_balance") == null)
+                    WriteMeta("coins_balance", ReadMeta("coins_total") ?? "0");
                 if (Read() == null) Execute("INSERT OR IGNORE INTO privacy(id,salt,hash,rounds,salary) VALUES(1,'','','',?)", Seal(initialSalary));
                 LoadSalary(); // A damaged database must not fall back to an unlocked default.
                 RefundRetiredEffects();
@@ -95,12 +103,12 @@ namespace OffWorkWidget
         public int SelectedEffect => ReadMetaInt("effect_selected");
         static int ShopPrice(int effect) => effect switch
         {
-            1 => 100, 2 or 8 => 150, 3 or 5 or 7 or 12 or 14 or 15 => 300, 9 or 11 => 500, 10 => 200, 16 => 1000, 17 => 260, 19 => 520, 20 => 600, 21 => 640, 22 => 780, 13 or 23 => 2000, 24 => 880, _ => 0
+            1 => 100, 2 or 8 => 150, 3 or 5 or 7 or 12 or 14 or 15 => 300, 9 or 11 => 500, 10 => 200, 16 => 1000, 17 => 260, 19 => 520, 20 => 600, 21 => 640, 22 => 780, 13 or 23 or 25 or 26 => 2000, 24 => 880, _ => 0
         };
         public static int EffectPrice(int effect) => ShopPrice(effect) is > 0 and var price ? price : throw new ArgumentOutOfRangeException(nameof(effect));
         internal bool AllShopEffectsUnlocked()
         {
-            for (int effect = 1; effect <= 24; effect++)
+            for (int effect = 1; effect <= 26; effect++)
                 if (ShopPrice(effect) > 0 && !EffectUnlocked(effect)) return false;
             return true;
         }
@@ -126,9 +134,321 @@ namespace OffWorkWidget
             var defaults = EffectParameters.GetDefaults(effect);
             if (!EffectUnlocked(effect) || !value.IsValidFor(effect)) throw new ArgumentOutOfRangeException(nameof(value));
             string key = "effect_parameters_" + effect;
-            if (value == defaults) Execute("DELETE FROM privacy_meta WHERE key=?", key);
-            else Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", key, System.Text.Json.JsonSerializer.Serialize(value));
+            if (value == defaults) DeleteMeta(key);
+            else WriteMeta(key, System.Text.Json.JsonSerializer.Serialize(value));
             EffectParametersChanged?.Invoke();
+        }
+        // 0 = 2K 标准 (default), 1 = 4K 超清
+        internal int EarthTextureQuality => ReadMetaInt("effect_earth_quality") == 1 ? 1 : 0;
+        internal void SetEarthTextureQuality(int quality)
+        {
+            int normalized = quality == 1 ? 1 : 0;
+            WriteMetaInt("effect_earth_quality", normalized);
+            EffectParametersChanged?.Invoke();
+        }
+        // false = 经典自转 (default), true = 实时太阳昼夜同步
+        internal bool EarthRealSolarSync => ReadMetaInt("effect_earth_real_solar") == 1;
+        internal void SetEarthRealSolarSync(bool enabled)
+        {
+            WriteMetaInt("effect_earth_real_solar", enabled ? 1 : 0);
+            EffectParametersChanged?.Invoke();
+        }
+        // #23 工笔锦鲤养成与繁殖模式：
+        // - 单鱼模式：1 条大鱼，0..30 天从 0.50x 成长至 1.60x
+        // - 繁殖模式：固定 2 条起步（2 条为保底底线），每喂 1 天 +0.05x（第 10 天 1.00x，第 15 天 1.25x）
+        //   第 1 个 15 天生 1 条崽；后续每 15 天两条一起生（5% 概率 1 条鱼难产）；
+        //   超 2 天未喂每天缩小 0.05x（最低 0.50x）；超 15 天未喂触发消失判定（基础 5%，鱼越多概率越高，剩 2 条绝不再消失）
+        internal const int Koi3DMaxGrowthDays = 30;
+        internal const int Koi3DBreedingCycleDays = 15;
+        internal const int Koi3DBreedingAdultDays = 15;
+        internal const int Koi3DBreedingMinFish = 2;
+        internal const int Koi3DBreedingMaxFish = 6;
+        internal const double Koi3DBreedingDailyStep = 0.05;
+
+        sealed class Koi3DBreedingState
+        {
+            public List<int> FishDays { get; set; } = new() { 0, 0 };
+            public List<int> FishVariants { get; set; } = new() { 0, 1 };
+            public int CycleFeedDays { get; set; }
+            public int BirthCyclesCompleted { get; set; }
+            public string LastFeedDate { get; set; } = "";
+            public string LastEvalDate { get; set; } = "";
+            public string LastEvent { get; set; } = "";
+        }
+
+        internal static string Koi3DVariantName(int variant) => (variant & 3) switch
+        {
+            1 => "招财鎏金",
+            2 => "水墨昭和",
+            3 => "冰瓷青鲤",
+            _ => "经典红白"
+        };
+
+        internal int Koi3DGrowthDays => Math.Clamp(ReadMetaInt("koi3d_growth_days"), 0, Koi3DMaxGrowthDays);
+        internal bool Koi3DFedToday => Koi3DBreedingEnabled
+            ? LoadKoi3DBreedingState().LastFeedDate == DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+            : ReadMeta("koi3d_last_feed_date") == DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+        internal double Koi3DGrowthScale => 0.5 + (Koi3DGrowthDays / (double)Koi3DMaxGrowthDays) * 1.1;
+        internal bool Koi3DBreedingEnabled => ReadMetaInt("koi3d_breeding_enabled") == 1;
+
+        static double BreedingDaysToScale(int days) => 0.5 + Math.Clamp(days, 0, Koi3DBreedingAdultDays) * Koi3DBreedingDailyStep;
+
+        Koi3DBreedingState LoadKoi3DBreedingState()
+        {
+            string? json = ReadMeta("koi3d_breeding_state");
+            Koi3DBreedingState? state = null;
+            if (!string.IsNullOrEmpty(json))
+            {
+                try { state = System.Text.Json.JsonSerializer.Deserialize<Koi3DBreedingState>(json); }
+                catch (System.Text.Json.JsonException) { state = null; }
+            }
+            if (state == null || state.FishDays == null || state.FishDays.Count < Koi3DBreedingMinFish)
+            {
+                int seedDays = Math.Clamp(Koi3DGrowthDays, 0, Koi3DBreedingAdultDays);
+                string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                state = new Koi3DBreedingState
+                {
+                    FishDays = new List<int> { seedDays, seedDays },
+                    FishVariants = new List<int> { 0, 1 },
+                    CycleFeedDays = Math.Min(seedDays, Koi3DBreedingCycleDays - 1),
+                    BirthCyclesCompleted = 0,
+                    LastFeedDate = ReadMeta("koi3d_last_feed_date") ?? today,
+                    LastEvalDate = today,
+                    LastEvent = ""
+                };
+            }
+            for (int i = 0; i < state.FishDays.Count; i++)
+                state.FishDays[i] = Math.Clamp(state.FishDays[i], 0, Koi3DBreedingAdultDays);
+            if (state.FishDays.Count > Koi3DBreedingMaxFish)
+                state.FishDays.RemoveRange(Koi3DBreedingMaxFish, state.FishDays.Count - Koi3DBreedingMaxFish);
+            state.FishVariants ??= new List<int>();
+            while (state.FishVariants.Count < state.FishDays.Count)
+                state.FishVariants.Add(state.FishVariants.Count % 4);
+            if (state.FishVariants.Count > state.FishDays.Count)
+                state.FishVariants.RemoveRange(state.FishDays.Count, state.FishVariants.Count - state.FishDays.Count);
+            for (int i = 0; i < state.FishVariants.Count; i++)
+                state.FishVariants[i] = state.FishVariants[i] & 3;
+            state.CycleFeedDays = Math.Clamp(state.CycleFeedDays, 0, Koi3DBreedingCycleDays - 1);
+            return state;
+        }
+
+        void SaveKoi3DBreedingState(Koi3DBreedingState state)
+        {
+            WriteMeta("koi3d_breeding_state", System.Text.Json.JsonSerializer.Serialize(state));
+        }
+
+        internal void SetKoi3DBreedingEnabled(bool enabled)
+        {
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                WriteMetaInt("koi3d_breeding_enabled", enabled ? 1 : 0);
+                if (enabled && string.IsNullOrEmpty(ReadMeta("koi3d_breeding_state")))
+                    SaveKoi3DBreedingState(LoadKoi3DBreedingState());
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+        }
+
+        internal (double Scale, int Variant)[] GetKoi3DActiveColony()
+        {
+            if (!Koi3DBreedingEnabled) return new[] { (Koi3DGrowthScale, 0) };
+            var state = LoadKoi3DBreedingState();
+            var result = new (double Scale, int Variant)[state.FishDays.Count];
+            for (int i = 0; i < state.FishDays.Count; i++)
+                result[i] = (BreedingDaysToScale(state.FishDays[i]), state.FishVariants[i]);
+            return result;
+        }
+
+        internal (int FishCount, int CycleFeedDays, bool FedToday, double PrimaryScale, string LastEvent, string DetailTooltip) GetKoi3DBreedingSummary()
+        {
+            var state = LoadKoi3DBreedingState();
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            int maxDays = 0;
+            var sb = new StringBuilder();
+            for (int i = 0; i < state.FishDays.Count; i++)
+            {
+                int d = state.FishDays[i];
+                if (d > maxDays) maxDays = d;
+                if (i > 0) sb.Append('\n');
+                sb.Append($"#{i + 1} {Koi3DVariantName(state.FishVariants[i])} · {d}/15天 ({BreedingDaysToScale(d):0.00}×)");
+            }
+            return (state.FishDays.Count, state.CycleFeedDays, state.LastFeedDate == today, BreedingDaysToScale(maxDays), state.LastEvent ?? "", sb.ToString());
+        }
+
+        internal bool EvaluateKoi3DBreedingHunger()
+        {
+            if (!Koi3DBreedingEnabled) return false;
+            string todayStr = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            var preview = LoadKoi3DBreedingState();
+            if (preview.LastEvalDate == todayStr) return false;
+
+            bool changed = false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                if (state.LastEvalDate == todayStr)
+                {
+                    Execute("COMMIT");
+                    return false;
+                }
+                DateTime today = DateTime.Today;
+                if (!DateTime.TryParseExact(state.LastFeedDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime lastFeed))
+                    lastFeed = today;
+                if (!DateTime.TryParseExact(state.LastEvalDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime lastEval))
+                    lastEval = lastFeed;
+
+                DateTime startDay = (lastEval > lastFeed ? lastEval : lastFeed).AddDays(1);
+                int shrinkDays = 0;
+                int lostCount = 0;
+                for (DateTime d = startDay; d <= today; d = d.AddDays(1))
+                {
+                    int gap = (d - lastFeed).Days;
+                    if (gap > 2)
+                    {
+                        bool anyShrank = false;
+                        for (int i = 0; i < state.FishDays.Count; i++)
+                        {
+                            if (state.FishDays[i] > 0)
+                            {
+                                state.FishDays[i]--;
+                                anyShrank = true;
+                            }
+                        }
+                        if (anyShrank) shrinkDays++;
+                    }
+                    if (gap > 15 && state.FishDays.Count > Koi3DBreedingMinFish)
+                    {
+                        // 保底机制：3 条时 5%，鱼越多消失概率越高，剩 2 条绝不再消失
+                        double deathProb = Math.Min(0.50, 0.05 + (state.FishDays.Count - 3) * 0.04);
+                        if (Random.Shared.NextDouble() < deathProb)
+                        {
+                            int victimIdx = state.FishDays.Count - 1;
+                            int minDays = state.FishDays[victimIdx];
+                            for (int i = state.FishDays.Count - 2; i >= 0; i--)
+                            {
+                                if (state.FishDays[i] < minDays) { minDays = state.FishDays[i]; victimIdx = i; }
+                            }
+                            state.FishDays.RemoveAt(victimIdx);
+                            if (victimIdx < state.FishVariants.Count) state.FishVariants.RemoveAt(victimIdx);
+                            lostCount++;
+                        }
+                    }
+                }
+                if (lostCount > 0)
+                    state.LastEvent = $"超 15 天未喂食，{lostCount} 条锦鲤消失了（保底留 2 条）";
+                else if (shrinkDays > 0)
+                    state.LastEvent = $"超 2 天未喂食，体型已缩小 {shrinkDays * Koi3DBreedingDailyStep:0.00}×";
+                state.LastEvalDate = todayStr;
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+                changed = shrinkDays > 0 || lostCount > 0;
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            if (changed) EffectParametersChanged?.Invoke();
+            return changed;
+        }
+
+        internal bool TryRecordKoi3DDailyFeed(out bool bornNewFish)
+        {
+            bornNewFish = false;
+            string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            if (Koi3DBreedingEnabled)
+            {
+                EvaluateKoi3DBreedingHunger();
+                Execute("BEGIN IMMEDIATE");
+                try
+                {
+                    var state = LoadKoi3DBreedingState();
+                    if (state.LastFeedDate == today)
+                    {
+                        Execute("ROLLBACK");
+                        return false;
+                    }
+                    for (int i = 0; i < state.FishDays.Count; i++)
+                        state.FishDays[i] = Math.Min(Koi3DBreedingAdultDays, state.FishDays[i] + 1);
+                    state.CycleFeedDays++;
+                    state.LastFeedDate = today;
+                    state.LastEvalDate = today;
+                    state.LastEvent = "";
+
+                    if (state.CycleFeedDays >= Koi3DBreedingCycleDays)
+                    {
+                        state.CycleFeedDays = 0;
+                        int PickBabyVariant() => Random.Shared.Next(0, 4);
+                        if (state.BirthCyclesCompleted == 0)
+                        {
+                            if (state.FishDays.Count < Koi3DBreedingMaxFish)
+                            {
+                                state.FishDays.Add(0);
+                                state.FishVariants.Add(PickBabyVariant());
+                                bornNewFish = true;
+                            }
+                            state.LastEvent = bornNewFish ? "喂满 15 天，喜添 1 条小锦鲤！" : $"鱼池已达 {Koi3DBreedingMaxFish} 条满池上限";
+                        }
+                        else
+                        {
+                            bool dystocia = Random.Shared.NextDouble() < 0.05;
+                            if (dystocia)
+                            {
+                                // 5% 概率 1 条鱼难产：只生 1 条崽，且若超出 2 条底线则失去 1 条难产鱼
+                                if (state.FishDays.Count > Koi3DBreedingMinFish)
+                                {
+                                    state.FishDays.RemoveAt(0);
+                                    if (state.FishVariants.Count > 0) state.FishVariants.RemoveAt(0);
+                                }
+                                if (state.FishDays.Count < Koi3DBreedingMaxFish)
+                                {
+                                    state.FishDays.Add(0);
+                                    state.FishVariants.Add(PickBabyVariant());
+                                    bornNewFish = true;
+                                }
+                                state.LastEvent = "产崽时 1 条鱼难产，新增 1 条小锦鲤";
+                            }
+                            else
+                            {
+                                int born = 0;
+                                for (int b = 0; b < 2 && state.FishDays.Count < Koi3DBreedingMaxFish; b++)
+                                {
+                                    state.FishDays.Add(0);
+                                    state.FishVariants.Add(PickBabyVariant());
+                                    born++;
+                                }
+                                bornNewFish = born > 0;
+                                state.LastEvent = born > 0 ? $"喂满 15 天，双喜临门新增 {born} 条小锦鲤！" : $"鱼池已达 {Koi3DBreedingMaxFish} 条满池上限";
+                            }
+                        }
+                        state.BirthCyclesCompleted++;
+                    }
+                    SaveKoi3DBreedingState(state);
+                    WriteMeta("koi3d_last_feed_date", today);
+                    Execute("COMMIT");
+                }
+                catch { Execute("ROLLBACK"); throw; }
+                EffectParametersChanged?.Invoke();
+                return true;
+            }
+
+            int days = Koi3DGrowthDays;
+            if (days >= Koi3DMaxGrowthDays || ReadMeta("koi3d_last_feed_date") == today) return false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                days = Koi3DGrowthDays;
+                if (days >= Koi3DMaxGrowthDays || ReadMeta("koi3d_last_feed_date") == today)
+                {
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                WriteMetaInt("koi3d_growth_days", Math.Min(Koi3DMaxGrowthDays, days + 1));
+                WriteMeta("koi3d_last_feed_date", today);
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+            return true;
         }
         void RefundRetiredEffects()
         {
@@ -378,32 +698,159 @@ namespace OffWorkWidget
             }
             finally { Native.sqlite3_finalize(stmt); }
         }
-        int ReadMetaInt(string key) => int.TryParse(ReadMeta(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? Math.Max(0, value) : 0;
-        string? ReadMeta(string key)
+        void InitializeMetaEncryption(string path)
+        {
+            string? sealedKey = ReadRawMeta(MetaMasterKeyRow);
+            if (sealedKey != null)
+            {
+                byte[] unwrapped = NativeDataProtection.Unprotect(Convert.FromBase64String(sealedKey), MetaKeyEntropy);
+                if (unwrapped.Length != 32)
+                {
+                    Array.Clear(unwrapped, 0, unwrapped.Length);
+                    throw new InvalidDataException("隐私数据库主密钥无效。");
+                }
+                metaKey = unwrapped;
+                return;
+            }
+            byte[] freshKey = RandomNumberGenerator.GetBytes(32);
+            string sealedFresh = Convert.ToBase64String(NativeDataProtection.Protect(freshKey, MetaKeyEntropy));
+            bool hadLegacyRows = false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var legacyRows = ReadAllRawMeta();
+                hadLegacyRows = legacyRows.Count > 0;
+                if (hadLegacyRows) Execute("DELETE FROM privacy_meta");
+                Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", MetaMasterKeyRow, sealedFresh);
+                metaKey = freshKey;
+                bool hasBalance = false;
+                string? legacyTotal = null;
+                foreach (var entry in legacyRows)
+                {
+                    if (entry.Key == MetaMasterKeyRow) continue;
+                    if (entry.Key == "coins_balance") hasBalance = true;
+                    else if (entry.Key == "coins_total") legacyTotal = entry.Value;
+                    WriteMeta(entry.Key, entry.Value);
+                }
+                if (!hasBalance) WriteMeta("coins_balance", legacyTotal ?? "0");
+                Execute("COMMIT");
+            }
+            catch
+            {
+                metaKey = null;
+                Array.Clear(freshKey, 0, freshKey.Length);
+                Execute("ROLLBACK");
+                throw;
+            }
+            // Rewrite database pages after migrating plaintext rows so old unencrypted bytes are purged from disk.
+            if (hadLegacyRows && path != ":memory:")
+            {
+                try { Execute("VACUUM"); } catch { }
+            }
+        }
+        byte[] RequireMetaKey() => metaKey ?? throw new ObjectDisposedException(nameof(PrivacyStore));
+        string HashMetaKey(string key)
+        {
+            byte[] digest = HMACSHA256.HashData(RequireMetaKey(), Encoding.UTF8.GetBytes("key:" + key));
+            return Convert.ToHexString(digest);
+        }
+        string EncryptMetaValue(string key, string value)
+        {
+            byte[] k = RequireMetaKey();
+            byte[] plain = Encoding.UTF8.GetBytes(value);
+            byte[] blob = new byte[12 + 16 + plain.Length];
+            byte[] aad = Encoding.UTF8.GetBytes("OffWorkWidget.meta.v2:" + key);
+            try
+            {
+                RandomNumberGenerator.Fill(blob.AsSpan(0, 12));
+                using (var aes = new AesGcm(k, 16))
+                    aes.Encrypt(blob.AsSpan(0, 12), plain, blob.AsSpan(28), blob.AsSpan(12, 16), aad);
+                return MetaValuePrefix + Convert.ToBase64String(blob);
+            }
+            finally { Array.Clear(plain, 0, plain.Length); }
+        }
+        string? DecryptMetaValue(string key, string stored)
+        {
+            if (!stored.StartsWith(MetaValuePrefix, StringComparison.Ordinal)) return null;
+            byte[] blob;
+            try { blob = Convert.FromBase64String(stored.Substring(MetaValuePrefix.Length)); }
+            catch (FormatException) { return null; }
+            if (blob.Length < 28) return null;
+            byte[] k = RequireMetaKey();
+            byte[] plain = new byte[blob.Length - 28];
+            byte[] aad = Encoding.UTF8.GetBytes("OffWorkWidget.meta.v2:" + key);
+            try
+            {
+                using (var aes = new AesGcm(k, 16))
+                    aes.Decrypt(blob.AsSpan(0, 12), blob.AsSpan(28), blob.AsSpan(12, 16), plain, aad);
+                return Encoding.UTF8.GetString(plain);
+            }
+            catch (CryptographicException) { return null; }
+            finally { Array.Clear(plain, 0, plain.Length); }
+        }
+        List<(string Key, string Value)> ReadAllRawMeta()
+        {
+            var list = new List<(string Key, string Value)>();
+            IntPtr stmt = Prepare("SELECT key, value FROM privacy_meta");
+            try
+            {
+                while (true)
+                {
+                    int result = Native.sqlite3_step(stmt);
+                    if (result == 101) break;
+                    if (result != 100) Check(result);
+                    int kLen = Native.sqlite3_column_bytes(stmt, 0);
+                    byte[] kBytes = new byte[kLen];
+                    if (kLen > 0) Marshal.Copy(Native.sqlite3_column_text(stmt, 0), kBytes, 0, kLen);
+                    int vLen = Native.sqlite3_column_bytes(stmt, 1);
+                    byte[] vBytes = new byte[vLen];
+                    if (vLen > 0) Marshal.Copy(Native.sqlite3_column_text(stmt, 1), vBytes, 0, vLen);
+                    list.Add((Encoding.UTF8.GetString(kBytes), Encoding.UTF8.GetString(vBytes)));
+                }
+            }
+            finally { Native.sqlite3_finalize(stmt); }
+            return list;
+        }
+        string? ReadRawMeta(string rawKey)
         {
             IntPtr stmt = Prepare("SELECT value FROM privacy_meta WHERE key=?");
             try
             {
-                byte[] text = Utf8(key);
+                byte[] text = Utf8(rawKey);
                 Check(Native.sqlite3_bind_text(stmt, 1, text, text.Length - 1, new IntPtr(-1)));
                 int result = Native.sqlite3_step(stmt);
                 if (result == 101) return null;
                 if (result != 100) Check(result);
                 int length = Native.sqlite3_column_bytes(stmt, 0);
                 byte[] bytes = new byte[length];
-                Marshal.Copy(Native.sqlite3_column_text(stmt, 0), bytes, 0, length);
+                if (length > 0) Marshal.Copy(Native.sqlite3_column_text(stmt, 0), bytes, 0, length);
                 return Encoding.UTF8.GetString(bytes);
             }
             finally { Native.sqlite3_finalize(stmt); }
         }
-        void WriteMetaInt(string key, int value)
+        int ReadMetaInt(string key) => int.TryParse(ReadMeta(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? Math.Max(0, value) : 0;
+        string? ReadMeta(string key)
+        {
+            string? stored = ReadRawMeta(HashMetaKey(key));
+            return stored == null ? null : DecryptMetaValue(key, stored);
+        }
+        void WriteMeta(string key, string value)
         {
             Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)",
-                key, value.ToString(CultureInfo.InvariantCulture));
+                HashMetaKey(key), EncryptMetaValue(key, value));
         }
+        void DeleteMeta(string key)
+        {
+            Execute("DELETE FROM privacy_meta WHERE key=?", HashMetaKey(key));
+        }
+        void WriteMetaInt(string key, int value) => WriteMeta(key, value.ToString(CultureInfo.InvariantCulture));
         static byte[] Utf8(string text) { return Encoding.UTF8.GetBytes(text + "\0"); }
         static void Check(int result) { if(result != 0) throw new IOException("隐私数据库操作失败，错误码：" + result); }
-        public void Dispose() { if(db != IntPtr.Zero) { Native.sqlite3_close(db); db = IntPtr.Zero; } }
+        public void Dispose()
+        {
+            if (metaKey != null) { Array.Clear(metaKey, 0, metaKey.Length); metaKey = null; }
+            if (db != IntPtr.Zero) { Native.sqlite3_close(db); db = IntPtr.Zero; }
+        }
         static class Native
         {
             const string Library = "winsqlite3.dll";

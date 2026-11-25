@@ -5,9 +5,9 @@
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>OffWorkWidget.WinUI</RootNamespace>
     <AssemblyName>OffWorkWidget.WinUI</AssemblyName>
-    <Version>1.1.56</Version>
-    <AssemblyVersion>1.1.56.0</AssemblyVersion>
-    <FileVersion>1.1.56.0</FileVersion>
+    <Version>1.1.59</Version>
+    <AssemblyVersion>1.1.59.0</AssemblyVersion>
+    <FileVersion>1.1.59.0</FileVersion>
     <AssemblyTitle>有盼</AssemblyTitle>
     <Product>有盼</Product>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -47,7 +47,6 @@
     <Content Remove="assets\lihua-office.png" />
     <Content Remove="assets\app-icon.png" />
     <Content Include="prerequisites\*" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="使用说明.md" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Content Include="LiquidGlassWinUI-LICENSE.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <Manifest Include="$(ApplicationManifest)" />
     <ApplicationDefinition Include="App.xaml" />

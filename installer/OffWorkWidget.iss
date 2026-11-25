@@ -5,7 +5,7 @@
   #error OutputDir is required
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.1.56"
+  #define AppVersion "1.1.59"
 #endif
 #ifndef MinWindowsVersion
   #define MinWindowsVersion "10.0.19041"
@@ -47,6 +47,10 @@ SetupIconFile={#PayloadDir}\assets\app-icon.ico
 UninstallDisplayIcon={app}\OffWorkWidget.WinUI.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
+LZMAUseSeparateProcess=yes
+LZMADictionarySize=131072
+LZMANumFastBytes=273
+InternalCompressLevel=ultra64
 WizardStyle=modern dynamic windows11 hidebevels
 CloseApplications=no
 RestartApplications=no
@@ -65,7 +69,7 @@ FinishedLabel=有盼已准备就绪。%n愿每一天，都有值得期待的下�
 [Tasks]
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："
 [Files]
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "assets\*.webm,assets\*.frames.gz,assets\cow-cat-walk.png,assets\polar-bear.png,assets\lihua-office.png,assets\app-icon.png,assets\cow-cat-wash.frames.br,*.pdb,prerequisites\*,createdump.exe,mscordaccore.dll,mscordaccore_amd64_*.dll,Microsoft.DiaSymReader.Native.amd64.dll,RestartAgent.exe,Microsoft.Windows.Widgets.dll,Microsoft.Windows.Widgets.Projection.dll,Microsoft.Windows.Widgets.winmd"; Flags: ignoreversion overwritereadonly recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "使用说明.md,assets\*.webm,assets\*.frames.gz,assets\cow-cat-walk.png,assets\polar-bear.png,assets\lihua-office.png,assets\app-icon.png,assets\cow-cat-wash.frames.br,*.pdb,prerequisites\*,createdump.exe,mscordaccore.dll,mscordaccore_amd64_*.dll,Microsoft.DiaSymReader.Native.amd64.dll,RestartAgent.exe,Microsoft.Windows.Widgets.dll,Microsoft.Windows.Widgets.Projection.dll,Microsoft.Windows.Widgets.winmd"; Flags: ignoreversion overwritereadonly recursesubdirs createallsubdirs
 #include "ObsoleteRuntimeFiles.iss"
 [InstallDelete]
 Type: files; Name: "{autodesktop}\下班倒计时.lnk"

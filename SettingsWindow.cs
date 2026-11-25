@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Diagnostics;
@@ -22,14 +22,20 @@ namespace OffWorkWidget.WinUI
     {
         public int Id { get; }
         public string Name { get; }
-        public ImageSource Thumbnail { get; }
+        readonly string asset;
+        ImageSource? thumbnail;
+        public ImageSource Thumbnail => thumbnail ??= LoadThumbnail();
+        ImageSource LoadThumbnail()
+        {
+            var uri = new Uri("ms-appx:///assets/shop-effects/" + asset);
+            return asset.EndsWith(".svg", StringComparison.Ordinal) ? new SvgImageSource(uri) : new BitmapImage(uri);
+        }
 
         public ShopEffectOption(int id, string name, string asset)
         {
             Id = id;
             Name = name;
-            var uri = new Uri("ms-appx:///assets/shop-effects/" + asset);
-            Thumbnail = asset.EndsWith(".svg", StringComparison.Ordinal) ? new SvgImageSource(uri) : new BitmapImage(uri);
+            this.asset = asset;
         }
     }
 
@@ -265,6 +271,7 @@ namespace OffWorkWidget.WinUI
         bool salaryAuthorized, automatic, night, privacyPromptOpen;
         string? salaryDraft;
         string petId;
+        ToggleSwitch compactCardWithoutPet = null!;
         string hoverEffect;
         decimal observedSalary;
         IntPtr hwnd;
@@ -299,6 +306,7 @@ namespace OffWorkWidget.WinUI
 
         readonly Action<int?> previewShopEffect;
         readonly Action<string?>? previewPet;
+        readonly Action<bool?>? previewCompactCardWithoutPet;
         readonly Action<bool?>? previewStealth;
         readonly Action? onDismissWelcomeHint;
         readonly AppUpdateService? updateService;
@@ -307,13 +315,14 @@ namespace OffWorkWidget.WinUI
             Action toggleSalaryLayout, Action hideSalary,
             Action<OffWorkWidget.Settings> saveSettings, Action<int?> previewShopEffect, Action<double>? previewScale = null,
             AppUpdateService? updateService = null, Action<string?>? previewPet = null, Action<bool?>? previewStealth = null,
-            Action? onDismissWelcomeHint = null)
+            Action? onDismissWelcomeHint = null, Action<bool?>? previewCompactCardWithoutPet = null)
         {
             this.current = current; this.privacy = privacy; this.toggleSalaryLayout = toggleSalaryLayout;
             this.hideSalary = hideSalary; this.saveSettings = saveSettings; this.previewScale = previewScale;
             this.previewShopEffect = previewShopEffect;
             this.updateService = updateService;
             this.previewPet = previewPet;
+            this.previewCompactCardWithoutPet = previewCompactCardWithoutPet;
             this.previewStealth = previewStealth;
             this.onDismissWelcomeHint = onDismissWelcomeHint;
             automatic = current.AutomaticAppearance;
@@ -414,31 +423,6 @@ namespace OffWorkWidget.WinUI
             InputFocusShadow.InstallBlankClickBlur(root);
             Content = windowSurface;
 
-            ApplyTheme();
-            BuildHeader();
-
-            settingsScroll = new ScrollViewer { Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
-            settingsScroll.ViewChanged += (_, __) => UpdateScrollChrome();
-            form.Margin = new Thickness(16, 0, 16, 5);
-            form.Children.Add(new Border { Height = 56, IsHitTestVisible = false });
-            settingsScroll.Loaded += (_, __) => BindTitleTransition();
-            var scrollSurface = CreateScrollSurface();
-            Grid.SetRow(scrollSurface, 1); root.Children.Add(scrollSurface);
-            BuildPetSelector();
-
-            BuildWorkingHoursContent();
-            BuildAccordionGroup();
-            BuildDesktopLayoutCard();
-            BuildWindowOptionsCard();
-
-            BuildFooter();
-            headerFade.StartPoint = new Windows.Foundation.Point(0, 0); headerFade.EndPoint = new Windows.Foundation.Point(0, 1);
-            foreach (double offset in new[] { 0d, .28, .68, 1d }) headerFade.GradientStops.Add(new GradientStop { Offset = offset });
-            headerFadeLayer.Background = headerFade;
-            Grid.SetRow(headerFadeLayer, 1); root.Children.Add(headerFadeLayer);
-            PositionWindow();
-            ApplyThemeBrushes();
-            root.Loaded += (_, __) => themeReady = true;
             Closed += (_, __) =>
             {
                 positionPreview?.Close();
@@ -459,6 +443,53 @@ namespace OffWorkWidget.WinUI
                 Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(windowContent).Clip = null;
                 windowGeometry?.Dispose();
             };
+        }
+
+        internal IEnumerator<object?> BuildContent()
+        {
+            ApplyTheme();
+            BuildHeader();
+            yield return null;
+
+            settingsScroll = new ScrollViewer { Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Hidden, HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled };
+            settingsScroll.ViewChanged += (_, __) => UpdateScrollChrome();
+            form.Margin = new Thickness(16, 0, 16, 5);
+            form.Children.Add(new Border { Height = 56, IsHitTestVisible = false });
+            settingsScroll.Loaded += (_, __) => BindTitleTransition();
+            var scrollSurface = CreateScrollSurface();
+            Grid.SetRow(scrollSurface, 1); root.Children.Add(scrollSurface);
+            yield return null;
+            BuildPetSelector();
+            yield return null;
+
+            BuildWorkingHoursContent();
+            yield return null;
+            BuildAccordionGroup();
+            yield return null;
+            BuildDesktopLayoutCard();
+            yield return null;
+            BuildWindowOptionsCard();
+            yield return null;
+
+            BuildFooter();
+            yield return null;
+            headerFade.StartPoint = new Windows.Foundation.Point(0, 0); headerFade.EndPoint = new Windows.Foundation.Point(0, 1);
+            foreach (double offset in new[] { 0d, .28, .68, 1d }) headerFade.GradientStops.Add(new GradientStop { Offset = offset });
+            headerFadeLayer.Background = headerFade;
+            Grid.SetRow(headerFadeLayer, 1); root.Children.Add(headerFadeLayer);
+            PositionWindow();
+            ApplyThemeBrushes();
+            root.Loaded += (_, __) => themeReady = true;
+            yield return null;
+
+            // Resolve first layout while the HWND is still hidden.
+            if (GetClientRect(hwnd, out ClientRect bounds))
+            {
+                double dpi = Math.Max(96, GetDpiForWindow(hwnd)) / 96d;
+                var size = new Windows.Foundation.Size((bounds.Right - bounds.Left) / dpi, (bounds.Bottom - bounds.Top) / dpi);
+                windowSurface.Measure(size);
+                windowSurface.Arrange(new Windows.Foundation.Rect(0, 0, size.Width, size.Height));
+            }
         }
 
         void CloseSettings()
@@ -2929,6 +2960,25 @@ namespace OffWorkWidget.WinUI
             form.Children.Add(SectionCaption("薪资"));
             form.Children.Add(salaryCard);
         }
+        readonly ShopEffectOption[] effects =
+        {
+            new(0, "默认", "preview-none.svg"), new(1, "星图连线", "preview-star.svg"),
+            new(2, "星轨光环", "preview-orbit.svg"), new(3, "雪花飘落", "snow-crystal.png"),
+            new(5, "落叶飘飘", "maple-red.png"), new(7, "樱花飞舞", "sakura-pink.png"),
+            new(8, "萤火微光", "firefly-lime.png"), new(9, "极光流光", "aurora-wave.png"),
+            new(10, "细雨微澜", "rain-drop.png"), new(11, "流星划夜", "preview-meteor-streak.png"),
+            new(12, "流沙星河", "preview-stardust-river.svg"), new(13, "炽岩陨环", "preview-magma-ring.svg"),
+            new(14, "鎏金碎箔", "gold-flake.png"), new(15, "赛博数雨", "preview-matrix.svg"),
+            new(16, "游鱼水纹", "fish-koi-0.png"),
+            new(17, "锦簇烟火", "preview-firework.svg"),
+            new(19, "引力旋涡", "preview-vortex.svg"), new(20, "蝶舞花影", "butterfly.png"),
+            new(21, "纸鹤乘风", "origami.png"), new(22, "棱镜光斑", "preview-prism.svg"),
+            new(23, "工笔锦鲤", "preview-fish3d.svg"),
+            new(24, "霓虹声浪", "preview-music-wave.svg"),
+            new(25, "蔚蓝地球", "preview-earth3d.svg"),
+            new(26, "静谧月球", "preview-moon3d.svg")
+        };
+
         FrameworkElement BuildEffectShop()
         {
             var details = new StackPanel { Spacing = 6 };
@@ -2953,22 +3003,6 @@ namespace OffWorkWidget.WinUI
                 notice.Text = message;
                 notice.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             }
-            ShopEffectOption[] effects =
-            {
-                new(0, "默认", "preview-none.svg"), new(1, "星图连线", "preview-star.svg"),
-                new(2, "星轨光环", "preview-orbit.svg"), new(3, "雪花飘落", "snow-crystal.png"),
-                new(5, "落叶飘飘", "maple-red.png"), new(7, "樱花飞舞", "sakura-pink.png"),
-                new(8, "萤火微光", "firefly-lime.png"), new(9, "极光流光", "aurora-wave.png"),
-                new(10, "细雨微澜", "rain-drop.png"), new(11, "流星划夜", "preview-meteor-streak.png"),
-                new(12, "流沙星河", "preview-stardust-river.svg"), new(13, "炽岩陨环", "preview-magma-ring.svg"),
-                new(14, "鎏金碎箔", "gold-flake.png"), new(15, "赛博数雨", "preview-matrix.svg"),
-                new(16, "游鱼水纹", "fish-koi-0.png"),
-                new(17, "锦簇烟火", "preview-firework.svg"),
-                new(19, "引力旋涡", "preview-vortex.svg"), new(20, "蝶舞花影", "butterfly.png"),
-                new(21, "纸鹤乘风", "origami.png"), new(22, "棱镜光斑", "preview-prism.svg"),
-                new(23, "工笔锦鲤", "preview-fish3d.svg"),
-                new(24, "霓虹声浪", "preview-music-wave.svg")
-            };
             var parameterPanel = new StackPanel { Spacing = 0 };
             Action? resetCurrentEffect = null;
             var resetPillContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
@@ -3031,7 +3065,15 @@ namespace OffWorkWidget.WinUI
             }
             void ShowParameters(bool visible)
             {
-                if (showParameters == visible) return;
+                if (showParameters == visible)
+                {
+                    if (visible && revealClock.IsRunning && parameterHost.ActualWidth > 0)
+                    {
+                        parameterBody.Measure(new Windows.Foundation.Size(parameterHost.ActualWidth, double.PositiveInfinity));
+                        fullHeight = parameterBody.DesiredSize.Height;
+                    }
+                    return;
+                }
                 bool animate = showParameters.HasValue && parameterHost.ActualWidth > 0 && animationSettings.AnimationsEnabled;
                 showParameters = visible;
                 parameterHost.IsHitTestVisible = visible;
@@ -3049,10 +3091,12 @@ namespace OffWorkWidget.WinUI
             }
             Closed += (_, __) => { CompositionTarget.Rendering -= MoveParameters; revealClock.Reset(); };
             int displayedEffect = -1;
+            Action? syncKoiGrowthRow = null;
             void RefreshParameters(int effect)
             {
                 if (effect == displayedEffect) return;
                 displayedEffect = effect;
+                syncKoiGrowthRow = null;
                 parameterPanel.Children.Clear();
                 if (effect == 0 || !privacy.EffectUnlocked(effect)) return;
                 var value = privacy.GetEffectParameters(effect);
@@ -3192,12 +3236,290 @@ namespace OffWorkWidget.WinUI
                         }
                     };
                 }
-                var (minCount, maxCount) = OffWorkWidget.EffectParameters.GetCountRange(effect);
-                AddSlider("数量", minCount, maxCount, 1, Math.Clamp(value.Count, minCount, maxCount), v => v.ToString("0", CultureInfo.InvariantCulture), (p, n) => p with { Count = (int)n });
+                if (effect == 25)
+                {
+                    rowCount++;
+                    var qRow = new Grid { Height = 38 };
+                    qRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                    qRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    qRow.Children.Add(new TextBlock
+                    {
+                        Text = "贴图画质", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var capsule = new Border
+                    {
+                        Height = 26, CornerRadius = new CornerRadius(13), Padding = new Thickness(2),
+                        Background = inputBackgroundBrush, HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var segGrid = new Grid { ColumnSpacing = 2 };
+                    segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var transparentBg = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                    var whiteFg = new SolidColorBrush(Microsoft.UI.Colors.White);
+                    Button MakeQualityBtn(string text)
+                    {
+                        var btn = new Button
+                        {
+                            Content = text, Height = 22, MinHeight = 0, MinWidth = 64,
+                            Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(11),
+                            BorderThickness = new Thickness(0), FontSize = 11.5,
+                            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                            VerticalAlignment = VerticalAlignment.Center
+                        };
+                        btn.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
+                        btn.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+                        return btn;
+                    }
+                    var btn2k = MakeQualityBtn("2K 标准");
+                    var btn4k = MakeQualityBtn("4K 超清");
+                    Grid.SetColumn(btn2k, 0);
+                    Grid.SetColumn(btn4k, 1);
+                    segGrid.Children.Add(btn2k);
+                    segGrid.Children.Add(btn4k);
+                    capsule.Child = segGrid;
+                    Grid.SetColumn(capsule, 1);
+                    qRow.Children.Add(capsule);
+                    paramStack.Children.Add(qRow);
+
+                    void SyncQualityCapsule(int q)
+                    {
+                        bool is4k = q == 1;
+                        btn2k.Background = is4k ? transparentBg : accentBlue;
+                        btn2k.Foreground = is4k ? subInkBrush : whiteFg;
+                        btn2k.Resources["ButtonBackgroundPointerOver"] = is4k ? timeHoverBrush : accentBlue;
+                        btn2k.Resources["ButtonBackgroundPressed"] = is4k ? timePressedBrush : accentBlue;
+                        btn2k.Resources["ButtonForegroundPointerOver"] = is4k ? inkBrush : whiteFg;
+                        btn2k.Resources["ButtonForegroundPressed"] = is4k ? inkBrush : whiteFg;
+
+                        btn4k.Background = is4k ? accentBlue : transparentBg;
+                        btn4k.Foreground = is4k ? whiteFg : subInkBrush;
+                        btn4k.Resources["ButtonBackgroundPointerOver"] = is4k ? accentBlue : timeHoverBrush;
+                        btn4k.Resources["ButtonBackgroundPressed"] = is4k ? accentBlue : timePressedBrush;
+                        btn4k.Resources["ButtonForegroundPointerOver"] = is4k ? whiteFg : inkBrush;
+                        btn4k.Resources["ButtonForegroundPressed"] = is4k ? whiteFg : inkBrush;
+                    }
+                    SyncQualityCapsule(privacy.EarthTextureQuality);
+                    btn2k.Click += (_, __) =>
+                    {
+                        PopSpringElement(btn2k);
+                        try { privacy.SetEarthTextureQuality(0); SyncQualityCapsule(0); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                    };
+                    btn4k.Click += (_, __) =>
+                    {
+                        PopSpringElement(btn4k);
+                        try { privacy.SetEarthTextureQuality(1); SyncQualityCapsule(1); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                    };
+
+                    if (rowCount++ > 0)
+                        paramStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+                    var solarRow = new Grid { Height = 38 };
+                    solarRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                    solarRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    solarRow.Children.Add(new TextBlock
+                    {
+                        Text = "昼夜模式", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var solarCapsule = new Border
+                    {
+                        Height = 26, CornerRadius = new CornerRadius(13), Padding = new Thickness(2),
+                        Background = inputBackgroundBrush, HorizontalAlignment = HorizontalAlignment.Right,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var solarGrid = new Grid { ColumnSpacing = 2 };
+                    solarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    solarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var btnClassic = MakeQualityBtn("经典自转");
+                    var btnRealSolar = MakeQualityBtn("实时太阳");
+                    Grid.SetColumn(btnClassic, 0);
+                    Grid.SetColumn(btnRealSolar, 1);
+                    solarGrid.Children.Add(btnClassic);
+                    solarGrid.Children.Add(btnRealSolar);
+                    solarCapsule.Child = solarGrid;
+                    Grid.SetColumn(solarCapsule, 1);
+                    solarRow.Children.Add(solarCapsule);
+                    paramStack.Children.Add(solarRow);
+
+                    void SyncSolarCapsule(bool realSolar)
+                    {
+                        btnClassic.Background = realSolar ? transparentBg : accentBlue;
+                        btnClassic.Foreground = realSolar ? subInkBrush : whiteFg;
+                        btnClassic.Resources["ButtonBackgroundPointerOver"] = realSolar ? timeHoverBrush : accentBlue;
+                        btnClassic.Resources["ButtonBackgroundPressed"] = realSolar ? timePressedBrush : accentBlue;
+                        btnClassic.Resources["ButtonForegroundPointerOver"] = realSolar ? inkBrush : whiteFg;
+                        btnClassic.Resources["ButtonForegroundPressed"] = realSolar ? inkBrush : whiteFg;
+
+                        btnRealSolar.Background = realSolar ? accentBlue : transparentBg;
+                        btnRealSolar.Foreground = realSolar ? whiteFg : subInkBrush;
+                        btnRealSolar.Resources["ButtonBackgroundPointerOver"] = realSolar ? accentBlue : timeHoverBrush;
+                        btnRealSolar.Resources["ButtonBackgroundPressed"] = realSolar ? accentBlue : timePressedBrush;
+                        btnRealSolar.Resources["ButtonForegroundPointerOver"] = realSolar ? whiteFg : inkBrush;
+                        btnRealSolar.Resources["ButtonForegroundPressed"] = realSolar ? whiteFg : inkBrush;
+                    }
+                    SyncSolarCapsule(privacy.EarthRealSolarSync);
+                    btnClassic.Click += (_, __) =>
+                    {
+                        PopSpringElement(btnClassic);
+                        try { privacy.SetEarthRealSolarSync(false); SyncSolarCapsule(false); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                    };
+                    btnRealSolar.Click += (_, __) =>
+                    {
+                        PopSpringElement(btnRealSolar);
+                        try { privacy.SetEarthRealSolarSync(true); SyncSolarCapsule(true); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                    };
+                }
+                if (effect is not (9 or 25 or 26) && !(effect == 23 && privacy.Koi3DBreedingEnabled))
+                {
+                    var (minCount, maxCount) = OffWorkWidget.EffectParameters.GetCountRange(effect);
+                    AddSlider("数量", minCount, maxCount, 1, Math.Clamp(value.Count, minCount, maxCount), v => v.ToString("0", CultureInfo.InvariantCulture), (p, n) => p with { Count = (int)n });
+                }
                 AddSlider("速度", .3, 2.2, .1, value.Speed, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Speed = n });
-                AddSlider("大小", .5, 1.8, .1, value.Size, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Size = n });
+                if (effect == 23)
+                {
+                    if (rowCount++ > 0)
+                        paramStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+                    var breedRow = new Grid { Height = 36 };
+                    breedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                    breedRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    breedRow.Children.Add(new TextBlock
+                    {
+                        Text = "繁殖模式", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var breedCapsule = new Border
+                    {
+                        CornerRadius = new CornerRadius(9), Padding = new Thickness(2),
+                        Background = trackInactive, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var breedGrid = new Grid { ColumnSpacing = 2 };
+                    breedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    breedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    var transparentBg = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                    var whiteFg = new SolidColorBrush(Microsoft.UI.Colors.White);
+                    Button MakeBreedSeg(string label) => new Button
+                    {
+                        Content = label, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        Padding = new Thickness(9, 3, 9, 3), MinHeight = 24, MinWidth = 0,
+                        CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
+                        Background = transparentBg, Foreground = subInkBrush
+                    };
+                    var btnSingle = MakeBreedSeg("单鱼养成");
+                    var btnBreed = MakeBreedSeg("繁殖模式");
+                    Grid.SetColumn(btnSingle, 0);
+                    Grid.SetColumn(btnBreed, 1);
+                    breedGrid.Children.Add(btnSingle);
+                    breedGrid.Children.Add(btnBreed);
+                    breedCapsule.Child = breedGrid;
+                    Grid.SetColumn(breedCapsule, 1);
+                    breedRow.Children.Add(breedCapsule);
+                    paramStack.Children.Add(breedRow);
+
+                    paramStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+                    var growthRow = new Grid { Height = 36 };
+                    growthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                    growthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    growthRow.Children.Add(new TextBlock
+                    {
+                        Text = "成长进度", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var growthInfo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+                    var growthValueText = new TextBlock
+                    {
+                        Foreground = inkBrush, FontSize = 12,
+                        FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    };
+                    var growthTagText = new TextBlock
+                    {
+                        FontSize = 10.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        IsTextScaleFactorEnabled = false
+                    };
+                    var growthTagBorder = new Border
+                    {
+                        CornerRadius = new CornerRadius(9), Padding = new Thickness(7, 2, 7, 2),
+                        Child = growthTagText
+                    };
+                    var breedEventText = new TextBlock
+                    {
+                        Foreground = subInkBrush, FontSize = 11, Margin = new Thickness(0, 0, 0, 6),
+                        HorizontalAlignment = HorizontalAlignment.Right, IsTextScaleFactorEnabled = false,
+                        Visibility = Visibility.Collapsed
+                    };
+                    void SyncBreedCapsule(bool breeding)
+                    {
+                        btnSingle.Background = breeding ? transparentBg : accentBlue;
+                        btnSingle.Foreground = breeding ? subInkBrush : whiteFg;
+                        btnSingle.Resources["ButtonBackgroundPointerOver"] = breeding ? timeHoverBrush : accentBlue;
+                        btnSingle.Resources["ButtonBackgroundPressed"] = breeding ? timePressedBrush : accentBlue;
+                        btnSingle.Resources["ButtonForegroundPointerOver"] = breeding ? inkBrush : whiteFg;
+                        btnSingle.Resources["ButtonForegroundPressed"] = breeding ? inkBrush : whiteFg;
+
+                        btnBreed.Background = breeding ? accentBlue : transparentBg;
+                        btnBreed.Foreground = breeding ? whiteFg : subInkBrush;
+                        btnBreed.Resources["ButtonBackgroundPointerOver"] = breeding ? accentBlue : timeHoverBrush;
+                        btnBreed.Resources["ButtonBackgroundPressed"] = breeding ? accentBlue : timePressedBrush;
+                        btnBreed.Resources["ButtonForegroundPointerOver"] = breeding ? whiteFg : inkBrush;
+                        btnBreed.Resources["ButtonForegroundPressed"] = breeding ? whiteFg : inkBrush;
+                    }
+                    syncKoiGrowthRow = () =>
+                    {
+                        bool breeding = privacy.Koi3DBreedingEnabled;
+                        SyncBreedCapsule(breeding);
+                        if (breeding)
+                        {
+                            var summary = privacy.GetKoi3DBreedingSummary();
+                            growthValueText.Text = $"{summary.FishCount}条 · 产崽{summary.CycleFeedDays}/15 · {summary.PrimaryScale:0.00}×";
+                            growthTagText.Text = summary.FedToday ? "今日已喂" : "点鱼喂食";
+                            growthTagBorder.Background = summary.FedToday ? accentBlue : timeHoverBrush;
+                            growthTagText.Foreground = summary.FedToday ? whiteFg : subInkBrush;
+                            breedEventText.Text = summary.LastEvent;
+                            breedEventText.Visibility = string.IsNullOrEmpty(summary.LastEvent) ? Visibility.Collapsed : Visibility.Visible;
+                            ToolTipService.SetToolTip(growthRow, string.IsNullOrEmpty(summary.DetailTooltip) ? null : summary.DetailTooltip);
+                        }
+                        else
+                        {
+                            int days = privacy.Koi3DGrowthDays;
+                            double scale = privacy.Koi3DGrowthScale;
+                            bool highlighted = days >= OffWorkWidget.PrivacyStore.Koi3DMaxGrowthDays || privacy.Koi3DFedToday;
+                            growthValueText.Text = $"{days}/30 · {scale:0.00}×";
+                            growthTagText.Text = days >= OffWorkWidget.PrivacyStore.Koi3DMaxGrowthDays ? "已满级" : privacy.Koi3DFedToday ? "今日已喂" : "点鱼喂食";
+                            growthTagBorder.Background = highlighted ? accentBlue : timeHoverBrush;
+                            growthTagText.Foreground = highlighted ? whiteFg : subInkBrush;
+                            breedEventText.Visibility = Visibility.Collapsed;
+                            ToolTipService.SetToolTip(growthRow, $"主锦鲤：{days}/30 天（{scale:0.00}×，每天有效喂食 1 次）");
+                        }
+                    };
+                    syncKoiGrowthRow();
+                    btnSingle.Click += (_, __) =>
+                    {
+                        PopSpringElement(btnSingle);
+                        try { privacy.SetKoi3DBreedingEnabled(false); displayedEffect = -1; RefreshParameters(effect); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                    };
+                    btnBreed.Click += (_, __) =>
+                    {
+                        PopSpringElement(btnBreed);
+                        try { privacy.SetKoi3DBreedingEnabled(true); displayedEffect = -1; RefreshParameters(effect); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                    };
+                    growthInfo.Children.Add(growthValueText);
+                    growthInfo.Children.Add(growthTagBorder);
+                    Grid.SetColumn(growthInfo, 1);
+                    growthRow.Children.Add(growthInfo);
+                    paramStack.Children.Add(growthRow);
+                    paramStack.Children.Add(breedEventText);
+                }
+                if (effect is not (9 or 23))
+                    AddSlider("大小", .5, 1.8, .1, value.Size, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Size = n });
                 AddSlider("透明度", 20, 100, 1, value.Opacity, v => v.ToString("0", CultureInfo.InvariantCulture) + "%", (p, n) => p with { Opacity = (int)n });
-                if (effect is not (1 or 9 or 16 or 17 or 19 or 23))
+                if (effect is not (1 or 2 or 9 or 11 or 12 or 13 or 16 or 17 or 19 or 20 or 22 or 23 or 25 or 26))
                 {
                     AddSlider("风力", -1.5, 1.5, .1, value.Wind,
                         v => Math.Abs(v) < 0.05 ? "无风" : (v < 0 ? $"左 {Math.Abs(v):0.0}" : $"右 {v:0.0}"),
@@ -3208,6 +3530,7 @@ namespace OffWorkWidget.WinUI
                     try
                     {
                         privacy.SetEffectParameters(effect, OffWorkWidget.EffectParameters.GetDefaults(effect));
+                        if (effect == 25) { privacy.SetEarthTextureQuality(0); privacy.SetEarthRealSolarSync(false); }
                         displayedEffect = -1;
                         RefreshParameters(effect);
                     }
@@ -3334,8 +3657,18 @@ namespace OffWorkWidget.WinUI
             details.Children.Add(parameterHost);
 
 
+            void OnKoiGrowthUpdated()
+            {
+                if (windowClosed || displayedEffect != 23 || syncKoiGrowthRow == null) return;
+                DispatcherQueue.TryEnqueue(() => { if (!windowClosed && displayedEffect == 23) syncKoiGrowthRow?.Invoke(); });
+            }
             privacy.BalanceChanged += RefreshBalance;
-            Closed += (_, __) => privacy.BalanceChanged -= RefreshBalance;
+            privacy.EffectParametersChanged += OnKoiGrowthUpdated;
+            Closed += (_, __) =>
+            {
+                privacy.BalanceChanged -= RefreshBalance;
+                privacy.EffectParametersChanged -= OnKoiGrowthUpdated;
+            };
             return details;
         }
 
@@ -3443,14 +3776,40 @@ namespace OffWorkWidget.WinUI
             }
             ShowSelection();
 
-            void SelectIndex(int index)
+            int committedIndex = selectedIndex;
+            var commitTimer = DispatcherQueue.CreateTimer();
+            commitTimer.Interval = TimeSpan.FromMilliseconds(110);
+            commitTimer.IsRepeating = false;
+            void CommitSelection()
             {
-                if (index == selectedIndex) return;
-                selectedIndex = index;
-                int effect = effects[index].Id;
+                commitTimer.Stop();
+                if (windowClosed || selectedIndex == committedIndex) return;
+                committedIndex = selectedIndex;
+                int effect = effects[selectedIndex].Id;
                 previewShopEffect(effect == privacy.SelectedEffect ? null : effect);
+                choose(selectedIndex);
+            }
+            commitTimer.Tick += (_, __) => CommitSelection();
+            Closed += (_, __) => commitTimer.Stop();
+
+            void SelectIndex(int index, bool immediate = false)
+            {
+                if (index == selectedIndex)
+                {
+                    if (immediate && selectedIndex != committedIndex) CommitSelection();
+                    return;
+                }
+                selectedIndex = index;
                 ShowSelection();
-                choose(index);
+                if (immediate || !springing)
+                {
+                    CommitSelection();
+                }
+                else
+                {
+                    commitTimer.Stop();
+                    commitTimer.Start();
+                }
             }
 
             void UpdateWheel(double offset)
@@ -3483,6 +3842,7 @@ namespace OffWorkWidget.WinUI
                     CompositionTarget.Rendering -= MoveWheel;
                 }
                 velocity = 0;
+                CommitSelection();
             }
 
             void RecenterShop()
@@ -4212,6 +4572,17 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(petSelector, 1); petRow.Children.Add(petSelector);
             appearanceBody.Children.Add(petRow);
             appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
+            var compactRow = new Grid();
+            compactRow.ColumnDefinitions.Add(new ColumnDefinition());
+            compactRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            compactRow.Children.Add(new TextBlock { Text = "无宠物时缩短卡片", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
+            compactCardWithoutPet = CreateGreenSwitch(current.CompactCardWithoutPet);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(compactCardWithoutPet, "无宠物时缩短卡片");
+            ToolTipService.SetToolTip(compactCardWithoutPet, "关闭后，无宠物时保持原卡片长度");
+            compactCardWithoutPet.Toggled += (_, __) => previewCompactCardWithoutPet?.Invoke(compactCardWithoutPet.IsOn);
+            Grid.SetColumn(compactCardWithoutPet, 1); compactRow.Children.Add(compactCardWithoutPet);
+            appearanceBody.Children.Add(compactRow);
+            appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
             appearanceBody.Children.Add(CreateScaleRuler());
             // Group 3: 自定义目标 + 我的心愿 + 宠物与外观 + 金币商城 (one clean iOS inset-grouped card)
             var group2Stack = new StackPanel();
@@ -4232,12 +4603,37 @@ namespace OffWorkWidget.WinUI
             group2Stack.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(16, 0, 16, 0) });
 
             shopSummaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis, Height = 18 };
+            var shopBody = new Border();
+            void RefreshCollapsedShop()
+            {
+                if (!DispatcherQueue.HasThreadAccess) { DispatcherQueue.TryEnqueue(RefreshCollapsedShop); return; }
+                if (windowClosed || shopBody.Child != null) return;
+                try
+                {
+                    int selected = privacy.SelectedEffect;
+                    var effect = Array.Find(effects, e => e.Id == selected) ?? effects[0];
+                    shopSummaryText.Text = $"可用 {privacy.CoinBalance.ToString("N0", CultureInfo.InvariantCulture)} 金币 · {effect.Name}";
+                }
+                catch (IOException ex) { Debug.WriteLine("无法读取金币商城：" + ex.Message); }
+            }
+            void OpenShop()
+            {
+                if (shopBody.Child == null)
+                {
+                    shopBody.Child = BuildEffectShop();
+                    privacy.BalanceChanged -= RefreshCollapsedShop;
+                    UpdateStealthLinkages();
+                }
+                refreshEffectShop?.Invoke();
+            }
             group2Stack.Children.Add(new Border
             {
                 Padding = new Thickness(16, 12, 16, 12),
-                Child = CreateOptionsSection("金币商城", BuildEffectShop(), () => refreshEffectShop?.Invoke(), shopSummaryText)
+                Child = CreateOptionsSection("金币商城", shopBody, OpenShop, shopSummaryText)
             });
-            refreshEffectShop?.Invoke();
+            RefreshCollapsedShop();
+            privacy.BalanceChanged += RefreshCollapsedShop;
+            Closed += (_, __) => privacy.BalanceChanged -= RefreshCollapsedShop;
 
             var group2Card = CreateCardBorder(new Thickness(0));
             group2Card.Child = group2Stack;
@@ -6178,15 +6574,30 @@ namespace OffWorkWidget.WinUI
                 }
                 RefreshPreview();
             };
-            var dragTimer = DispatcherQueue.GetForCurrentThread().CreateTimer();
-            dragTimer.Interval = TimeSpan.FromMilliseconds(8);
+            bool previewDragging = false;
             ScreenPoint dragStart = default;
-            PointInt32 windowStart = default;
-            dragTimer.Tick += (_, __) =>
+            PointInt32 windowStart = default, lastPreviewPos = default;
+            EventHandler<object>? previewDragTick = null;
+            void StopPreviewDrag()
             {
+                if (!previewDragging) return;
+                previewDragging = false;
+                if (previewDragTick != null) CompositionTarget.Rendering -= previewDragTick;
+            }
+            previewDragTick = (_, __) =>
+            {
+                if (!previewDragging) return;
+                if ((GetAsyncKeyState(1) & 0x8000) == 0) { StopPreviewDrag(); return; }
                 if (GetCursorPos(out var point))
-                    appWindow.Move(new PointInt32(windowStart.X + point.X - dragStart.X, windowStart.Y + point.Y - dragStart.Y));
-                if ((GetAsyncKeyState(1) & 0x8000) == 0) dragTimer.Stop();
+                {
+                    int nx = windowStart.X + point.X - dragStart.X;
+                    int ny = windowStart.Y + point.Y - dragStart.Y;
+                    if (nx != lastPreviewPos.X || ny != lastPreviewPos.Y)
+                    {
+                        lastPreviewPos = new PointInt32(nx, ny);
+                        SetWindowPos(handle, IntPtr.Zero, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+                    }
+                }
             };
             shell.PointerPressed += (_, e) =>
             {
@@ -6194,8 +6605,12 @@ namespace OffWorkWidget.WinUI
                 for (var source = e.OriginalSource as DependencyObject; source != null && source != shell; source = VisualTreeHelper.GetParent(source))
                     if (source is Button) return;
                 if (!GetCursorPos(out dragStart)) return;
-                windowStart = appWindow.Position;
-                dragTimer.Start();
+                windowStart = lastPreviewPos = appWindow.Position;
+                if (!previewDragging)
+                {
+                    previewDragging = true;
+                    CompositionTarget.Rendering += previewDragTick;
+                }
                 e.Handled = true;
             };
             center.Click += (_, __) =>
@@ -6217,7 +6632,7 @@ namespace OffWorkWidget.WinUI
             };
             preview.Closed += (_, __) =>
             {
-                dragTimer.Stop();
+                StopPreviewDrag();
                 renderMonitor?.Dispose(); frameMonitor.Dispose();
                 frosted.SystemBackdrop = null;
                 preview.SystemBackdrop = null;
@@ -6499,6 +6914,12 @@ namespace OffWorkWidget.WinUI
                     mainKey = ((char)('A' + (key - Windows.System.VirtualKey.A))).ToString();
                 else if (key >= Windows.System.VirtualKey.Number0 && key <= Windows.System.VirtualKey.Number9 && mods.Count > 0)
                     mainKey = ((char)('0' + (key - Windows.System.VirtualKey.Number0))).ToString();
+                else if (key == Windows.System.VirtualKey.Space)
+                {
+                    e.Handled = true;
+                    if (mods.Count > 0) mainKey = "Space";
+                    else { stealthKeyHint.Text = "空格需搭配 Ctrl / Alt / Shift 使用"; stealthKeyHint.Foreground = updateErrorInkBrush; return; }
+                }
                 else if (key >= Windows.System.VirtualKey.F1 && key <= Windows.System.VirtualKey.F12)
                     mainKey = "F" + ((int)(key - Windows.System.VirtualKey.F1) + 1);
                 if (mainKey != null)
@@ -7330,9 +7751,10 @@ namespace OffWorkWidget.WinUI
                 AutomaticAppearance = automatic,
                 NightMode = night,
                 PetId = petId,
+                CompactCardWithoutPet = compactCardWithoutPet.IsOn,
                 HideAmount = current.HideAmount,
                 ShowSalaryLayout = current.ShowSalaryLayout,
-                ShowCoinJar = showCoinJar.IsOn,
+                ShowCoinJar = showCoinJar?.IsOn ?? current.ShowCoinJar,
                 CoinJarX = current.CoinJarX,
                 CoinJarY = current.CoinJarY,
                 AmountVisibleSeconds = seconds,

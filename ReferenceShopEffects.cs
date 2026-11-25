@@ -102,9 +102,7 @@ public sealed partial class MainWindow
             7 => variant < .5 ? "sakura-pink" : "sakura-pale",
             10 => "rain-drop",
             14 => variant < .23 ? "gold-glint" : "gold-flake",
-            20 => "butterfly",
             21 => "origami",
-            22 => "feather",
             _ => variant < .5 ? "dust-blue" : "dust-violet"
         };
         bool magnetic = referenceEffect == 19;
@@ -295,13 +293,12 @@ public sealed partial class MainWindow
 
     void MoveAirborne(ReferenceParticle p, Point pointer, bool inside, double wind, double dragVx, double dragVy, double dragStrength, double gatherX, double gatherY, double now, double dt, double width, double height)
     {
-        bool butterfly = referenceEffect == 20, feather = referenceEffect == 22;
         double speed = referenceParameters.Speed;
         double dx = p.X - pointer.X, dy = p.Y - pointer.Y;
         double distance = Math.Max(1, Math.Sqrt(dx * dx + dy * dy));
         double force = inside ? Math.Max(0, 1 - distance / 55) : 0;
-        p.Vx = (p.Vx + (butterfly ? dx / distance * force * 130 : wind * force * .42) * dt) * Math.Exp(-dt * 2);
-        p.Vy = (p.Vy + (butterfly ? dy / distance * force * 130 : -Math.Abs(wind) * force * .33) * dt) * Math.Exp(-dt * 2);
+        p.Vx = (p.Vx + wind * force * .42 * dt) * Math.Exp(-dt * 2);
+        p.Vy = (p.Vy - Math.Abs(wind) * force * .33 * dt) * Math.Exp(-dt * 2);
         double direction = p.Phase < Math.PI ? 1 : -1;
         double normalWeight = 1.0 - dragStrength * 0.42;
         double gatherPull = dragStrength * 0.42;
@@ -314,18 +311,18 @@ public sealed partial class MainWindow
         double rx = p.X - gatherX, ry = p.Y - gatherY;
         double dist = Math.Sqrt(rx * rx + ry * ry);
         double push = dragStrength > 0.02 && dist > 0.5 && dist < 32 ? (32 - dist) * 1.3 * dragStrength / dist : 0;
-        p.X += (((feather ? 6 : 24) * direction + Math.Sin(now * 2 + p.Phase) * 13 + p.Vx +
+        p.X += ((24 * direction + Math.Sin(now * 2 + p.Phase) * 13 + p.Vx +
             referenceParameters.Wind * 15) * speed * normalWeight + dragVx * 0.05 + (targetX - p.X) * gatherPull + rx * push) * dt;
-        p.Y += (((feather ? 19 : butterfly ? 0 : -4) + p.Vy +
+        p.Y += ((-4 + p.Vy +
             Math.Sin(now * 2.5 * speed + p.Phase) * 9) * speed * normalWeight + dragVy * 0.05 + (targetY - p.Y) * gatherPull + ry * push) * dt;
         double margin = p.Image.Width * .55;
         if (p.X < -margin) p.X = width + margin;
         if (p.X > width + margin) p.X = -margin;
-        if (p.Y < -margin) p.Y = feather ? height + margin : height * .7;
+        if (p.Y < -margin) p.Y = height * .7;
         if (p.Y > height + margin) p.Y = -margin;
-        double wave = Math.Sin(now * (butterfly ? 11 : 5.5) * speed + p.Phase);
-        p.Motion.ScaleX = feather ? 1 : .55 + Math.Abs(wave) * .45;
-        p.Motion.Rotation = Math.Sin(now * 1.8 * speed + p.Phase) * (feather ? 30 : 17) + Math.Clamp(p.Vx / 4, -23, 23);
+        double wave = Math.Sin(now * 5.5 * speed + p.Phase);
+        p.Motion.ScaleX = .55 + Math.Abs(wave) * .45;
+        p.Motion.Rotation = Math.Sin(now * 1.8 * speed + p.Phase) * 17 + Math.Clamp(p.Vx / 4, -23, 23);
         p.Image.Opacity = referenceParameters.Opacity / 100d *
             Math.Clamp(Math.Min(p.X + margin, width + margin - p.X) / margin, 0, 1) *
             Math.Clamp(Math.Min(p.Y + margin, height + margin - p.Y) / margin, 0, 1);
