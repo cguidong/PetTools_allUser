@@ -84,6 +84,11 @@ public sealed partial class MainWindow
         return ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
     }
 
+    float Koi3DSingleFishFamiliarity =>
+        !shopEffectPreview.HasValue && privacy.EffectUnlocked(Koi3DShopEffect) && !privacy.Koi3DBreedingEnabled
+            ? privacy.Koi3DGrowthDays / (float)PrivacyStore.Koi3DMaxGrowthDays
+            : 0f;
+
     void RefreshKoi3DRenderColony()
     {
         if (koi3DRenderer == null || disposed || exiting) return;
@@ -92,7 +97,7 @@ public sealed partial class MainWindow
         koi3DLastCompactCard = compact;
         var colony = ResolveKoi3DColony();
         koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
-        koi3DRenderer.UpdateColony(colony);
+        koi3DRenderer.UpdateColony(colony, Koi3DSingleFishFamiliarity);
     }
 
     void CheckKoi3DMidnightHunger()
@@ -106,7 +111,7 @@ public sealed partial class MainWindow
         try
         {
             if (privacy.EvaluateKoi3DBreedingHunger(settings))
-                koi3DRenderer.UpdateColony(ApplyCompactColonyScale(privacy.GetKoi3DActiveColony()));
+                koi3DRenderer.UpdateColony(ApplyCompactColonyScale(privacy.GetKoi3DActiveColony()), Koi3DSingleFishFamiliarity);
         }
         catch (IOException) { }
     }
@@ -125,13 +130,13 @@ public sealed partial class MainWindow
             koi3DImage.Height = height;
             double targetOp = koi3DParameters.Opacity / 100d;
         if (Math.Abs(koi3DImage.Opacity - targetOp) > 0.001) koi3DImage.Opacity = targetOp;
-            koi3DRenderer.UpdateColony(colony);
+            koi3DRenderer.UpdateColony(colony, Koi3DSingleFishFamiliarity);
             SyncKoi3DGlassPause(koi3DParameters.Opacity);
             return;
         }
 
         koi3DRenderer = new Koi3DAquariumRenderer(Koi3DRenderWidth, Koi3DRenderHeight);
-        koi3DRenderer.UpdateColony(colony);
+        koi3DRenderer.UpdateColony(colony, Koi3DSingleFishFamiliarity);
         koi3DImage = new Image
         {
             Width = width,
@@ -173,7 +178,8 @@ public sealed partial class MainWindow
 
     void HandleKoi3DClick(double logicalX, double logicalY)
     {
-        if (koi3DRenderer == null) return;
+        var renderer = koi3DRenderer;
+        if (renderer == null) return;
         long nowMs = elapsed.ElapsedMilliseconds;
         if (nowMs - koi3DLastManualFeedAt < Koi3DManualFeedCooldownMs) return;
         koi3DLastManualFeedAt = nowMs;
@@ -182,28 +188,34 @@ public sealed partial class MainWindow
         if (width < 32 || height < 32) return;
         float nx = (float)Math.Clamp(logicalX / width, 0, 1);
         float ny = (float)Math.Clamp(logicalY / height, 0, 1);
-        koi3DRenderer.EnqueueClick(nx, ny);
-        int todayDay = DateTime.Today.DayOfYear;
-        if (koi3DFedDayCache == todayDay) return;
-        if (privacy.EffectUnlocked(Koi3DShopEffect) && !shopEffectPreview.HasValue)
+        Action? onFoodDropped = null;
+        if (koi3DFedDayCache != DateTime.Today.DayOfYear &&
+            !shopEffectPreview.HasValue && privacy.EffectUnlocked(Koi3DShopEffect))
+            onFoodDropped = () => QueueKoi3DDailyFeed(renderer);
+        renderer.EnqueueClick(nx, ny, onFoodDropped);
+    }
+
+    void QueueKoi3DDailyFeed(Koi3DAquariumRenderer renderer)
+    {
+        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
         {
-            koi3DFedDayCache = todayDay;
-            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
+            int todayDay = DateTime.Today.DayOfYear;
+            if (koi3DFedDayCache == todayDay) return;
+            try
             {
-                if (disposed || exiting || koi3DRenderer == null) return;
-                try
+                bool recorded = privacy.TryRecordKoi3DDailyFeed(out bool bornNewFish, settings);
+                koi3DFedDayCache = todayDay;
+                if (recorded)
                 {
-                    if (privacy.TryRecordKoi3DDailyFeed(out bool bornNewFish, settings))
-                    {
-                        var colony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
-                        koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
-                        koi3DRenderer.UpdateColony(colony);
-                        koi3DRenderer.EnqueueCelebration(bornNewFish);
-                    }
+                    var colony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
+                    koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
+                    renderer.UpdateColony(colony, Koi3DSingleFishFamiliarity);
+                    renderer.EnqueueCelebration(bornNewFish);
                 }
-                catch (IOException) { koi3DFedDayCache = -1; }
-            });
-        }
+            }
+            catch (IOException) { koi3DFedDayCache = -1; }
+        });
     }
 
     void AnimateKoi3DEffect(object? sender, object args)
@@ -310,6 +322,7 @@ public sealed partial class MainWindow
         EffectParameters reqParams;
         bool pendingClick;
         float pendingClickNx, pendingClickNy;
+        Action? pendingFoodDropped;
 
         // Cached theme backgrounds (BGRA premultiplied)
         readonly byte[] bgLight;
@@ -339,7 +352,7 @@ public sealed partial class MainWindow
         // Big Hero Koi (1 in single mode, 2..12 in breeding mode)
         readonly BigKoiState bigKoi;
         readonly List<BigKoiState> bigKois = new();
-        (double Scale, int Variant)[]? reqColony;
+        ((double Scale, int Variant)[] Fish, float Familiarity)? reqColony;
         int pendingCelebration;
 
         // School of Mini-Koi
@@ -347,6 +360,13 @@ public sealed partial class MainWindow
         readonly MeshData miniTailMesh;
         readonly List<SmallKoiState> smallFish = new();
         int activeSmallFishCount = 10;
+        BigKoiState? curiousKoi;
+        Vector2 hoverAnchor;
+        Vector3 curiosityTarget;
+        float hoverStillTime, curiosityCooldown;
+        float familiarity, curiosityPauseRemaining;
+        bool hoverConsumed;
+        float imitationCooldown;
 
         // Dynamic aquarium elements
         readonly Vector3 oxygenPos = new(-3.15f, FloorY + 0.04f, -0.58f);
@@ -454,11 +474,11 @@ public sealed partial class MainWindow
             windBias = (float)Math.Clamp(parameters.Wind, -1.5, 1.5);
         }
 
-        internal void UpdateColony((double Scale, int Variant)[] colony)
+        internal void UpdateColony((double Scale, int Variant)[] colony, float familiarity)
         {
             if (colony == null || colony.Length == 0) return;
             var copy = ((double Scale, int Variant)[])colony.Clone();
-            lock (inputLock) reqColony = copy;
+            lock (inputLock) reqColony = (copy, familiarity);
         }
 
         internal void EnqueueCelebration(bool isBirth)
@@ -545,13 +565,14 @@ public sealed partial class MainWindow
             };
         }
 
-        internal void EnqueueClick(float nx, float ny)
+        internal void EnqueueClick(float nx, float ny, Action? onFoodDropped = null)
         {
             lock (inputLock)
             {
                 pendingClick = true;
                 pendingClickNx = nx;
                 pendingClickNy = ny;
+                pendingFoodDropped = onFoodDropped;
             }
         }
 
@@ -598,7 +619,8 @@ public sealed partial class MainWindow
                 EffectParameters parameters;
                 bool doClick = false;
                 float clickNx = 0f, clickNy = 0f;
-                (double Scale, int Variant)[]? pendingColony = null;
+                Action? onFoodDropped = null;
+                ((double Scale, int Variant)[] Fish, float Familiarity)? pendingColony = null;
                 int celebrationLevel = 0;
 
                 lock (inputLock)
@@ -614,6 +636,8 @@ public sealed partial class MainWindow
                         doClick = true;
                         clickNx = pendingClickNx;
                         clickNy = pendingClickNy;
+                        onFoodDropped = pendingFoodDropped;
+                        pendingFoodDropped = null;
                         pendingClick = false;
                     }
                     if (reqColony != null)
@@ -630,9 +654,14 @@ public sealed partial class MainWindow
                 if (dt <= 0f) continue;
 
                 UpdateParameters(parameters);
-                if (pendingColony != null) ApplyColony(pendingColony);
+                if (pendingColony is { } colony)
+                {
+                    ApplyColony(colony.Fish);
+                    if (familiarity != colony.Familiarity) curiousKoi = null;
+                    familiarity = colony.Familiarity;
+                }
                 if (celebrationLevel > 0) TriggerCelebration(celebrationLevel);
-                if (doClick) ProcessClick(clickNx, clickNy);
+                if (doClick && ProcessClick(clickNx, clickNy)) onFoodDropped?.Invoke();
 
                 float speedMul = (float)Math.Clamp(parameters.Speed, 0.3, 2.2);
                 float sdt = dt * speedMul;
@@ -640,6 +669,7 @@ public sealed partial class MainWindow
 
                 UpdateCameraMatrix(ndcX, ndcY, pointerInside, dt);
                 UpdateFoodPellets(sdt, simTime);
+                UpdateKoiCuriosity(dt, pointerInside, new Vector2(ndcX, ndcY));
                 UpdateBigKoi(sdt, simTime, pointerInside, ndcX, ndcY);
                 UpdateSmallFish(sdt, simTime);
                 UpdateEnvironment(sdt, simTime);
@@ -657,7 +687,7 @@ public sealed partial class MainWindow
             catch (ObjectDisposedException) { }
         }
 
-        void ProcessClick(float nx, float ny)
+        bool ProcessClick(float nx, float ny)
         {
             float ndcX = nx * 2f - 1f;
             float ndcY = -(ny * 2f - 1f);
@@ -670,7 +700,7 @@ public sealed partial class MainWindow
                 if (RaySphereIntersect(rayOrigin, rayDir, k.Pos, 1.25f * ksScale))
                 {
                     StartleBigKoi(k, rayOrigin + rayDir * 8f);
-                    return;
+                    return false;
                 }
             }
 
@@ -681,12 +711,12 @@ public sealed partial class MainWindow
                 if (tHit > 0.5f && tHit < 30f)
                     hitX = rayOrigin.X + rayDir.X * tHit;
             }
-            DropFood(hitX, (RandFloat() - 0.5f) * 1.1f, 8);
+            return DropFood(hitX, (RandFloat() - 0.5f) * 1.1f, 8);
         }
 
-        void DropFood(float? centerX, float? centerZ, int count)
+        bool DropFood(float? centerX, float? centerZ, int count)
         {
-            if (pellets.Count >= 26) return;
+            if (pellets.Count >= 26 || count <= 0) return false;
             float dropX = centerX.HasValue ? Math.Clamp(centerX.Value, -3.0f, 3.0f) : (RandFloat() - 0.5f) * 4.2f;
             float dropZ = centerZ.HasValue ? Math.Clamp(centerZ.Value, -1.1f, 1.1f) : (RandFloat() - 0.5f) * 1.6f;
 
@@ -705,6 +735,7 @@ public sealed partial class MainWindow
                     ColorVariant = i % 3
                 });
             }
+            return true;
         }
 
         // ---------------------------------------------------------------------
@@ -910,10 +941,82 @@ public sealed partial class MainWindow
             }
         }
 
+        void UpdateKoiCuriosity(float dt, bool pointerInside, Vector2 pointer)
+        {
+            curiosityCooldown = MathF.Max(0f, curiosityCooldown - dt);
+            if (!pointerInside || Vector2.DistanceSquared(pointer, hoverAnchor) > 0.008f)
+            {
+                hoverAnchor = pointer;
+                hoverStillTime = 0f;
+                hoverConsumed = false;
+                curiousKoi = null;
+            }
+            if (!pointerInside || pellets.Count > 0)
+            {
+                curiousKoi = null;
+                return;
+            }
+
+            hoverStillTime += dt;
+            if (curiousKoi != null && (!bigKois.Contains(curiousKoi) || (hoverStillTime > 5.4f && curiosityPauseRemaining <= 0f)))
+                curiousKoi = null;
+            if (curiousKoi != null && curiosityPauseRemaining > 0f)
+            {
+                curiosityPauseRemaining -= dt;
+                if (curiosityPauseRemaining <= 0f) curiousKoi = null;
+            }
+            if (hoverConsumed || curiosityCooldown > 0f || hoverStillTime > 1.4f)
+                return;
+
+            GetCameraRay(pointer.X, pointer.Y, out Vector3 origin, out Vector3 direction);
+            float nearestDepth = float.PositiveInfinity;
+            foreach (var koi in bigKois)
+            {
+                float depth = Vector3.Dot(koi.Pos - origin, direction);
+                if (depth <= 0f || depth >= nearestDepth || koi.State != KoiBehavior.Cruise
+                    || !RaySphereIntersect(origin, direction, koi.Pos, 1.30f * MathF.Max(0.5f, koi.Scale)))
+                    continue;
+                curiousKoi = koi;
+                nearestDepth = depth;
+            }
+            if (curiousKoi == null) return;
+
+            hoverConsumed = true;
+            hoverStillTime = 0f;
+            curiosityCooldown = 6f;
+            var fish = curiousKoi;
+            Vector3 hoverPoint = origin + direction * nearestDepth;
+            float side = hoverAnchor.X > 0f ? -1f : 1f;
+            curiosityPauseRemaining = 0f;
+            curiosityTarget = new Vector3(
+                Math.Clamp(hoverPoint.X + side * (0.7f - familiarity * 0.37f), -SwimHalfW + 1.1f, SwimHalfW - 1.1f),
+                Math.Clamp(hoverPoint.Y - 0.12f, SwimMinY + 0.55f, SwimMaxY - 0.55f),
+                Math.Clamp(hoverPoint.Z + 0.45f + familiarity * 0.25f, -SwimHalfD + 0.65f, SwimHalfD - 0.65f));
+            if (familiarity > 0f)
+            {
+                // A pause near the glass must still be inside the normal cruise steering margins.
+                curiosityTarget = Vector3.Clamp(curiosityTarget,
+                    new Vector3(-SwimHalfW + 1.85f, SwimMinY + 0.68f, -SwimHalfD + 1.05f),
+                    new Vector3(SwimHalfW - 1.85f, SwimMaxY - 0.68f, SwimHalfD - 1.05f));
+            }
+            StartleBigKoi(fish, hoverPoint);
+            fish.FleeEnergy = 0.55f - familiarity * 0.33f;
+            fish.Vel *= 0.72f - familiarity * 0.30f;
+        }
+
         void UpdateBigKoi(float dt, float t, bool pointerInside, float ndcX, float ndcY)
         {
+            imitationCooldown = MathF.Max(0f, imitationCooldown - dt);
             for (int i = 0; i < bigKois.Count; i++)
-                UpdateSingleBigKoi(bigKois[i], i, dt, t, pointerInside, ndcX, ndcY);
+            {
+                var koi = bigKois[i];
+                Vector3 previousHeading = koi.SmoothDir;
+                float previousTurnSpeed = MathF.Abs(koi.YawRate);
+                UpdateSingleBigKoi(koi, i, dt, t, pointerInside, ndcX, ndcY);
+                if (bigKois.Count == 1 && koi.State == KoiBehavior.Cruise && imitationCooldown == 0f
+                    && previousTurnSpeed <= 0.92f && MathF.Abs(koi.YawRate) > 0.92f)
+                    CueSmallFishTurn(koi, previousHeading);
+            }
 
             // Hard non-penetration & velocity-deflection pass so big koi never collide head-on or clip through each other.
             int count = bigKois.Count;
@@ -965,11 +1068,9 @@ public sealed partial class MainWindow
         {
             float koiScale = koi.Scale > 0.01f ? koi.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
             Vector3 cursorWorld = Vector3.Zero;
-            bool isHovered = false;
             if (pointerInside)
             {
                 GetCameraRay(ndcX, ndcY, out Vector3 rOrig, out Vector3 rDir);
-                isHovered = RaySphereIntersect(rOrig, rDir, koi.Pos, 1.30f * koiScale);
                 if (MathF.Abs(rDir.Z) > 0.001f)
                 {
                     float tPlane = (koi.Pos.Z - rOrig.Z) / rDir.Z;
@@ -977,11 +1078,7 @@ public sealed partial class MainWindow
                 }
             }
 
-            if (isHovered)
-            {
-                StartleBigKoi(koi, cursorWorld);
-            }
-            else if (koi.FleeEnergy > 0f)
+            if (koi.FleeEnergy > 0f)
             {
                 koi.FleeEnergy = MathF.Max(0f, koi.FleeEnergy - dt * 0.56f);
                 if (koi.FleeEnergy <= 0.08f && koi.State == KoiBehavior.Flee)
@@ -999,6 +1096,7 @@ public sealed partial class MainWindow
             }
 
             float targetSpeed = 1.12f, steerResp = 2.2f;
+            bool pausingAtGlass = false;
             Vector3 desired;
             koi.MouthOpen = 0f;
 
@@ -1076,6 +1174,29 @@ public sealed partial class MainWindow
                     }
                 }
             }
+            else if (ReferenceEquals(koi, curiousKoi))
+            {
+                desired = curiosityTarget - koi.Pos;
+                float distance = desired.Length();
+                targetSpeed = Math.Clamp(distance * 0.9f, 0.42f, 1.42f);
+                // Brake within reach at every growth stage. Larger koi cannot approach as
+                // closely because their body and fins need more clearance from the glass.
+                if (curiosityPauseRemaining > 0f || distance < 0.45f)
+                {
+                    if (familiarity > 0f)
+                    {
+                        if (curiosityPauseRemaining <= 0f) curiosityPauseRemaining = 0.65f * familiarity;
+                        pausingAtGlass = true;
+                        targetSpeed = 0f;
+                        steerResp = 6f;
+                    }
+                    else
+                    {
+                        desired = koi.SmoothDir;
+                        curiousKoi = null;
+                    }
+                }
+            }
             else
             {
                 koi.WanderTimer -= dt;
@@ -1122,13 +1243,21 @@ public sealed partial class MainWindow
             if (koi.Variant is 4 or 5)
             {
                 koi.StardustTimer -= dt;
-                if (koi.StardustTimer <= 0f)
+                bool violet = koi.Variant == 4;
+                float turnSpeed = MathF.Abs(koi.YawRate);
+                bool turnFlash = !violet && !koi.GoldTurnActive && turnSpeed > 0.85f;
+                if (turnFlash) koi.GoldTurnActive = true;
+                else if (turnSpeed < 0.38f) koi.GoldTurnActive = false;
+                if (turnFlash || koi.StardustTimer <= 0f)
                 {
-                    koi.StardustTimer = 0.055f + RandFloat() * 0.03f;
+                    koi.StardustTimer = violet ? 0.07f + RandFloat() * 0.08f : 0.28f + RandFloat() * 0.20f;
                     Vector3 tailPos = koi.Pos - koi.SmoothDir * (koi.BodyLen * 0.56f * koiScale);
-                    int dustCount = koi.SwimEffort > 1.05f ? 2 : 1;
+                    int dustCount = violet && koi.SwimEffort > 1.05f ? 2 : 1;
                     for (int sd = 0; sd < dustCount; sd++)
-                        SpawnStardust(tailPos.X + (RandFloat() - 0.5f) * 0.28f, tailPos.Y + (RandFloat() - 0.5f) * 0.16f, tailPos.Z + (RandFloat() - 0.5f) * 0.28f, 0.015f + RandFloat() * 0.012f, koi.Variant == 4 ? (byte)1 : (byte)0);
+                    {
+                        float radius = turnFlash ? 0.055f : 0.015f + RandFloat() * 0.014f;
+                        SpawnStardust(tailPos.X + (RandFloat() - 0.5f) * 0.28f, tailPos.Y + (RandFloat() - 0.5f) * 0.16f, tailPos.Z + (RandFloat() - 0.5f) * 0.28f, radius, violet ? (byte)1 : (byte)0);
+                    }
                 }
             }
 
@@ -1162,7 +1291,7 @@ public sealed partial class MainWindow
             float speed = koi.Vel.Length();
             float maxAllowed = koi.State == KoiBehavior.Flee ? 4.8f : (koi.State == KoiBehavior.Feed ? 3.2f : 1.48f);
             if (speed > maxAllowed) koi.Vel *= maxAllowed / speed;
-            else if (speed < 0.36f && speed > 0.001f) koi.Vel *= 0.36f / speed;
+            else if (!pausingAtGlass && speed < 0.36f && speed > 0.001f) koi.Vel *= 0.36f / speed;
 
             koi.Pos += koi.Vel * dt;
             if (koi.Vel.LengthSquared() > 0.0025f) koi.Dir = Vector3.Normalize(koi.Vel);
@@ -1207,6 +1336,39 @@ public sealed partial class MainWindow
             koi.BodyBend += (targetBend - koi.BodyBend) * MathF.Min(1f, dt * 5.5f);
 
             koi.WagAmp = wagAmp;
+        }
+
+        void CueSmallFishTurn(BigKoiState koi, Vector3 previousHeading)
+        {
+            SmallKoiState? first = null, second = null;
+            float firstDistance = 9f, secondDistance = 9f;
+            int count = Math.Min(activeSmallFishCount, smallFish.Count);
+            for (int i = 0; i < count; i++)
+            {
+                var fish = smallFish[i];
+                Vector3 offset = fish.Pos - koi.Pos;
+                float distance = offset.LengthSquared();
+                if (distance < 0.9f || Vector3.Dot(offset, previousHeading) > 0.35f) continue;
+                if (distance < firstDistance)
+                {
+                    second = first;
+                    secondDistance = firstDistance;
+                    first = fish;
+                    firstDistance = distance;
+                }
+                else if (distance < secondDistance)
+                {
+                    second = fish;
+                    secondDistance = distance;
+                }
+            }
+            if (first == null) return;
+            imitationCooldown = 3.5f + RandFloat() * 1.5f;
+            first.ImitationDelay = 0.28f;
+            first.ImitationTime = 0.70f;
+            if (second == null) return;
+            second.ImitationDelay = RandFloat() < 0.4f ? 0.68f : 0.46f;
+            second.ImitationTime = 0.58f;
         }
 
         void UpdateSmallFish(float dt, float t)
@@ -1276,6 +1438,19 @@ public sealed partial class MainWindow
                     accel.X += MathF.Sin(t * 0.9f + i * 2.1f) * 0.48f + windBias * 0.15f;
                     accel.Y += MathF.Cos(t * 0.8f + i * 1.7f) * 0.20f;
                     accel.Z += MathF.Sin(t * 0.7f + i * 3.3f) * 0.38f;
+                }
+
+                if (nearestFood != null || bigKois.Count != 1 || bigKois[0].State != KoiBehavior.Cruise)
+                    f.ImitationDelay = f.ImitationTime = 0f;
+                if (f.ImitationDelay > 0f)
+                {
+                    f.ImitationDelay -= dt;
+                    if (f.ImitationDelay <= 0f) f.ImitationHeading = bigKois[0].SmoothDir;
+                }
+                else if (f.ImitationTime > 0f)
+                {
+                    f.ImitationTime -= dt;
+                    accel += (f.ImitationHeading * f.MaxSpeed - f.Vel) * 1.85f;
                 }
 
                 accel += ComputeSoftWallSteer(f.Pos, 0.95f, 0.52f, 0.72f, 4.6f);
@@ -1405,7 +1580,7 @@ public sealed partial class MainWindow
                 Vel = new Vector3((RandFloat() - 0.5f) * 0.14f, 0.06f + RandFloat() * 0.10f, (RandFloat() - 0.5f) * 0.14f),
                 Radius = radius,
                 Phase = RandFloat() * MathF.Tau,
-                Life = 0.95f + RandFloat() * 0.40f,
+                Life = (tintMode == 1 ? 0.95f : 0.48f) + RandFloat() * 0.32f,
                 TintMode = tintMode
             });
         }
@@ -1501,6 +1676,8 @@ public sealed partial class MainWindow
             Vector3 rimDir = Vector3.Normalize(new Vector3(-0.45f, 0.54f, -0.68f));
             Vector3 fogCol = light ? new Vector3(156f, 178f, 174f) : new Vector3(11f, 28f, 34f);
             float fogDensity = light ? 0.018f : 0.032f;
+            const float lightRestRockFogDensity = 0.064f;
+            const float lightRestSceneryFogDensity = 0.047f;
 
             DrawGodRays(light);
             DrawTexturedMesh(floorMesh, Matrix4x4.CreateTranslation(0f, FloorY - 0.12f, 0f), substrateTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: light ? 0.14f : 0.30f);
@@ -1519,16 +1696,24 @@ public sealed partial class MainWindow
             for (int i = 0; i < staticMeshes.Count; i++)
             {
                 var inst = staticMeshes[i];
+                // The rest countdown overlays the left bank. Keep its scenery softer in daylight.
+                bool behindRestCountdown = light && inst.World.Translation.X < 0f;
                 if (inst.Texture != null)
-                    DrawTexturedMesh(inst.Mesh, inst.World, inst.Texture, inst.TexSize, keyDir, rimDir, fogCol, light ? 0.046f : fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: 0f);
+                {
+                    float rockFogDensity = light ? 0.046f : fogDensity;
+                    if (behindRestCountdown)
+                        rockFogDensity = lightRestRockFogDensity;
+                    DrawTexturedMesh(inst.Mesh, inst.World, inst.Texture, inst.TexSize, keyDir, rimDir, fogCol, rockFogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: 0f);
+                }
                 else
-                    DrawSolidMesh(inst.Mesh, inst.World, inst.SolidColor, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alpha: 1f);
+                    DrawSolidMesh(inst.Mesh, inst.World, inst.SolidColor, keyDir, rimDir, fogCol, behindRestCountdown ? lightRestSceneryFogDensity : fogDensity, light, cullBack: true, opaque: true, alpha: 1f);
             }
 
             for (int i = 0; i < plants.Count; i++)
             {
                 var pl = plants[i];
-                DrawSolidMesh(pl.Mesh, pl.World, pl.Color, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: true, alpha: 0.90f);
+                float plantFogDensity = light && pl.World.Translation.X < 0f ? lightRestSceneryFogDensity : fogDensity;
+                DrawSolidMesh(pl.Mesh, pl.World, pl.Color, keyDir, rimDir, fogCol, plantFogDensity, light, cullBack: false, opaque: true, alpha: 0.90f);
             }
 
             for (int i = 0; i < pellets.Count; i++)
@@ -1628,7 +1813,9 @@ public sealed partial class MainWindow
             {
                 var sd = stardusts[i];
                 float fade = Math.Clamp(1f - sd.Age / sd.Life, 0f, 1f);
-                float twinkle = 0.68f + 0.32f * MathF.Sin(simTime * 9.5f + sd.Phase);
+                float twinkle = sd.TintMode == 1
+                    ? 0.69f + 0.31f * MathF.Sin(sd.Age * (7f + sd.Phase) + sd.Phase)
+                    : 0.48f + 0.52f * MathF.Sin(MathF.PI * MathF.Min(1f, sd.Age / (sd.Life * 0.54f)));
                 DrawStardustSparkle(sd.Pos, sd.Radius, fade * twinkle, light, sd.TintMode);
             }
 
@@ -1835,7 +2022,7 @@ public sealed partial class MainWindow
         void DrawStardustSparkle(Vector3 worldPos, float worldRadius, float alpha, bool light, byte tintMode)
         {
             if (alpha < 0.03f || !ProjectPoint(worldPos, out float sx, out float sy, out float sz, out float invW)) return;
-            float rPx = Math.Clamp(worldRadius * invW * width * (light ? 1.75f : 1.55f), 1.6f, 5.2f);
+            float rPx = Math.Clamp(worldRadius * invW * width * (light ? 2.1f : 1.55f), light ? 2.3f : 1.6f, 5.2f);
             int minX = Math.Max(0, (int)MathF.Floor(sx - rPx - 1f));
             int maxX = Math.Min(width - 1, (int)MathF.Ceiling(sx + rPx + 1f));
             int minY = Math.Max(0, (int)MathF.Floor(sy - rPx - 1f));
@@ -1845,13 +2032,13 @@ public sealed partial class MainWindow
             float coreR, coreG, coreB, haloR, haloG, haloB;
             if (tintMode == 1)
             {
-                coreR = light ? 255f : 255f; coreG = light ? 228f : 238f; coreB = light ? 255f : 255f;
-                haloR = light ? 178f : 216f; haloG = light ? 96f  : 148f; haloB = light ? 226f : 255f;
+                coreR = light ? 115f : 255f; coreG = light ? 48f : 238f; coreB = light ? 160f : 255f;
+                haloR = light ? 217f : 216f; haloG = light ? 158f : 148f; haloB = light ? 244f : 255f;
             }
             else
             {
-                coreR = light ? 255f : 255f; coreG = light ? 236f : 250f; coreB = light ? 156f : 216f;
-                haloR = light ? 232f : 252f; haloG = light ? 148f : 206f; haloB = light ? 20f  : 72f;
+                coreR = light ? 146f : 255f; coreG = light ? 78f : 250f; coreB = light ? 12f : 216f;
+                haloR = light ? 248f : 252f; haloG = light ? 192f : 206f; haloB = light ? 83f : 72f;
             }
             float invR = 1f / rPx;
 
@@ -1872,6 +2059,8 @@ public sealed partial class MainWindow
                         // Soft radial glow + crisp 4-point star glint
                         float radial = MathF.Max(0f, 1f - MathF.Sqrt(dist2));
                         float star = MathF.Max(0f, 1f - (dx * 0.85f + dy * 2.6f)) + MathF.Max(0f, 1f - (dy * 0.85f + dx * 2.6f));
+                        if (tintMode == 0)
+                            star = 1.65f * MathF.Max(0f, 1f - dx * 0.8f - dy * 1.9f);
                         float intensity = MathF.Min(1f, radial * radial * 0.95f + star * 0.55f);
                         float a = intensity * alpha * (light ? 0.92f : 0.94f);
                         if (a <= 0.015f) continue;
@@ -1891,7 +2080,7 @@ public sealed partial class MainWindow
                         }
                         else
                         {
-                            // Clean sunlit gold-leaf alpha blend in light pond
+                            // A colored center carries contrast against pale water as the halo fades.
                             float inv = 1f - a;
                             dst[0] = (byte)(dst[0] * inv + sb * a);
                             dst[1] = (byte)(dst[1] * inv + sg * a);
@@ -3273,6 +3462,7 @@ public sealed partial class MainWindow
             internal Vector3 Pos, Vel, Dir, SmoothDir, FleeTarget, WanderTarget;
             internal KoiBehavior State = KoiBehavior.Cruise;
             internal FoodPellet? FeedTarget;
+            internal bool GoldTurnActive;
             internal float FleeEnergy, FleeBurstTimer, WanderTimer, GulpTimer, MouthOpen;
             internal float WagPhase, WagAmp = 0.14f, Scale = 0f, YawRate, LastYaw, Yaw, Pitch, Roll, BubbleTimer, StardustTimer, SwimEffort, BodyBend;
             internal int Variant;
@@ -3281,6 +3471,8 @@ public sealed partial class MainWindow
         sealed class SmallKoiState
         {
             internal Vector3 Pos, Vel, Dir, SmoothDir;
+            internal Vector3 ImitationHeading;
+            internal float ImitationDelay, ImitationTime;
             internal float WagPhase, MaxSpeed, Scale;
             internal int Variant;
         }

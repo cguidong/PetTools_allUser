@@ -793,8 +793,11 @@ try {{
         hashHex = "";
         if (string.IsNullOrWhiteSpace(content)) return false;
         string cleaned = content.Trim().TrimStart('\uFEFF');
-        string firstLine = cleaned.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries)[0].Trim();
-        string token = firstLine.Split(new[] { ' ', '\t', '*' }, StringSplitOptions.RemoveEmptyEntries)[0].Trim();
+        var lines = cleaned.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (lines.Length == 0) return false;
+        var tokens = lines[0].Split(new[] { ' ', '\t', '*' }, StringSplitOptions.RemoveEmptyEntries);
+        if (tokens.Length == 0) return false;
+        string token = tokens[0];
         if (token.Length != 64) return false;
         for (int i = 0; i < token.Length; i++)
         {
