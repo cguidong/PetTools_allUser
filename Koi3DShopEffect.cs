@@ -36,6 +36,7 @@ public sealed partial class MainWindow
     }
 
     int koi3DLastCheckedDay = DateTime.Today.DayOfYear;
+    bool? koi3DLastCompactCard;
     int koi3DFedDayCache = -1;
     long koi3DLastManualFeedAt = -10000;
     const long Koi3DManualFeedCooldownMs = 1500;
@@ -66,12 +67,32 @@ public sealed partial class MainWindow
         koi3DClickTimer.Start();
     }
 
+    (double Scale, int Variant)[] ApplyCompactColonyScale((double Scale, int Variant)[] colony)
+    {
+        if (!UseCompactPetlessCard || colony.Length < 5) return colony;
+        var scaled = new (double Scale, int Variant)[colony.Length];
+        for (int i = 0; i < colony.Length; i++)
+            scaled[i] = (colony[i].Scale * 0.85, colony[i].Variant);
+        return scaled;
+    }
+
     (double Scale, int Variant)[] ResolveKoi3DColony()
     {
         bool unlockedLive = privacy.EffectUnlocked(Koi3DShopEffect) && !shopEffectPreview.HasValue;
-        if (!unlockedLive) return new[] { (0.50, 0) };
-        try { privacy.EvaluateKoi3DBreedingHunger(); } catch (IOException) { }
-        return privacy.GetKoi3DActiveColony();
+        if (!unlockedLive) return new[] { (0.50, privacy.Koi3DSingleVariant) };
+        try { privacy.EvaluateKoi3DBreedingHunger(settings); } catch (IOException) { }
+        return ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
+    }
+
+    void RefreshKoi3DRenderColony()
+    {
+        if (koi3DRenderer == null || disposed || exiting) return;
+        bool compact = UseCompactPetlessCard;
+        if (koi3DLastCompactCard == compact) return;
+        koi3DLastCompactCard = compact;
+        var colony = ResolveKoi3DColony();
+        koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
+        koi3DRenderer.UpdateColony(colony);
     }
 
     void CheckKoi3DMidnightHunger()
@@ -84,8 +105,8 @@ public sealed partial class MainWindow
         if (!unlockedLive) return;
         try
         {
-            if (privacy.EvaluateKoi3DBreedingHunger())
-                koi3DRenderer.UpdateColony(privacy.GetKoi3DActiveColony());
+            if (privacy.EvaluateKoi3DBreedingHunger(settings))
+                koi3DRenderer.UpdateColony(ApplyCompactColonyScale(privacy.GetKoi3DActiveColony()));
         }
         catch (IOException) { }
     }
@@ -93,6 +114,7 @@ public sealed partial class MainWindow
     void StartKoi3DEffect(EffectParameters parameters, double width, double height)
     {
         koi3DLastCheckedDay = DateTime.Today.DayOfYear;
+        koi3DLastCompactCard = UseCompactPetlessCard;
         koi3DFedDayCache = (privacy.EffectUnlocked(Koi3DShopEffect) && !shopEffectPreview.HasValue && privacy.Koi3DFedToday) ? koi3DLastCheckedDay : -1;
         var colony = ResolveKoi3DColony();
         koi3DParameters = parameters with { Size = colony[0].Scale };
@@ -101,7 +123,8 @@ public sealed partial class MainWindow
         {
             koi3DImage.Width = width;
             koi3DImage.Height = height;
-            koi3DImage.Opacity = koi3DParameters.Opacity / 100d;
+            double targetOp = koi3DParameters.Opacity / 100d;
+        if (Math.Abs(koi3DImage.Opacity - targetOp) > 0.001) koi3DImage.Opacity = targetOp;
             koi3DRenderer.UpdateColony(colony);
             SyncKoi3DGlassPause(koi3DParameters.Opacity);
             return;
@@ -170,9 +193,9 @@ public sealed partial class MainWindow
                 if (disposed || exiting || koi3DRenderer == null) return;
                 try
                 {
-                    if (privacy.TryRecordKoi3DDailyFeed(out bool bornNewFish))
+                    if (privacy.TryRecordKoi3DDailyFeed(out bool bornNewFish, settings))
                     {
-                        var colony = privacy.GetKoi3DActiveColony();
+                        var colony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
                         koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
                         koi3DRenderer.UpdateColony(colony);
                         koi3DRenderer.EnqueueCelebration(bornNewFish);
@@ -295,7 +318,8 @@ public sealed partial class MainWindow
         // Procedural textures (ARGB 32-bit packed)
         readonly int texSize = 256;
         readonly uint[][] koiBodyTextures;
-        readonly uint[] koiTailTex;
+        readonly uint[][] koiTailTextures;
+        readonly uint[][] koiFinTextures;
         readonly uint[] koiFinTex;
         readonly uint[][] miniKoiTex;
         readonly uint[] rockeryTex;
@@ -330,6 +354,7 @@ public sealed partial class MainWindow
         readonly List<FoodPellet> pellets = new();
         readonly List<SurfaceRipple> ripples = new();
         readonly List<SplashDrop> splashDrops = new();
+        readonly List<StardustParticle> stardusts = new();
         readonly List<PendingRipple> pendingRipples = new();
 
         float simTime;
@@ -365,10 +390,29 @@ public sealed partial class MainWindow
                 BuildChineseKoiTexture(texSize, 0),
                 BuildChineseKoiTexture(texSize, 1),
                 BuildChineseKoiTexture(texSize, 2),
-                BuildChineseKoiTexture(texSize, 3)
+                BuildChineseKoiTexture(texSize, 3),
+                BuildChineseKoiTexture(texSize, 4), // 琉璃金鲤
+                BuildChineseKoiTexture(texSize, 5)  // 墨玉龙鲤
             };
-            koiTailTex = BuildChineseFinTexture(texSize, isTail: true);
-            koiFinTex = BuildChineseFinTexture(texSize, isTail: false);
+            koiTailTextures = new[]
+            {
+                BuildChineseFinTexture(texSize, isTail: true, variant: 0),
+                BuildChineseFinTexture(texSize, isTail: true, variant: 1),
+                BuildChineseFinTexture(texSize, isTail: true, variant: 2),
+                BuildChineseFinTexture(texSize, isTail: true, variant: 3),
+                BuildChineseFinTexture(texSize, isTail: true, variant: 4),
+                BuildChineseFinTexture(texSize, isTail: true, variant: 5)
+            };
+            koiFinTextures = new[]
+            {
+                BuildChineseFinTexture(texSize, isTail: false, variant: 0),
+                BuildChineseFinTexture(texSize, isTail: false, variant: 1),
+                BuildChineseFinTexture(texSize, isTail: false, variant: 2),
+                BuildChineseFinTexture(texSize, isTail: false, variant: 3),
+                BuildChineseFinTexture(texSize, isTail: false, variant: 4),
+                BuildChineseFinTexture(texSize, isTail: false, variant: 5)
+            };
+            koiFinTex = koiFinTextures[0];
             miniKoiTex = new[]
             {
                 BuildMiniKoiTexture(128, 0),
@@ -428,19 +472,19 @@ public sealed partial class MainWindow
             while (bigKois.Count < targetCount)
             {
                 int idx = bigKois.Count;
-                float s = (float)Math.Clamp(colony[idx].Scale, 0.5, 1.6);
+                float s = (float)Math.Clamp(colony[idx].Scale, 0.40, 1.6);
                 var newborn = SpawnSiblingKoi(bigKoi, s, idx);
-                newborn.Variant = colony[idx].Variant & 3;
+                newborn.Variant = Math.Clamp(colony[idx].Variant, 0, 5);
                 bigKois.Add(newborn);
             }
             if (bigKois.Count > targetCount)
                 bigKois.RemoveRange(targetCount, bigKois.Count - targetCount);
             for (int i = 0; i < targetCount; i++)
             {
-                float targetScale = (float)Math.Clamp(colony[i].Scale, 0.5, 1.6);
+                float targetScale = (float)Math.Clamp(colony[i].Scale, 0.40, 1.6);
                 var k = bigKois[i];
                 k.Scale = k.Scale <= 0.01f ? targetScale : k.Scale + (targetScale - k.Scale) * 0.35f;
-                k.Variant = colony[i].Variant & 3;
+                k.Variant = Math.Clamp(colony[i].Variant, 0, 5);
             }
         }
 
@@ -460,6 +504,10 @@ public sealed partial class MainWindow
                     anchor.Z + (RandFloat() - 0.5f) * 0.9f,
                     0.024f + RandFloat() * 0.030f, 0.85f + RandFloat() * 0.55f, 2.4f);
             }
+            // 今日首喂/满池献瑞：让鱼群做一段欢快摆尾
+            float boost = level >= 2 ? 1.55f : 1.28f;
+            for (int i = 0; i < bigKois.Count; i++)
+                bigKois[i].SwimEffort = MathF.Max(bigKois[i].SwimEffort, boost);
         }
 
         BigKoiState SpawnSiblingKoi(BigKoiState template, float scale, int index)
@@ -1037,8 +1085,8 @@ public sealed partial class MainWindow
                     koi.WanderTimer = 3.2f + RandFloat() * 3.0f;
                 }
                 desired = koi.WanderTarget - koi.Pos;
-                // Young fry (< 0.80x) gently trail behind the nearest adult parent's tail for lifelike family schooling.
-                if (bigKois.Count >= 2 && koiScale < 0.80f)
+                // Young fry gently trail behind the nearest larger adult parent's tail for lifelike family schooling.
+                if (bigKois.Count >= 2 && koiScale < 0.78f)
                 {
                     BigKoiState? parent = null;
                     float bestParentDist = float.PositiveInfinity;
@@ -1047,17 +1095,17 @@ public sealed partial class MainWindow
                         if (pi == koiIndex) continue;
                         var cand = bigKois[pi];
                         float cScale = cand.Scale > 0.01f ? cand.Scale : 0.5f;
-                        if (cScale < 0.90f) continue;
+                        if (cScale < koiScale + 0.14f) continue;
                         float pd = Vector3.Distance(koi.Pos, cand.Pos);
                         if (pd < bestParentDist) { bestParentDist = pd; parent = cand; }
                     }
-                    if (parent != null)
+                    if (parent != null && bestParentDist < 4.5f)
                     {
-                        float pScale = parent.Scale > 0.01f ? parent.Scale : 1.0f;
-                        Vector3 followSpot = parent.Pos - parent.SmoothDir * (pScale * 1.55f);
+                        float pScale = parent.Scale > 0.01f ? parent.Scale : 0.95f;
+                        Vector3 followSpot = parent.Pos - parent.SmoothDir * (pScale * 1.45f);
                         Vector3 toFollow = followSpot - koi.Pos;
                         if (toFollow.LengthSquared() > 0.16f)
-                            desired += Vector3.Normalize(toFollow) * 1.35f;
+                            desired += Vector3.Normalize(toFollow) * 1.45f + parent.SmoothDir * 0.45f;
                     }
                 }
                 float glidePulse = 0.5f + 0.5f * MathF.Sin(t * 0.92f + MathF.Sin(t * 0.37f) * 1.4f);
@@ -1069,6 +1117,19 @@ public sealed partial class MainWindow
             {
                 koi.GulpTimer -= dt;
                 koi.MouthOpen = MathF.Max(koi.MouthOpen, MathF.Sin(Math.Clamp(koi.GulpTimer / 0.30f, 0f, 1f) * MathF.PI));
+            }
+
+            if (koi.Variant is 4 or 5)
+            {
+                koi.StardustTimer -= dt;
+                if (koi.StardustTimer <= 0f)
+                {
+                    koi.StardustTimer = 0.055f + RandFloat() * 0.03f;
+                    Vector3 tailPos = koi.Pos - koi.SmoothDir * (koi.BodyLen * 0.56f * koiScale);
+                    int dustCount = koi.SwimEffort > 1.05f ? 2 : 1;
+                    for (int sd = 0; sd < dustCount; sd++)
+                        SpawnStardust(tailPos.X + (RandFloat() - 0.5f) * 0.28f, tailPos.Y + (RandFloat() - 0.5f) * 0.16f, tailPos.Z + (RandFloat() - 0.5f) * 0.28f, 0.015f + RandFloat() * 0.012f, koi.Variant == 4 ? (byte)1 : (byte)0);
+                }
             }
 
             if (desired.LengthSquared() > 0.0001f)
@@ -1279,6 +1340,16 @@ public sealed partial class MainWindow
                 else pendingRipples[i] = pr;
             }
 
+            for (int i = stardusts.Count - 1; i >= 0; i--)
+            {
+                var sd = stardusts[i];
+                sd.Age += dt;
+                sd.Pos += sd.Vel * dt;
+                sd.Vel *= 0.96f;
+                if (sd.Age >= sd.Life) stardusts.RemoveAt(i);
+                else stardusts[i] = sd;
+            }
+
             for (int i = splashDrops.Count - 1; i >= 0; i--)
             {
                 var d = splashDrops[i];
@@ -1323,6 +1394,20 @@ public sealed partial class MainWindow
                     pos[i] = new Vector3(orig[i].X + bend, orig[i].Y, orig[i].Z + bend * 0.38f);
                 }
             }
+        }
+
+        void SpawnStardust(float x, float y, float z, float radius, byte tintMode)
+        {
+            if (stardusts.Count > 56) return;
+            stardusts.Add(new StardustParticle
+            {
+                Pos = new Vector3(x, y, z),
+                Vel = new Vector3((RandFloat() - 0.5f) * 0.14f, 0.06f + RandFloat() * 0.10f, (RandFloat() - 0.5f) * 0.14f),
+                Radius = radius,
+                Phase = RandFloat() * MathF.Tau,
+                Life = 0.95f + RandFloat() * 0.40f,
+                TintMode = tintMode
+            });
         }
 
         void SpawnBubble(float x, float y, float z, float radius, float vy, float life)
@@ -1480,12 +1565,21 @@ public sealed partial class MainWindow
                 Matrix4x4 koiRot = Matrix4x4.CreateRotationX(koi.Roll) * Matrix4x4.CreateRotationZ(koi.Pitch) * Matrix4x4.CreateRotationY(koi.Yaw);
                 Matrix4x4 koiWorld = Matrix4x4.CreateScale(kScale) * koiRot * Matrix4x4.CreateTranslation(koi.Pos.X, koi.Pos.Y + breath, koi.Pos.Z);
 
-                DrawTexturedMesh(koi.BodyMesh, koiWorld, koiBodyTextures[koi.Variant & 3], texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: 0f);
+                int kv = Math.Clamp(koi.Variant, 0, 5);
+                float bodyCaustic = kv == 4 ? 0.24f : (kv == 5 ? 0.14f : (kv == 1 ? 0.08f : 0f));
+                DrawTexturedMesh(koi.BodyMesh, koiWorld, koiBodyTextures[kv], texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: bodyCaustic);
 
+                uint eyeCol = kv switch
+                {
+                    5 => 0xFFF2C94Cu, // 墨玉龙鲤：流金龙瞳
+                    4 => 0xFFD8B4FEu, // 紫霞琉璃：紫晶幻瞳
+                    3 => 0xFF93C5FDu, // 冰瓷青鲤：冰银青瞳
+                    _ => 0xFFDF421Cu
+                };
                 for (int side = -1; side <= 1; side += 2)
                 {
                     Vector3 eyeWorld = Vector3.Transform(new Vector3(0.80f, 0.055f, side * 0.21f), koiWorld);
-                    DrawBillboardSphere(eyeWorld, 0.072f * kScale, 0xFFDF421Cu, 1.0f, isBubble: false, light);
+                    DrawBillboardSphere(eyeWorld, 0.072f * kScale, eyeCol, 1.0f, isBubble: false, light);
                     Vector3 pupilWorld = Vector3.Transform(new Vector3(0.82f, 0.058f, side * 0.245f), koiWorld);
                     DrawBillboardSphere(pupilWorld, 0.048f * kScale, 0xFF10141Au, 1.0f, isBubble: false, light);
                 }
@@ -1496,11 +1590,14 @@ public sealed partial class MainWindow
                     DrawBillboardSphere(jawWorld, (0.045f + koi.MouthOpen * 0.055f) * kScale, 0xFF3B1214u, 0.92f, isBubble: false, light);
                 }
 
+                var vTailTex = koiTailTextures[kv];
+                var vFinTex = koiFinTextures[kv];
+                float finAlpha = kv == 4 ? 0.80f : (kv == 5 ? 0.90f : 0.86f);
                 Matrix4x4 tailWorld = Matrix4x4.CreateTranslation(-koi.BodyLen * 0.47f, 0f, 0f) * koiWorld;
-                DrawTexturedMesh(koi.TailMesh, tailWorld, koiTailTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.92f, causticBoost: 0f);
+                DrawTexturedMesh(koi.TailMesh, tailWorld, vTailTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: kv == 4 ? 0.86f : 0.92f, causticBoost: bodyCaustic * 0.5f);
 
                 Matrix4x4 dorsalWorld = Matrix4x4.CreateTranslation(-0.08f, koi.BodyH * 0.41f, 0f) * koiWorld;
-                DrawTexturedMesh(koi.DorsalMesh, dorsalWorld, koiFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.86f, causticBoost: 0f);
+                DrawTexturedMesh(koi.DorsalMesh, dorsalWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f);
 
                 float curSpeed = koi.Vel.Length();
                 float tuck = Math.Clamp((curSpeed - 1.5f) / 3.6f, 0f, 1f);
@@ -1509,10 +1606,10 @@ public sealed partial class MainWindow
                 float turnTrim = Math.Clamp(koi.YawRate * 0.12f, -0.22f, 0.22f);
 
                 Matrix4x4 pecLWorld = Matrix4x4.CreateRotationZ(-0.18f + rowFeather * 0.45f) * Matrix4x4.CreateRotationY(0.52f - tuck * 0.34f + rowMain - turnTrim) * Matrix4x4.CreateRotationX(0.74f + rowFeather * 0.55f) * Matrix4x4.CreateTranslation(0.42f, -0.11f, 0.20f) * koiWorld;
-                DrawTexturedMesh(koi.PecLMesh, pecLWorld, koiFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.85f, causticBoost: 0f);
+                DrawTexturedMesh(koi.PecLMesh, pecLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f);
 
                 Matrix4x4 pecRWorld = Matrix4x4.CreateRotationZ(-0.18f - rowFeather * 0.45f) * Matrix4x4.CreateRotationY(-0.52f + tuck * 0.34f - rowMain - turnTrim) * Matrix4x4.CreateRotationX(-0.74f - rowFeather * 0.55f) * Matrix4x4.CreateTranslation(0.42f, -0.11f, -0.20f) * koiWorld;
-                DrawTexturedMesh(koi.PecRMesh, pecRWorld, koiFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.85f, causticBoost: 0f);
+                DrawTexturedMesh(koi.PecRMesh, pecRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f);
             }
 
             uint bubCol = light ? 0xFFFFFFFFu : 0xFFEEFCFCu;
@@ -1526,6 +1623,13 @@ public sealed partial class MainWindow
             {
                 var d = splashDrops[i];
                 DrawBillboardSphere(d.Pos, 0.024f, light ? 0xFF607A80u : 0xFFEEFCFCu, 0.72f, isBubble: false, light);
+            }
+            for (int i = 0; i < stardusts.Count; i++)
+            {
+                var sd = stardusts[i];
+                float fade = Math.Clamp(1f - sd.Age / sd.Life, 0f, 1f);
+                float twinkle = 0.68f + 0.32f * MathF.Sin(simTime * 9.5f + sd.Phase);
+                DrawStardustSparkle(sd.Pos, sd.Radius, fade * twinkle, light, sd.TintMode);
             }
 
             DrawWaterSurfaceAndRipples(light);
@@ -1721,6 +1825,78 @@ public sealed partial class MainWindow
                             dst[1] = (byte)(dst[1] * inv + gCol * a);
                             dst[2] = (byte)(dst[2] * inv + rCol * a);
                             int newA = dst[3] + (int)(a * 140f);
+                            dst[3] = newA > 255 ? (byte)255 : (byte)newA;
+                        }
+                    }
+                }
+            }
+        }
+
+        void DrawStardustSparkle(Vector3 worldPos, float worldRadius, float alpha, bool light, byte tintMode)
+        {
+            if (alpha < 0.03f || !ProjectPoint(worldPos, out float sx, out float sy, out float sz, out float invW)) return;
+            float rPx = Math.Clamp(worldRadius * invW * width * (light ? 1.75f : 1.55f), 1.6f, 5.2f);
+            int minX = Math.Max(0, (int)MathF.Floor(sx - rPx - 1f));
+            int maxX = Math.Min(width - 1, (int)MathF.Ceiling(sx + rPx + 1f));
+            int minY = Math.Max(0, (int)MathF.Floor(sy - rPx - 1f));
+            int maxY = Math.Min(height - 1, (int)MathF.Ceiling(sy + rPx + 1f));
+
+            // Self-luminous unshaded stardust: violet-gold for 紫霞琉璃 (tintMode==1), sunlit warm-gold for 墨玉龙鲤 (tintMode==0).
+            float coreR, coreG, coreB, haloR, haloG, haloB;
+            if (tintMode == 1)
+            {
+                coreR = light ? 255f : 255f; coreG = light ? 228f : 238f; coreB = light ? 255f : 255f;
+                haloR = light ? 178f : 216f; haloG = light ? 96f  : 148f; haloB = light ? 226f : 255f;
+            }
+            else
+            {
+                coreR = light ? 255f : 255f; coreG = light ? 236f : 250f; coreB = light ? 156f : 216f;
+                haloR = light ? 232f : 252f; haloG = light ? 148f : 206f; haloB = light ? 20f  : 72f;
+            }
+            float invR = 1f / rPx;
+
+            fixed (byte* fb = workBuffer)
+            fixed (float* zb = zBuffer)
+            {
+                for (int y = minY; y <= maxY; y++)
+                {
+                    float dy = MathF.Abs(y - sy) * invR;
+                    int rowIdx = y * width;
+                    byte* row = fb + rowIdx * 4;
+                    for (int x = minX; x <= maxX; x++)
+                    {
+                        if (sz > zb[rowIdx + x] + 0.004f) continue;
+                        float dx = MathF.Abs(x - sx) * invR;
+                        float dist2 = dx * dx + dy * dy;
+                        if (dist2 > 1.15f) continue;
+                        // Soft radial glow + crisp 4-point star glint
+                        float radial = MathF.Max(0f, 1f - MathF.Sqrt(dist2));
+                        float star = MathF.Max(0f, 1f - (dx * 0.85f + dy * 2.6f)) + MathF.Max(0f, 1f - (dy * 0.85f + dx * 2.6f));
+                        float intensity = MathF.Min(1f, radial * radial * 0.95f + star * 0.55f);
+                        float a = intensity * alpha * (light ? 0.92f : 0.94f);
+                        if (a <= 0.015f) continue;
+                        float coreMix = MathF.Min(1f, intensity * 1.35f);
+                        float sr = haloR + (coreR - haloR) * coreMix;
+                        float sg = haloG + (coreG - haloG) * coreMix;
+                        float sb = haloB + (coreB - haloB) * coreMix;
+                        byte* dst = row + x * 4;
+                        if (!light)
+                        {
+                            // Additive-leaning luminous sparkle in dark pond
+                            dst[0] = (byte)Math.Min(255, dst[0] + sb * a * 0.85f);
+                            dst[1] = (byte)Math.Min(255, dst[1] + sg * a * 0.85f);
+                            dst[2] = (byte)Math.Min(255, dst[2] + sr * a * 0.85f);
+                            int newA = dst[3] + (int)(a * 170f);
+                            dst[3] = newA > 255 ? (byte)255 : (byte)newA;
+                        }
+                        else
+                        {
+                            // Clean sunlit gold-leaf alpha blend in light pond
+                            float inv = 1f - a;
+                            dst[0] = (byte)(dst[0] * inv + sb * a);
+                            dst[1] = (byte)(dst[1] * inv + sg * a);
+                            dst[2] = (byte)(dst[2] * inv + sr * a);
+                            int newA = dst[3] + (int)(a * 190f);
                             dst[3] = newA > 255 ? (byte)255 : (byte)newA;
                         }
                     }
@@ -2350,32 +2526,34 @@ public sealed partial class MainWindow
 
         static MeshData BuildCraggyPeakMesh(float radius, float sx, float sy, float sz, float seed)
         {
-            // Sharp-faceted Iwagumi Qinglong slate peak (angular layered cliff instead of a smooth blobby cone).
-            const int rings = 6, sides = 6;
+            // Sculpted layered Qinglong boulder (natural weathered ridge & stepped strata, no sharp paper triangles).
+            const int rings = 9, sides = 12;
             var pos = new Vector3[(rings + 1) * (sides + 1)];
             var uvs = new Vector2[pos.Length];
-            float leanDir = MathF.Sin(seed) >= 0f ? 1f : -1f;
             int k = 0;
             for (int i = 0; i <= rings; i++)
             {
-                float h = (float)i / rings; // 0 = base, 1 = sharp summit ridge
-                // Stepped strata profile with a sharp chiseled apex
-                float stepLedge = (i == 2 || i == 4) ? 0.90f : 1.0f;
-                float taper = MathF.Pow(1f - h * 0.92f, 0.78f) * stepLedge;
-                if (i == rings) taper = 0.04f;
-                float y = (h - 0.5f) * 2f * radius * sy;
-                float shearX = leanDir * h * h * radius * 0.42f;
+                float h = (float)i / rings; // 0 = broad base, 1 = weathered rounded ridge cap
+                // Natural dome-cliff silhouette with gentle rock strata ledges and blunt summit
+                float arch = MathF.Sqrt(MathF.Max(0.06f, 1f - MathF.Pow(MathF.Max(0f, h - 0.12f) / 0.94f, 1.85f)));
+                float strata = 1f + 0.07f * MathF.Sin(h * 13f + seed);
+                float taper = i == rings ? 0.24f : arch * strata;
+                float y = (h - 0.42f) * 1.72f * radius * sy;
+                float driftX = MathF.Sin(h * 2.1f + seed) * radius * 0.16f;
                 for (int j = 0; j <= sides; j++)
                 {
                     float u = (float)j / sides;
-                    float theta = u * MathF.Tau + seed * 0.37f;
-                    // Faceted angular cross-section (flat slab front/back, crisp side ridges)
-                    float facet = 0.84f + 0.28f * MathF.Abs(MathF.Cos(theta * 1.5f + seed));
-                    float rx = MathF.Cos(theta) * radius * sx * taper * facet;
-                    float rz = MathF.Sin(theta) * radius * sz * taper * (0.68f + 0.22f * MathF.Sin(theta * 2f + seed));
-                    float cragY = (i > 0 && i < rings) ? MathF.Sin(theta * 2f + seed + i * 1.3f) * radius * 0.08f : 0f;
-                    pos[k] = new Vector3(rx + shearX, y + cragY, rz);
-                    uvs[k] = new Vector2(u * 1.5f, 1f - h);
+                    float theta = u * MathF.Tau + seed * 0.41f;
+                    // Organic weathered stone silhouette (multi-harmonic relief instead of sharp hex spikes)
+                    float relief = 0.88f
+                        + 0.15f * MathF.Cos(theta * 2f + seed)
+                        + 0.09f * MathF.Sin(theta * 3f + h * 3.2f + seed * 1.7f)
+                        + 0.05f * MathF.Cos(theta * 5f - h * 2.4f);
+                    float rx = MathF.Cos(theta) * radius * sx * taper * relief;
+                    float rz = MathF.Sin(theta) * radius * sz * taper * (0.82f + 0.16f * MathF.Sin(theta * 2f + seed));
+                    float cragY = (i > 0 && i < rings) ? MathF.Sin(theta * 3f + seed + i * 0.9f) * radius * 0.06f : 0f;
+                    pos[k] = new Vector3(rx + driftX, y + cragY, rz);
+                    uvs[k] = new Vector2(u * 1.4f, 1f - h);
                     k++;
                 }
             }
@@ -2394,16 +2572,23 @@ public sealed partial class MainWindow
 
         void BuildRockeryAndHardware()
         {
-            // Classic Iwagumi 3-stone Qinglong slate arrangement on the far-left back: sharp leaning peaks, never blobby.
-            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.76f, 0.85f, 1.85f, 0.48f, 1.2f), Matrix4x4.CreateRotationZ(-0.26f) * Matrix4x4.CreateRotationY(0.28f) * Matrix4x4.CreateTranslation(-3.95f, FloorY + 0.72f, -1.62f), rockeryTex, texSize, 0));
-            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.58f, 0.88f, 1.38f, 0.45f, 4.7f), Matrix4x4.CreateRotationZ(0.32f) * Matrix4x4.CreateRotationY(-0.35f) * Matrix4x4.CreateTranslation(-3.08f, FloorY + 0.44f, -1.42f), rockeryTex, texSize, 0));
-            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.46f, 1.15f, 0.72f, 0.52f, 8.3f), Matrix4x4.CreateRotationZ(-0.18f) * Matrix4x4.CreateRotationY(0.6f) * Matrix4x4.CreateTranslation(-2.35f, FloorY + 0.16f, -1.25f), rockeryTex, texSize, 0));
+            // Harmonious low-profile Qinglong layered boulder cluster on the lower-left (gentle unified flow, never an A-frame tent).
+            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.84f, 1.18f, 1.28f, 0.78f, 1.3f), Matrix4x4.CreateRotationZ(-0.14f) * Matrix4x4.CreateRotationY(0.24f) * Matrix4x4.CreateTranslation(-3.75f, FloorY + 0.56f, -1.55f), rockeryTex, texSize, 0));
+            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.66f, 1.12f, 0.92f, 0.72f, 4.1f), Matrix4x4.CreateRotationZ(-0.10f) * Matrix4x4.CreateRotationY(-0.28f) * Matrix4x4.CreateTranslation(-2.98f, FloorY + 0.34f, -1.36f), rockeryTex, texSize, 0));
+            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.50f, 1.32f, 0.54f, 0.68f, 7.6f), Matrix4x4.CreateRotationZ(-0.08f) * Matrix4x4.CreateRotationY(0.52f) * Matrix4x4.CreateTranslation(-2.22f, FloorY + 0.14f, -1.18f), rockeryTex, texSize, 0));
+            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.42f, 1.15f, 0.46f, 0.64f, 10.2f), Matrix4x4.CreateRotationZ(0.06f) * Matrix4x4.CreateRotationY(-0.65f) * Matrix4x4.CreateTranslation(-4.35f, FloorY + 0.12f, -1.12f), rockeryTex, texSize, 0));
+
+            // Scattered flat river pebbles & gravel stones along the floor for natural aquascape grounding.
+            // Right-side low balancing creek stones tucked beneath the water grass (keeps bottom-right text clean).
+            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.44f, 1.38f, 0.42f, 0.72f, 14.4f), Matrix4x4.CreateRotationZ(0.08f) * Matrix4x4.CreateRotationY(-0.45f) * Matrix4x4.CreateTranslation(3.55f, FloorY + 0.08f, -1.32f), rockeryTex, texSize, 0));
+            staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.32f, 1.25f, 0.34f, 0.64f, 17.8f), Matrix4x4.CreateRotationZ(-0.06f) * Matrix4x4.CreateRotationY(0.35f) * Matrix4x4.CreateTranslation(2.96f, FloorY + 0.04f, -1.14f), rockeryTex, texSize, 0));
 
             // Scattered flat river pebbles & gravel stones along the floor for natural aquascape grounding.
             var pebbles = new (float X, float Z, float Rx, float Ry, float Rz, float Yaw, uint Col)[]
             {
                 (-3.35f, -0.78f, 0.22f, 0.09f, 0.16f, -0.5f, 0xFF7C9AA2u),
-                (-1.75f, -1.18f, 0.16f, 0.07f, 0.12f,  0.8f, 0xFF91ACB3u)
+                (-1.75f, -1.18f, 0.16f, 0.07f, 0.12f,  0.8f, 0xFF91ACB3u),
+                ( 3.22f, -0.82f, 0.20f, 0.08f, 0.15f,  0.4f, 0xFF839FA7u)
             };
             var pebbleMesh = BuildPebbleMesh();
             foreach (var p in pebbles)
@@ -2552,8 +2737,31 @@ public sealed partial class MainWindow
                     float m1 = MathF.Exp(-((fx - 0.57f) * (fx - 0.57f) / 0.16f + (fy - 0.22f) * (fy - 0.22f) / 0.18f));
                     float m2 = MathF.Exp(-((fx - 0.22f) * (fx - 0.22f) / 0.12f + (fy - 0.72f) * (fy - 0.72f) / 0.14f));
                     Vector3 col = light
-                        ? Vector3.Lerp(baseCol, new Vector3(110, 134, 134), m1 * 0.12f + m2 * 0.10f)
-                        : Vector3.Lerp(baseCol, new Vector3(110, 178, 172), m1 * 0.16f + m2 * 0.08f);
+                        ? Vector3.Lerp(baseCol, new Vector3(110, 134, 134), m1 * 0.10f + m2 * 0.08f)
+                        : Vector3.Lerp(baseCol, new Vector3(110, 178, 172), m1 * 0.14f + m2 * 0.07f);
+
+                    // Subtle diagonal Tyndall underwater god rays from upper-right water surface (zero runtime cost).
+                    float rayCoord = (fx - 0.64f) + fy * 0.34f;
+                    float ray1 = MathF.Exp(-MathF.Pow((rayCoord + 0.02f) / 0.11f, 2f));
+                    float ray2 = MathF.Exp(-MathF.Pow((rayCoord - 0.19f) / 0.075f, 2f)) * 0.72f;
+                    float ray3 = MathF.Exp(-MathF.Pow((rayCoord + 0.26f) / 0.09f, 2f)) * 0.45f;
+                    float rayFade = MathF.Pow(1f - fy, 1.35f) * (ray1 + ray2 + ray3);
+                    Vector3 rayTint = light ? new Vector3(236, 246, 244) : new Vector3(122, 186, 180);
+                    col = Vector3.Lerp(col, rayTint, Math.Clamp(rayFade * (light ? 0.18f : 0.16f), 0f, 0.24f));
+
+                    // Soft Song-dynasty distant misty ink-wash mountain ridge for foreground/background depth.
+                    float ridgeY = 0.76f
+                        - 0.09f * MathF.Exp(-MathF.Pow((fx - 0.24f) / 0.18f, 2f))
+                        - 0.06f * MathF.Exp(-MathF.Pow((fx - 0.74f) / 0.22f, 2f))
+                        - 0.025f * MathF.Sin(fx * 9.5f + 0.8f);
+                    if (fy > ridgeY)
+                    {
+                        float depth = Math.Clamp((fy - ridgeY) / 0.16f, 0f, 1f);
+                        float mist = depth * (1f - depth * 0.35f) * (light ? 0.14f : 0.20f);
+                        Vector3 ridgeCol = light ? new Vector3(112, 138, 140) : new Vector3(8, 22, 27);
+                        col = Vector3.Lerp(col, ridgeCol, mist);
+                    }
+
                     int idx = row + x * 4;
                     buf[idx + 0] = (byte)Math.Clamp(col.Z, 0, 255);
                     buf[idx + 1] = (byte)Math.Clamp(col.Y, 0, 255);
@@ -2598,6 +2806,18 @@ public sealed partial class MainWindow
                     r = 238f + belly * 12f;
                     g = 246f + belly * 6f;
                     b = 252f - belly * 4f;
+                }
+                else if (variant == 4) // 紫霞琉璃：宋钧窑变烟紫玉底 + 冰粉珠光腹
+                {
+                    r = 216f + belly * 34f;
+                    g = 186f + belly * 50f;
+                    b = 242f + belly * 12f;
+                }
+                else if (variant == 5) // 墨玉龙鲤：温润玄墨青玉底 + 银玉腹（深色模式也有通透立体感）
+                {
+                    r = 48f + belly * 72f;
+                    g = 72f + belly * 82f;
+                    b = 84f + belly * 88f;
                 }
                 else // 经典红白 / 水墨昭和：宣纸玉白底
                 {
@@ -2700,6 +2920,63 @@ public sealed partial class MainWindow
                             pb = pb * (1f - fk) + 64f * fk;
                         }
                     }
+                    else if (variant == 4) // 05 紫霞琉璃：烟紫云斑 + 霞粉流彩 + 淡金背脊微光
+                    {
+                        float amethyst = MathF.Max(
+                            OrganicBlob(u, v, 0.22f, 0.25f, 0.20f, 0.22f, 0.18f, 0.03f),
+                            MathF.Max(
+                                OrganicBlob(u, v, 0.56f, 0.26f, 0.24f, 0.23f, -0.20f, 0.032f),
+                                OrganicBlob(u, v, 0.84f, 0.25f, 0.14f, 0.18f, 0.14f, 0.024f)));
+                        if (amethyst > 0.02f)
+                        {
+                            float k = MathF.Min(0.90f, amethyst * 1.40f) * (1f - belly * 0.45f);
+                            pr = pr * (1f - k) + 148f * k;
+                            pg = pg * (1f - k) + 82f * k;
+                            pb = pb * (1f - k) + 206f * k;
+                        }
+                        float rose = MathF.Max(
+                            OrganicBlob(u, v, 0.38f, 0.38f, 0.18f, 0.11f, -0.14f, 0.024f),
+                            OrganicBlob(u, v, 0.38f, 0.12f, 0.18f, 0.11f, 0.14f, 0.024f));
+                        if (rose > 0.02f)
+                        {
+                            float rk = MathF.Min(0.72f, rose * 1.25f) * (1f - belly * 0.40f);
+                            pr = pr * (1f - rk) + 236f * rk;
+                            pg = pg * (1f - rk) + 126f * rk;
+                            pb = pb * (1f - rk) + 178f * rk;
+                        }
+                        float goldGlint = OrganicBlob(u, v, 0.46f, 0.25f, 0.28f, 0.08f, 0f, 0.02f);
+                        if (goldGlint > 0.04f)
+                        {
+                            float gk = MathF.Min(0.48f, goldGlint);
+                            pr = pr * (1f - gk) + 252f * gk;
+                            pg = pg * (1f - gk) + 228f * gk;
+                            pb = pb * (1f - gk) + 178f * gk;
+                        }
+                    }
+                    else if (variant == 5) // 06 墨玉龙鲤：青墨玉底 + 背脊及双侧体表流金龙云纹
+                    {
+                        float spineDist = MathF.Abs(v - (0.25f + MathF.Sin(u * 11f) * 0.026f));
+                        float spineRibbon = u > 0.08f && u < 0.90f ? Math.Clamp(1f - spineDist / 0.062f, 0f, 1f) : 0f;
+                        float sideGold = MathF.Max(
+                            MathF.Max(
+                                OrganicBlob(u, v, 0.26f, 0.41f, 0.15f, 0.075f, -0.22f, 0.022f),
+                                OrganicBlob(u, v, 0.58f, 0.43f, 0.19f, 0.068f, 0.18f, 0.024f)),
+                            MathF.Max(
+                                OrganicBlob(u, v, 0.26f, 0.09f, 0.15f, 0.075f, 0.22f, 0.022f),
+                                OrganicBlob(u, v, 0.58f, 0.07f, 0.19f, 0.068f, -0.18f, 0.024f)));
+                        float dragonGold = MathF.Max(
+                            MathF.Max(spineRibbon * 0.92f, sideGold * 0.85f),
+                            MathF.Max(
+                                OrganicBlob(u, v, 0.18f, 0.25f, 0.13f, 0.13f, 0.16f, 0.024f),
+                                OrganicBlob(u, v, 0.50f, 0.25f, 0.20f, 0.11f, -0.18f, 0.026f)));
+                        if (dragonGold > 0.03f)
+                        {
+                            float k = MathF.Min(0.96f, dragonGold * 1.55f) * (1f - belly * 0.40f);
+                            pr = pr * (1f - k) + 244f * k;
+                            pg = pg * (1f - k) + 200f * k;
+                            pb = pb * (1f - k) + 86f * k;
+                        }
+                    }
                     else // 01 经典红白 (Kohaku)：瓷白底 + 流动朱砂红云斑 + 精致墨点
                     {
                         float hi = MathF.Max(
@@ -2737,7 +3014,7 @@ public sealed partial class MainWindow
                         float d = MathF.Sqrt(fx * fx + fy * fy);
                         if (d > 0.35f && d < 0.47f)
                         {
-                            float scaleBoost = variant == 3 ? 0.30f : (variant == 1 ? 0.24f : 0.18f);
+                            float scaleBoost = variant is 3 or 5 ? 0.30f : (variant is 1 or 4 ? 0.26f : 0.18f);
                             float edge = (1f - belly) * scaleBoost;
                             if (variant == 3)
                             {
@@ -2799,7 +3076,7 @@ public sealed partial class MainWindow
             return tex;
         }
 
-        static uint[] BuildChineseFinTexture(int size, bool isTail)
+        static uint[] BuildChineseFinTexture(int size, bool isTail, int variant = 0)
         {
             var tex = new uint[size * size];
             for (int y = 0; y < size; y++)
@@ -2809,27 +3086,62 @@ public sealed partial class MainWindow
                 {
                     float distFromRoot = 1f - (float)x / size;
                     float r, g, b, a;
-                    if (isTail)
+                    switch (variant)
                     {
-                        r = 222f + distFromRoot * 33f;
-                        g = 52f + distFromRoot * 195f;
-                        b = 20f + distFromRoot * 226f;
-                        a = Math.Clamp(0.95f - distFromRoot * 0.78f, 0.14f, 0.96f);
-                    }
-                    else
-                    {
-                        r = 228f + distFromRoot * 27f;
-                        g = 68f + distFromRoot * 182f;
-                        b = 32f + distFromRoot * 214f;
-                        a = Math.Clamp(0.88f - distFromRoot * 0.76f, 0.08f, 0.90f);
+                        case 1: // 招财鎏金：赤金根部 -> 香槟金薄纱
+                            r = 242f + distFromRoot * 13f;
+                            g = 172f + distFromRoot * 74f;
+                            b = 46f + distFromRoot * 158f;
+                            a = isTail ? Math.Clamp(0.92f - distFromRoot * 0.76f, 0.14f, 0.94f) : Math.Clamp(0.86f - distFromRoot * 0.74f, 0.08f, 0.88f);
+                            break;
+                        case 2: // 水墨昭和：烟墨根部 -> 宣纸银白薄纱
+                            r = 56f + distFromRoot * 188f;
+                            g = 62f + distFromRoot * 184f;
+                            b = 70f + distFromRoot * 178f;
+                            a = isTail ? Math.Clamp(0.94f - distFromRoot * 0.78f, 0.14f, 0.95f) : Math.Clamp(0.88f - distFromRoot * 0.76f, 0.08f, 0.89f);
+                            break;
+                        case 3: // 冰瓷青鲤：天青瓷根部 -> 冰白薄纱
+                            r = 148f + distFromRoot * 102f;
+                            g = 198f + distFromRoot * 54f;
+                            b = 232f + distFromRoot * 23f;
+                            a = isTail ? Math.Clamp(0.90f - distFromRoot * 0.76f, 0.13f, 0.92f) : Math.Clamp(0.84f - distFromRoot * 0.74f, 0.08f, 0.86f);
+                            break;
+                        case 4: // 紫霞琉璃：烟紫霞粉透纱 + 淡金丝脉
+                            r = 178f + distFromRoot * 72f;
+                            g = 112f + distFromRoot * 116f;
+                            b = 224f + distFromRoot * 30f;
+                            a = isTail ? Math.Clamp(0.84f - distFromRoot * 0.68f, 0.14f, 0.88f) : Math.Clamp(0.78f - distFromRoot * 0.66f, 0.08f, 0.82f);
+                            break;
+                        case 5: // 墨玉龙鲤：玄墨青玉飘尾 + 暗金描边丝脉
+                            r = 24f + distFromRoot * 52f;
+                            g = 32f + distFromRoot * 58f;
+                            b = 38f + distFromRoot * 62f;
+                            a = isTail ? Math.Clamp(0.95f - distFromRoot * 0.72f, 0.18f, 0.96f) : Math.Clamp(0.90f - distFromRoot * 0.70f, 0.12f, 0.91f);
+                            break;
+                        default: // 经典红白：朱砂根部 -> 宣纸透白纱
+                            r = (isTail ? 222f : 228f) + distFromRoot * (isTail ? 33f : 27f);
+                            g = (isTail ? 52f : 68f) + distFromRoot * (isTail ? 195f : 182f);
+                            b = (isTail ? 20f : 32f) + distFromRoot * (isTail ? 226f : 214f);
+                            a = isTail ? Math.Clamp(0.95f - distFromRoot * 0.78f, 0.14f, 0.96f) : Math.Clamp(0.88f - distFromRoot * 0.76f, 0.08f, 0.90f);
+                            break;
                     }
 
                     float rayWave = MathF.Abs(MathF.Sin((fy - 0.5f) * 34f));
                     if (rayWave > 0.86f)
                     {
-                        float k = (1f - distFromRoot * 0.65f) * 0.35f;
-                        r *= 1f - k * 0.3f; g *= 1f - k * 0.55f; b *= 1f - k * 0.6f;
-                        a = MathF.Min(1f, a + 0.12f * (1f - distFromRoot));
+                        float k = (1f - distFromRoot * 0.65f) * 0.42f;
+                        if (variant is 4 or 5)
+                        {
+                            // 琉璃金鲤与墨玉龙鲤：流金描边鳍脉
+                            r = r * (1f - k) + 250f * k;
+                            g = g * (1f - k) + 210f * k;
+                            b = b * (1f - k) + 102f * k;
+                        }
+                        else
+                        {
+                            r *= 1f - k * 0.25f; g *= 1f - k * 0.48f; b *= 1f - k * 0.52f;
+                        }
+                        a = MathF.Min(1f, a + 0.15f * (1f - distFromRoot));
                     }
 
                     tex[y * size + x] = ((uint)Math.Clamp((int)(a * 255), 0, 255) << 24)
@@ -2962,7 +3274,7 @@ public sealed partial class MainWindow
             internal KoiBehavior State = KoiBehavior.Cruise;
             internal FoodPellet? FeedTarget;
             internal float FleeEnergy, FleeBurstTimer, WanderTimer, GulpTimer, MouthOpen;
-            internal float WagPhase, WagAmp = 0.14f, Scale = 0f, YawRate, LastYaw, Yaw, Pitch, Roll, BubbleTimer, SwimEffort, BodyBend;
+            internal float WagPhase, WagAmp = 0.14f, Scale = 0f, YawRate, LastYaw, Yaw, Pitch, Roll, BubbleTimer, StardustTimer, SwimEffort, BodyBend;
             internal int Variant;
         }
 
@@ -2995,6 +3307,17 @@ public sealed partial class MainWindow
         struct PendingRipple
         {
             internal float X, Z, Delay, MaxScale, Opacity;
+        }
+
+        struct StardustParticle
+        {
+            public Vector3 Pos;
+            public Vector3 Vel;
+            public float Radius;
+            public float Phase;
+            public float Age;
+            public float Life;
+            public byte TintMode;
         }
 
         struct SplashDrop

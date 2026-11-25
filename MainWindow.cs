@@ -234,6 +234,7 @@ public sealed partial class MainWindow : Window
     readonly ReminderSchedule reminders = new ReminderSchedule();
     readonly Stopwatch elapsed = Stopwatch.StartNew();
     readonly SolidColorBrush statsBackground = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
+    readonly SolidColorBrush transparentStatsBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
     readonly SolidColorBrush glassFallback = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
     readonly SolidColorBrush headingForeground = new SolidColorBrush(Colors.White);
     readonly SolidColorBrush statsForeground = new SolidColorBrush(Colors.White);
@@ -766,7 +767,7 @@ public sealed partial class MainWindow : Window
         statsPages.Children.Insert(0, statsRow);
         statsPageItems.Add(statsRow); statsAvailablePages = 1; statsPageIndex = 0;
         statsRow.Opacity = 1; statsRow.IsHitTestVisible = true;
-        stats.Background = statsGlass; stats.Child = statsLayout;
+        stats.Background = EffectiveShowStatsCard ? (Brush)statsGlass : transparentStatsBrush; stats.Child = statsLayout;
         statsPages.Clip = statsPageClip;
         statsPages.SizeChanged += (_, __) => UpdateStatsPageClip();
         stats.SizeChanged += (_, __) => { SynchronizeStatsGeometry(); UpdateStatsPageClip(); };
@@ -1759,6 +1760,8 @@ public sealed partial class MainWindow : Window
     double stealthTransStartW, stealthTransTargetW;
     readonly Stopwatch stealthTransClock = new Stopwatch();
     bool? previewCompactCardWithoutPet;
+    bool? previewShowStatsCard;
+    bool EffectiveShowStatsCard => previewShowStatsCard ?? settings.ShowStatsCard;
     bool UseCompactPetlessCard => PetHidden && (previewCompactCardWithoutPet ?? settings.CompactCardWithoutPet);
     double WidgetLogicalWidth => UseCompactPetlessCard
         ? ((!settings.ShowSalaryLayout || EffectiveStealthMode) ? 236 : Math.Clamp(shownWidgetWidth - 108, 260, 288))
@@ -1884,7 +1887,14 @@ public sealed partial class MainWindow : Window
                 if (!previewScale.HasValue && scalePreviewHostActive) EndScalePreviewHost();
                 ApplyWidgetSize();
             }
+            else
+            {
+                surface.Width = WidgetLogicalWidth;
+                card.Width = WidgetLogicalWidth * scale;
+                ApplyTypography();
+            }
             if (!(IsRichPet(EffectivePetId) && napActive)) LoadPet();
+            RefreshKoi3DRenderColony();
             Refresh();
             if (scalePreviewHostActive)
             {
@@ -2015,9 +2025,65 @@ public sealed partial class MainWindow : Window
     {
         if (disposed || exiting) return;
         bool previous = UseCompactPetlessCard;
+        double prevW = petTransitionActive ? card.Width / Math.Max(0.01, PhysicalScale) : WidgetLogicalWidth;
         previewCompactCardWithoutPet = compact;
         if (previous == UseCompactPetlessCard) return;
-        ApplyWidgetSize();
+
+        double targetW = WidgetLogicalWidth;
+        if (Math.Abs(prevW - targetW) > 0.5 && uiSettings.AnimationsEnabled)
+        {
+            if (layoutTransitionActive) CompleteLayoutTransition();
+            StopStealthTransition();
+            StopPetTransition();
+            double scale = PhysicalScale;
+            if (!scalePreviewHostActive) BeginScalePreviewHost();
+            else if (scalePreviewSettled && desktopSource.TryGetRenderBounds(out int x, out int y, out int w, out int h))
+            {
+                scalePreviewSettled = false;
+                desktopSource.BeginVisualDrag(x, y, w, h, renderImmediately: false);
+            }
+            petTransStartW = prevW;
+            petTransTargetW = targetW;
+            double pDpi = GetDpiForWindow(hwnd) / 96.0;
+            int startWpx = (int)Math.Ceiling(petTransStartW * pDpi * scale);
+            int targetWpx = (int)Math.Ceiling(petTransTargetW * pDpi * scale);
+            int targetHpx = (int)Math.Ceiling(WidgetLogicalHeight * pDpi * scale);
+            petTransStartX = native.Position.X;
+            var petArea = DisplayArea.GetFromPoint(new PointInt32(petTransStartX + startWpx / 2, native.Position.Y + targetHpx / 2), DisplayAreaFallback.Nearest).WorkArea;
+            petTransTargetX = Math.Clamp(petTransStartX, petArea.X, Math.Max(petArea.X, petArea.X + petArea.Width - targetWpx));
+            petTransUseShift = petTransTargetX < petTransStartX;
+            if (petTransTargetW > petTransStartW && desktopSource.TryGetHostRenderBounds(out int px, out int py, out _, out _))
+            {
+                int capX = petTransUseShift ? petTransTargetX + scalePreviewInsetX : px;
+                desktopSource.UpdateVisualBounds(capX, py, Math.Max(1, targetWpx - scalePreviewInsetWidth), Math.Max(1, targetHpx - scalePreviewInsetHeight));
+                desktopSource.Capture();
+            }
+            petTransStartCol = 0;
+            petTransTargetCol = 0;
+            petTransStartOpacity = 0;
+            petTransTargetOpacity = 0;
+            caption.HorizontalAlignment = HorizontalAlignment.Center;
+            countdown.HorizontalAlignment = HorizontalAlignment.Center;
+            stats.Margin = new Thickness(0);
+            petTransitionActive = true;
+            petTransClock.Restart();
+            CompositionTarget.Rendering += AnimatePetTransition;
+            AnimatePetTransition(null, null!);
+        }
+        else
+        {
+            ApplyWidgetSize();
+            Refresh();
+        }
+    }
+
+    void PreviewShowStatsCard(bool? show)
+    {
+        if (disposed || exiting) return;
+        bool previous = EffectiveShowStatsCard;
+        previewShowStatsCard = show;
+        if (previous == EffectiveShowStatsCard) return;
+        UpdateAppearance();
         Refresh();
     }
 
@@ -2204,6 +2270,7 @@ public sealed partial class MainWindow : Window
         }
         if (native.Position.X != posX || native.Position.Y != posY)
             native.Move(new PointInt32(posX, posY));
+        RefreshKoi3DRenderColony();
     }
 
     void BeginStartupReveal()
@@ -3528,7 +3595,10 @@ public sealed partial class MainWindow : Window
             }
         }
         UpdateStatsTransition();
-        Brush statsBrush = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) ? statsGlass : statsBackground;
+        bool showStatsCard = EffectiveShowStatsCard;
+        Brush statsBrush = !showStatsCard
+            ? transparentStatsBrush
+            : (string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) ? statsGlass : statsBackground);
         if (stats.Background != statsBrush) stats.Background = statsBrush;
 
         bool glassReady = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) && desktopSource.IsReady;
@@ -3689,8 +3759,9 @@ public sealed partial class MainWindow : Window
         if (progress >= 1) statsAppearanceClock.Stop();
         byte Mix(double light, double dark) => (byte)Math.Round(light + (dark - light) * statsTone);
         // Match top celestial white-text + soft-shadow style in light mode so top & bottom stay 100% unified.
+        bool showStatsCard = EffectiveShowStatsCard;
         bool celestialWhite = UsesCelestialLightHeading();
-        double statsInkLevel = celestialWhite ? 1.0 : (statsTone > 0.5 ? Math.Max(lightness, statsTone) : lightness);
+        double statsInkLevel = celestialWhite ? 1.0 : (showStatsCard && statsTone > 0.5 ? Math.Max(lightness, statsTone) : lightness);
         byte inkTone = (byte)Math.Round(20 + 235 * statsInkLevel);
         var ink = Windows.UI.Color.FromArgb(255, inkTone, inkTone, inkTone);
         if (statsForeground.Color != ink) statsForeground.Color = ink;
@@ -3698,7 +3769,7 @@ public sealed partial class MainWindow : Window
             host.SetSoftShadow(celestialWhite ? (isValue ? 0.80f : 0.72f) : 0f, isValue ? 6.5f : 5.0f, 1.0f);
         // The eye sits on the stats card, so derive its chip tone from the card
         // (light card -> dark chip, black card -> light chip), not the outer ink.
-        byte eyeTone = (byte)Math.Round(20 + 235 * statsTone);
+        byte eyeTone = (byte)Math.Round(20 + 235 * (showStatsCard ? statsTone : (celestialWhite ? 1.0 : lightness)));
         if (eyeGlass.GradientStops.Count == 0)
         {
             foreach (var brush in new[] { eyeGlass, eyeHoverGlass, eyePressedGlass })
@@ -4116,7 +4187,7 @@ public sealed partial class MainWindow : Window
     void PrepareSettingsWindow()
     {
         if (settingsWindow != null || exiting || disposed) return;
-        settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => { privacy.SaveSalary(next.Salary); AppUpdateService.CopyUpdateState(settings, next); settings = next; previewScale = null; previewPetId = null; previewCompactCardWithoutPet = null; previewStealthMode = null; ApplySettings(); Save(true); }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => { settings.WelcomeHintDismissed = true; settings.WelcomeHintDismissedVersion = 2; Save(); }, PreviewCompactCardWithoutPet);
+        settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => { privacy.SaveSalary(next.Salary); AppUpdateService.CopyUpdateState(settings, next); settings = next; previewScale = null; previewPetId = null; previewCompactCardWithoutPet = null; previewShowStatsCard = null; previewStealthMode = null; ApplySettings(); Save(true); }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => { settings.WelcomeHintDismissed = true; settings.WelcomeHintDismissedVersion = 2; Save(); }, PreviewCompactCardWithoutPet, PreviewShowStatsCard);
         settingsWindow.Closed += (s, e) =>
         {
             settingsBuildTimer?.Stop();
@@ -4136,6 +4207,7 @@ public sealed partial class MainWindow : Window
                 Refresh();
             }
             if (previewCompactCardWithoutPet.HasValue) PreviewCompactCardWithoutPet(null);
+            if (previewShowStatsCard.HasValue) PreviewShowStatsCard(null);
             if (previewStealthMode.HasValue && !disposed && !exiting) PreviewStealthMode(null);
             if ((previewScale.HasValue || scalePreviewHostActive) && !disposed && !exiting)
             {
@@ -6667,6 +6739,7 @@ public sealed partial class MainWindow : Window
             AutomaticAppearance = s.AutomaticAppearance,
             PetId = s.PetId,
             CompactCardWithoutPet = s.CompactCardWithoutPet,
+            ShowStatsCard = s.ShowStatsCard,
             UseChinaHolidays = s.UseChinaHolidays,
             RestDays = s.RestDays,
             SingleRestDays = s.SingleRestDays,

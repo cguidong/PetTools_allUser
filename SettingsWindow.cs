@@ -200,6 +200,15 @@ namespace OffWorkWidget.WinUI
         ScrollViewer settingsScroll = null!;
         Border? wishGroupRow;
         TextBlock? appearanceSummaryText, shopSummaryText, prefSummaryText;
+        void SyncCompactCardWithoutPetState()
+        {
+            bool petless = petId == "none";
+            if (compactCardWithoutPet != null) compactCardWithoutPet.IsEnabled = petless;
+            if (compactCardLabels != null) compactCardLabels.Opacity = petless ? 1.0 : 0.45;
+            if (compactCardSubtitle != null)
+                compactCardSubtitle.Text = petless ? "关闭后保持原长度" : "仅无桌宠时生效";
+        }
+
         void UpdateAppearanceSummary()
         {
             if (appearanceSummaryText == null) return;
@@ -272,6 +281,9 @@ namespace OffWorkWidget.WinUI
         string? salaryDraft;
         string petId;
         ToggleSwitch compactCardWithoutPet = null!;
+        StackPanel? compactCardLabels;
+        TextBlock? compactCardSubtitle;
+        ToggleSwitch showStatsCardSwitch = null!;
         string hoverEffect;
         decimal observedSalary;
         IntPtr hwnd;
@@ -307,6 +319,7 @@ namespace OffWorkWidget.WinUI
         readonly Action<int?> previewShopEffect;
         readonly Action<string?>? previewPet;
         readonly Action<bool?>? previewCompactCardWithoutPet;
+        readonly Action<bool?>? previewShowStatsCard;
         readonly Action<bool?>? previewStealth;
         readonly Action? onDismissWelcomeHint;
         readonly AppUpdateService? updateService;
@@ -315,7 +328,8 @@ namespace OffWorkWidget.WinUI
             Action toggleSalaryLayout, Action hideSalary,
             Action<OffWorkWidget.Settings> saveSettings, Action<int?> previewShopEffect, Action<double>? previewScale = null,
             AppUpdateService? updateService = null, Action<string?>? previewPet = null, Action<bool?>? previewStealth = null,
-            Action? onDismissWelcomeHint = null, Action<bool?>? previewCompactCardWithoutPet = null)
+            Action? onDismissWelcomeHint = null, Action<bool?>? previewCompactCardWithoutPet = null,
+            Action<bool?>? previewShowStatsCard = null)
         {
             this.current = current; this.privacy = privacy; this.toggleSalaryLayout = toggleSalaryLayout;
             this.hideSalary = hideSalary; this.saveSettings = saveSettings; this.previewScale = previewScale;
@@ -323,6 +337,7 @@ namespace OffWorkWidget.WinUI
             this.updateService = updateService;
             this.previewPet = previewPet;
             this.previewCompactCardWithoutPet = previewCompactCardWithoutPet;
+            this.previewShowStatsCard = previewShowStatsCard;
             this.previewStealth = previewStealth;
             this.onDismissWelcomeHint = onDismissWelcomeHint;
             automatic = current.AutomaticAppearance;
@@ -330,9 +345,9 @@ namespace OffWorkWidget.WinUI
             alternatingWeekends = current.AlternatingWeekends;
             doubleRestWeekStart = DateTime.TryParseExact(current.DoubleRestWeekStart, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime anchor)
                 ? OffWorkWidget.Logic.WeekStart(anchor) : OffWorkWidget.Logic.WeekStart(DateTime.Today);
-            string todayKey = DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            string keepFromKey = DateTime.Today.AddDays(-20).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             adjustments = (current.DateAdjustments ?? new List<OffWorkWidget.DateAdjustment>())
-                .Where(a => a != null && string.CompareOrdinal(a.Date, todayKey) >= 0)
+                .Where(a => a != null && string.CompareOrdinal(a.Date, keepFromKey) >= 0)
                 .Select(a => new OffWorkWidget.DateAdjustment { Date = a.Date, IsWorkday = a.IsWorkday }).ToList();
 
             startTime = OffWorkWidget.Logic.Time(current.Start);
@@ -1259,6 +1274,7 @@ namespace OffWorkWidget.WinUI
                 petNoneText.Visibility = isNone ? Visibility.Visible : Visibility.Collapsed;
                 if (!isNone) petThumb.Source = petImages[id];
                 UpdateAppearanceSummary();
+                SyncCompactCardWithoutPetState();
                 petThumbShift.TranslateX = IconShift(id);
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(petBtn, "当前：" + PetName(id));
                 previewPet?.Invoke(id);
@@ -3468,14 +3484,138 @@ namespace OffWorkWidget.WinUI
                         btnBreed.Resources["ButtonForegroundPointerOver"] = breeding ? whiteFg : inkBrush;
                         btnBreed.Resources["ButtonForegroundPressed"] = breeding ? whiteFg : inkBrush;
                     }
+                    var variantRow = new Grid { Height = 36 };
+                    variantRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                    variantRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    variantRow.Children.Add(new TextBlock
+                    {
+                        Text = "锦鲤花色", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var variantCapsule = new Border
+                    {
+                        CornerRadius = new CornerRadius(9), Padding = new Thickness(3, 2, 3, 2),
+                        Background = trackInactive, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center
+                    };
+                    var variantPanel = new StackPanel
+                    {
+                        Orientation = Orientation.Horizontal, Spacing = 3,
+                        VerticalAlignment = VerticalAlignment.Center
+                    };
+                    LinearGradientBrush MakeKoiSwatch(Windows.UI.Color c1, Windows.UI.Color c2)
+                    {
+                        var g = new LinearGradientBrush
+                        {
+                            StartPoint = new Windows.Foundation.Point(0.15, 0.1),
+                            EndPoint = new Windows.Foundation.Point(0.85, 0.9)
+                        };
+                        g.GradientStops.Add(new GradientStop { Color = c1, Offset = 0.0 });
+                        g.GradientStops.Add(new GradientStop { Color = c2, Offset = 1.0 });
+                        return g;
+                    }
+                    var variantBrushes = new Brush[]
+                    {
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 250, 245, 242), Windows.UI.Color.FromArgb(255, 228, 72, 48)),   // 0 经典红白
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 255, 232, 138), Windows.UI.Color.FromArgb(255, 224, 152, 22)),  // 1 招财鎏金
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 218, 224, 232), Windows.UI.Color.FromArgb(255, 36, 44, 56)),    // 2 水墨昭和
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 224, 242, 254), Windows.UI.Color.FromArgb(255, 86, 154, 196)),  // 3 冰瓷青鲤
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 243, 226, 255), Windows.UI.Color.FromArgb(255, 162, 92, 206)),  // 4 紫霞琉璃
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 212, 170, 74),  Windows.UI.Color.FromArgb(255, 22, 30, 36))     // 5 墨玉龙鲤
+                    };
+                    var variantPillBg = new SolidColorBrush(Windows.UI.Color.FromArgb(220, 255, 255, 255));
+                    var variantRings = new Border[6];
+                    var variantBtns = new Button[6];
+                    var variantLocks = new FontIcon[6];
+                    void SyncVariantDots(int selectedVariant)
+                    {
+                        for (int vi = 0; vi < 6; vi++)
+                        {
+                            bool unlocked = vi < 4 || privacy.IsKoi3DRareUnlocked(vi);
+                            bool active = vi == selectedVariant;
+                            variantBtns[vi].IsEnabled = unlocked;
+                            variantLocks[vi].Visibility = unlocked ? Visibility.Collapsed : Visibility.Visible;
+                            variantRings[vi].Background = active ? variantPillBg : transparentBg;
+                            variantRings[vi].BorderBrush = active ? accentBlue : transparentBg;
+                            variantRings[vi].Opacity = !unlocked ? 0.38 : (active ? 1.0 : 0.85);
+                            string name = OffWorkWidget.PrivacyStore.Koi3DVariantName(vi);
+                            ToolTipService.SetToolTip(variantBtns[vi], unlocked
+                                ? (vi >= 4 ? $"{name} · 隐藏款" : name)
+                                : $"{name} · 繁殖概率解锁");
+                        }
+                    }
+                    for (int vi = 0; vi < 6; vi++)
+                    {
+                        int capturedVariant = vi;
+                        var dotGrid = new Grid { Width = 14, Height = 14 };
+                        dotGrid.Children.Add(new Border
+                        {
+                            CornerRadius = new CornerRadius(7),
+                            Background = variantBrushes[vi],
+                            BorderThickness = new Thickness(0.8),
+                            BorderBrush = vi >= 4
+                                ? new SolidColorBrush(Windows.UI.Color.FromArgb(180, 245, 196, 81))
+                                : new SolidColorBrush(Windows.UI.Color.FromArgb(45, 0, 0, 0))
+                        });
+                        var lockIcon = new FontIcon
+                        {
+                            Glyph = "\uE72E", FontSize = 7,
+                            Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Visibility = Visibility.Collapsed
+                        };
+                        variantLocks[vi] = lockIcon;
+                        dotGrid.Children.Add(lockIcon);
+                        var ring = new Border
+                        {
+                            Width = 22, Height = 22, CornerRadius = new CornerRadius(7),
+                            BorderThickness = new Thickness(1.2), Padding = new Thickness(2),
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            VerticalAlignment = VerticalAlignment.Center,
+                            Child = dotGrid
+                        };
+                        variantRings[vi] = ring;
+                        var dotBtn = new Button
+                        {
+                            Content = ring, Padding = new Thickness(0), MinWidth = 0, MinHeight = 0,
+                            Background = transparentBg, BorderThickness = new Thickness(0),
+                            CornerRadius = new CornerRadius(7)
+                        };
+                        dotBtn.Resources["ButtonBackgroundPointerOver"] = transparentBg;
+                        dotBtn.Resources["ButtonBackgroundPressed"] = transparentBg;
+                        variantBtns[vi] = dotBtn;
+                        dotBtn.Click += (_, __) =>
+                        {
+                            PopSpringElement(dotBtn);
+                            try { privacy.SetKoi3DSingleVariant(capturedVariant); SyncVariantDots(capturedVariant); syncKoiGrowthRow?.Invoke(); }
+                            catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                        };
+                        if (vi == 4)
+                        {
+                            variantPanel.Children.Add(new Border
+                            {
+                                Width = 1, Height = 12,
+                                Margin = new Thickness(2, 0, 2, 0),
+                                Background = dividerBrush,
+                                Opacity = 0.85,
+                                VerticalAlignment = VerticalAlignment.Center
+                            });
+                        }
+                        variantPanel.Children.Add(dotBtn);
+                    }
+                    variantCapsule.Child = variantPanel;
+                    Grid.SetColumn(variantCapsule, 1);
+                    variantRow.Children.Add(variantCapsule);
+
                     syncKoiGrowthRow = () =>
                     {
                         bool breeding = privacy.Koi3DBreedingEnabled;
                         SyncBreedCapsule(breeding);
+                        variantRow.Visibility = breeding ? Visibility.Collapsed : Visibility.Visible;
                         if (breeding)
                         {
                             var summary = privacy.GetKoi3DBreedingSummary();
-                            growthValueText.Text = $"{summary.FishCount}条 · 产崽{summary.CycleFeedDays}/15 · {summary.PrimaryScale:0.00}×";
+                            growthValueText.Text = $"{summary.FishCount}条 · 产崽{summary.CycleFeedDays}/{summary.CycleTargetDays} · {summary.PrimaryScale:0.00}×";
                             growthTagText.Text = summary.FedToday ? "今日已喂" : "点鱼喂食";
                             growthTagBorder.Background = summary.FedToday ? accentBlue : timeHoverBrush;
                             growthTagText.Foreground = summary.FedToday ? whiteFg : subInkBrush;
@@ -3487,13 +3627,17 @@ namespace OffWorkWidget.WinUI
                         {
                             int days = privacy.Koi3DGrowthDays;
                             double scale = privacy.Koi3DGrowthScale;
+                            int v = privacy.Koi3DSingleVariant;
+                            string stage = OffWorkWidget.PrivacyStore.Koi3DSingleStageName(days);
+                            string vName = OffWorkWidget.PrivacyStore.Koi3DVariantName(v);
+                            SyncVariantDots(v);
                             bool highlighted = days >= OffWorkWidget.PrivacyStore.Koi3DMaxGrowthDays || privacy.Koi3DFedToday;
-                            growthValueText.Text = $"{days}/30 · {scale:0.00}×";
+                            growthValueText.Text = $"{stage} · {days}/30 · {scale:0.00}×";
                             growthTagText.Text = days >= OffWorkWidget.PrivacyStore.Koi3DMaxGrowthDays ? "已满级" : privacy.Koi3DFedToday ? "今日已喂" : "点鱼喂食";
                             growthTagBorder.Background = highlighted ? accentBlue : timeHoverBrush;
                             growthTagText.Foreground = highlighted ? whiteFg : subInkBrush;
                             breedEventText.Visibility = Visibility.Collapsed;
-                            ToolTipService.SetToolTip(growthRow, $"主锦鲤：{days}/30 天（{scale:0.00}×，每天有效喂食 1 次）");
+                            ToolTipService.SetToolTip(growthRow, $"{vName} · {stage} · {days}/30天 ({scale:0.00}×)");
                         }
                     };
                     syncKoiGrowthRow();
@@ -3513,6 +3657,7 @@ namespace OffWorkWidget.WinUI
                     growthInfo.Children.Add(growthTagBorder);
                     Grid.SetColumn(growthInfo, 1);
                     growthRow.Children.Add(growthInfo);
+                    paramStack.Children.Add(variantRow);
                     paramStack.Children.Add(growthRow);
                     paramStack.Children.Add(breedEventText);
                 }
@@ -4575,13 +4720,33 @@ namespace OffWorkWidget.WinUI
             var compactRow = new Grid();
             compactRow.ColumnDefinitions.Add(new ColumnDefinition());
             compactRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            compactRow.Children.Add(new TextBlock { Text = "无宠物时缩短卡片", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
+            var compactLabels = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            compactCardLabels = compactLabels;
+            compactLabels.Children.Add(new TextBlock { Text = "无宠物时缩短卡片", FontSize = 13, Foreground = inkBrush });
+            compactCardSubtitle = new TextBlock { FontSize = 11, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap };
+            compactLabels.Children.Add(compactCardSubtitle);
+            compactRow.Children.Add(compactLabels);
             compactCardWithoutPet = CreateGreenSwitch(current.CompactCardWithoutPet);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(compactCardWithoutPet, "无宠物时缩短卡片");
             ToolTipService.SetToolTip(compactCardWithoutPet, "关闭后，无宠物时保持原卡片长度");
-            compactCardWithoutPet.Toggled += (_, __) => previewCompactCardWithoutPet?.Invoke(compactCardWithoutPet.IsOn);
+            compactCardWithoutPet.Toggled += (_, __) =>
+            {
+                if (petId == "none") previewCompactCardWithoutPet?.Invoke(compactCardWithoutPet.IsOn);
+            };
             Grid.SetColumn(compactCardWithoutPet, 1); compactRow.Children.Add(compactCardWithoutPet);
             appearanceBody.Children.Add(compactRow);
+            SyncCompactCardWithoutPetState();
+            appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
+            var statsCardRow = new Grid();
+            statsCardRow.ColumnDefinitions.Add(new ColumnDefinition());
+            statsCardRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            statsCardRow.Children.Add(new TextBlock { Text = "显示底部信息卡片", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
+            showStatsCardSwitch = CreateGreenSwitch(current.ShowStatsCard);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(showStatsCardSwitch, "显示底部信息卡片");
+            ToolTipService.SetToolTip(showStatsCardSwitch, "关闭后隐藏底部毛玻璃卡片");
+            showStatsCardSwitch.Toggled += (_, __) => previewShowStatsCard?.Invoke(showStatsCardSwitch.IsOn);
+            Grid.SetColumn(showStatsCardSwitch, 1); statsCardRow.Children.Add(showStatsCardSwitch);
+            appearanceBody.Children.Add(statsCardRow);
             appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
             appearanceBody.Children.Add(CreateScaleRuler());
             // Group 3: 自定义目标 + 我的心愿 + 宠物与外观 + 金币商城 (one clean iOS inset-grouped card)
@@ -6126,10 +6291,11 @@ namespace OffWorkWidget.WinUI
             // Past make-up days have already taken effect; remove them instead
             // of leaving stale rows for the user to clean up by hand.
             string todayKey = DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            adjustments.RemoveAll(a => string.CompareOrdinal(a.Date, todayKey) < 0);
+            string keepFromKey = DateTime.Today.AddDays(-20).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            adjustments.RemoveAll(a => string.CompareOrdinal(a.Date, keepFromKey) < 0);
             adjustmentRows.Children.Clear();
-            adjustmentSummary.Text = adjustments.Count == 0 ? "按需设置" : $"{adjustments.Count} 天已调整";
-            var ordered = adjustments.OrderBy(a => a.Date, StringComparer.Ordinal).ToList();
+            var ordered = adjustments.Where(a => string.CompareOrdinal(a.Date, todayKey) >= 0).OrderBy(a => a.Date, StringComparer.Ordinal).ToList();
+            adjustmentSummary.Text = ordered.Count == 0 ? "按需设置" : $"{ordered.Count} 天已调整";
             for (int i = 0; i < ordered.Count;)
             {
                 int j = i; DateTime first = DateTime.ParseExact(ordered[i].Date, "yyyy-MM-dd", CultureInfo.InvariantCulture), last = first;
@@ -7752,6 +7918,7 @@ namespace OffWorkWidget.WinUI
                 NightMode = night,
                 PetId = petId,
                 CompactCardWithoutPet = compactCardWithoutPet.IsOn,
+                ShowStatsCard = showStatsCardSwitch.IsOn,
                 HideAmount = current.HideAmount,
                 ShowSalaryLayout = current.ShowSalaryLayout,
                 ShowCoinJar = showCoinJar?.IsOn ?? current.ShowCoinJar,

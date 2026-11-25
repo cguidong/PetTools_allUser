@@ -77,6 +77,7 @@ namespace OffWorkWidget
         public bool AutomaticAppearance = true;
         public string PetId = "polar-bear";
         public bool CompactCardWithoutPet = true;
+        public bool ShowStatsCard = true;
         public bool UseChinaHolidays = true;
         internal ChinaHolidayCalendar? Calendar;
         public int RestDays = 65; // Sunday = bit 0, Saturday = bit 6.

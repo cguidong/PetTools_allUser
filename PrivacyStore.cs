@@ -155,43 +155,97 @@ namespace OffWorkWidget
         }
         // #23 工笔锦鲤养成与繁殖模式：
         // - 单鱼模式：1 条大鱼，0..30 天从 0.50x 成长至 1.60x
-        // - 繁殖模式：固定 2 条起步（2 条为保底底线），每喂 1 天 +0.05x（第 10 天 1.00x，第 15 天 1.25x）
-        //   第 1 个 15 天生 1 条崽；后续每 15 天两条一起生（5% 概率 1 条鱼难产）；
-        //   超 2 天未喂每天缩小 0.05x（最低 0.50x）；超 15 天未喂触发消失判定（基础 5%，鱼越多概率越高，剩 2 条绝不再消失）
+        // - 繁殖模式：固定 2 条起步（2 条为保底底线）；
+        //   初始 2 条前 5 天从 0.50x 长到 0.95x（每天 +0.09x），第 5 天成年并生第 1 条鱼仔；
+        //   后续鱼仔 10 天从 0.50x 长到 0.95x（每天 +0.045x），每 10 天两条一起生（5% 概率 1 条鱼难产）；
+        //   休息日与法定节假日免扣饥饿：仅正常工作日连续超 2 天未喂每天回退 1 天成长（最低 0.50x）；
+        //   超 15 个工作日未喂触发消失判定（基础 5%，鱼越多概率越高，剩 2 条绝不再消失）
         internal const int Koi3DMaxGrowthDays = 30;
-        internal const int Koi3DBreedingCycleDays = 15;
-        internal const int Koi3DBreedingAdultDays = 15;
+        internal const int Koi3DBreedingFirstCycleDays = 5;
+        internal const int Koi3DBreedingCycleDays = 10;
+        internal const int Koi3DBreedingAdultDays = 10;
         internal const int Koi3DBreedingMinFish = 2;
         internal const int Koi3DBreedingMaxFish = 6;
-        internal const double Koi3DBreedingDailyStep = 0.05;
+        internal const double Koi3DBreedingMinScale = 0.50;
+        internal const double Koi3DBreedingMaxScale = 0.95;
+        static int GetBreedingCycleTargetDays(int birthCyclesCompleted) =>
+            birthCyclesCompleted == 0 ? Koi3DBreedingFirstCycleDays : Koi3DBreedingCycleDays;
 
         sealed class Koi3DBreedingState
         {
             public List<int> FishDays { get; set; } = new() { 0, 0 };
             public List<int> FishVariants { get; set; } = new() { 0, 1 };
+            public List<int> FishAdultDays { get; set; } = new() { Koi3DBreedingFirstCycleDays, Koi3DBreedingFirstCycleDays };
             public int CycleFeedDays { get; set; }
             public int BirthCyclesCompleted { get; set; }
+            public int MissedWorkdays { get; set; }
+            public string PausedSinceDate { get; set; } = "";
             public string LastFeedDate { get; set; } = "";
             public string LastEvalDate { get; set; } = "";
             public string LastEvent { get; set; } = "";
         }
 
-        internal static string Koi3DVariantName(int variant) => (variant & 3) switch
+        internal static string Koi3DVariantName(int variant) => Math.Clamp(variant, 0, 5) switch
         {
             1 => "招财鎏金",
             2 => "水墨昭和",
             3 => "冰瓷青鲤",
+            4 => "紫霞琉璃",
+            5 => "墨玉龙鲤",
             _ => "经典红白"
         };
 
         internal int Koi3DGrowthDays => Math.Clamp(ReadMetaInt("koi3d_growth_days"), 0, Koi3DMaxGrowthDays);
+        // 管理员预览开关：设为 true 时开放全部隐藏变异鱼供测试，正式发版给用户前改回 false 即可恢复 2% 变异解锁
+        internal const bool Koi3DAdminUnlockAllRare = false;
+
+        internal bool IsKoi3DRareUnlocked(int variant) =>
+            variant is 4 or 5 && (Koi3DAdminUnlockAllRare || ReadMetaInt($"koi3d_rare_unlocked_{variant}") == 1 || LoadKoi3DBreedingState().FishVariants.Contains(variant));
+
+        internal int Koi3DSingleVariant
+        {
+            get
+            {
+                int v = Math.Clamp(ReadMetaInt("koi3d_single_variant"), 0, 5);
+                return (v < 4 || IsKoi3DRareUnlocked(v)) ? v : 0;
+            }
+        }
         internal bool Koi3DFedToday => Koi3DBreedingEnabled
             ? LoadKoi3DBreedingState().LastFeedDate == DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
             : ReadMeta("koi3d_last_feed_date") == DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         internal double Koi3DGrowthScale => 0.5 + (Koi3DGrowthDays / (double)Koi3DMaxGrowthDays) * 1.1;
         internal bool Koi3DBreedingEnabled => ReadMetaInt("koi3d_breeding_enabled") == 1;
 
-        static double BreedingDaysToScale(int days) => 0.5 + Math.Clamp(days, 0, Koi3DBreedingAdultDays) * Koi3DBreedingDailyStep;
+        internal static string Koi3DSingleStageName(int days) =>
+            days >= Koi3DMaxGrowthDays ? "鱼王"
+            : days >= 20 ? "锦鲤"
+            : days >= 10 ? "游鲤"
+            : "幼鲤";
+
+        internal void SetKoi3DSingleVariant(int variant)
+        {
+            int clamped = Math.Clamp(variant, 0, 5);
+            if (clamped >= 4 && !IsKoi3DRareUnlocked(clamped)) clamped = 0;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                WriteMetaInt("koi3d_single_variant", clamped);
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+        }
+
+        static double BreedingDaysToScale(int days, int adultDays)
+        {
+            int cap = adultDays == Koi3DBreedingFirstCycleDays ? Koi3DBreedingFirstCycleDays : Koi3DBreedingAdultDays;
+            double ratio = Math.Clamp(days, 0, cap) / (double)cap;
+            return Koi3DBreedingMinScale + (Koi3DBreedingMaxScale - Koi3DBreedingMinScale) * ratio;
+        }
+        static int GetFishAdultDays(Koi3DBreedingState state, int index) =>
+            index < state.FishAdultDays.Count && state.FishAdultDays[index] > 0
+                ? state.FishAdultDays[index]
+                : (index < Koi3DBreedingMinFish ? Koi3DBreedingFirstCycleDays : Koi3DBreedingAdultDays);
 
         Koi3DBreedingState LoadKoi3DBreedingState()
         {
@@ -204,31 +258,42 @@ namespace OffWorkWidget
             }
             if (state == null || state.FishDays == null || state.FishDays.Count < Koi3DBreedingMinFish)
             {
-                int seedDays = Math.Clamp(Koi3DGrowthDays, 0, Koi3DBreedingAdultDays);
+                int seedDays = Math.Clamp(Koi3DGrowthDays, 0, Koi3DBreedingFirstCycleDays);
                 string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                 state = new Koi3DBreedingState
                 {
                     FishDays = new List<int> { seedDays, seedDays },
                     FishVariants = new List<int> { 0, 1 },
-                    CycleFeedDays = Math.Min(seedDays, Koi3DBreedingCycleDays - 1),
+                    FishAdultDays = new List<int> { Koi3DBreedingFirstCycleDays, Koi3DBreedingFirstCycleDays },
+                    CycleFeedDays = Math.Min(seedDays, Koi3DBreedingFirstCycleDays - 1),
                     BirthCyclesCompleted = 0,
                     LastFeedDate = ReadMeta("koi3d_last_feed_date") ?? today,
                     LastEvalDate = today,
                     LastEvent = ""
                 };
             }
-            for (int i = 0; i < state.FishDays.Count; i++)
-                state.FishDays[i] = Math.Clamp(state.FishDays[i], 0, Koi3DBreedingAdultDays);
             if (state.FishDays.Count > Koi3DBreedingMaxFish)
                 state.FishDays.RemoveRange(Koi3DBreedingMaxFish, state.FishDays.Count - Koi3DBreedingMaxFish);
+            state.FishAdultDays ??= new List<int>();
+            while (state.FishAdultDays.Count < state.FishDays.Count)
+            {
+                int idx = state.FishAdultDays.Count;
+                state.FishAdultDays.Add(idx < Koi3DBreedingMinFish ? Koi3DBreedingFirstCycleDays : Koi3DBreedingAdultDays);
+            }
+            if (state.FishAdultDays.Count > state.FishDays.Count)
+                state.FishAdultDays.RemoveRange(state.FishDays.Count, state.FishAdultDays.Count - state.FishDays.Count);
+            for (int i = 0; i < state.FishAdultDays.Count; i++)
+                state.FishAdultDays[i] = state.FishAdultDays[i] == Koi3DBreedingFirstCycleDays ? Koi3DBreedingFirstCycleDays : Koi3DBreedingAdultDays;
+            for (int i = 0; i < state.FishDays.Count; i++)
+                state.FishDays[i] = Math.Clamp(state.FishDays[i], 0, state.FishAdultDays[i]);
             state.FishVariants ??= new List<int>();
             while (state.FishVariants.Count < state.FishDays.Count)
                 state.FishVariants.Add(state.FishVariants.Count % 4);
             if (state.FishVariants.Count > state.FishDays.Count)
                 state.FishVariants.RemoveRange(state.FishDays.Count, state.FishVariants.Count - state.FishDays.Count);
             for (int i = 0; i < state.FishVariants.Count; i++)
-                state.FishVariants[i] = state.FishVariants[i] & 3;
-            state.CycleFeedDays = Math.Clamp(state.CycleFeedDays, 0, Koi3DBreedingCycleDays - 1);
+                state.FishVariants[i] = Math.Clamp(state.FishVariants[i], 0, 5);
+            state.CycleFeedDays = Math.Clamp(state.CycleFeedDays, 0, GetBreedingCycleTargetDays(state.BirthCyclesCompleted) - 1);
             return state;
         }
 
@@ -253,60 +318,81 @@ namespace OffWorkWidget
 
         internal (double Scale, int Variant)[] GetKoi3DActiveColony()
         {
-            if (!Koi3DBreedingEnabled) return new[] { (Koi3DGrowthScale, 0) };
+            if (!Koi3DBreedingEnabled) return new[] { (Koi3DGrowthScale, Koi3DSingleVariant) };
             var state = LoadKoi3DBreedingState();
             var result = new (double Scale, int Variant)[state.FishDays.Count];
             for (int i = 0; i < state.FishDays.Count; i++)
-                result[i] = (BreedingDaysToScale(state.FishDays[i]), state.FishVariants[i]);
+                result[i] = (BreedingDaysToScale(state.FishDays[i], GetFishAdultDays(state, i)), state.FishVariants[i]);
             return result;
         }
 
-        internal (int FishCount, int CycleFeedDays, bool FedToday, double PrimaryScale, string LastEvent, string DetailTooltip) GetKoi3DBreedingSummary()
+        internal (int FishCount, int CycleFeedDays, int CycleTargetDays, bool FedToday, double PrimaryScale, string LastEvent, string DetailTooltip) GetKoi3DBreedingSummary()
         {
             var state = LoadKoi3DBreedingState();
             string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-            int maxDays = 0;
+            double primaryScale = Koi3DBreedingMinScale;
             var sb = new StringBuilder();
             for (int i = 0; i < state.FishDays.Count; i++)
             {
                 int d = state.FishDays[i];
-                if (d > maxDays) maxDays = d;
+                int adult = GetFishAdultDays(state, i);
+                double scale = BreedingDaysToScale(d, adult);
+                if (scale > primaryScale) primaryScale = scale;
                 if (i > 0) sb.Append('\n');
-                sb.Append($"#{i + 1} {Koi3DVariantName(state.FishVariants[i])} · {d}/15天 ({BreedingDaysToScale(d):0.00}×)");
+                sb.Append($"#{i + 1} {Koi3DVariantName(state.FishVariants[i])} · {d}/{adult}天 ({scale:0.00}×)");
             }
-            return (state.FishDays.Count, state.CycleFeedDays, state.LastFeedDate == today, BreedingDaysToScale(maxDays), state.LastEvent ?? "", sb.ToString());
+            sb.Append("\n繁殖有概率孵出隐藏星尘鱼");
+            int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
+            return (state.FishDays.Count, state.CycleFeedDays, cycleTarget, state.LastFeedDate == today, primaryScale, state.LastEvent ?? "", sb.ToString());
         }
 
-        internal bool EvaluateKoi3DBreedingHunger()
+        internal bool EvaluateKoi3DBreedingHunger(Settings? settings = null)
         {
-            if (!Koi3DBreedingEnabled) return false;
-            string todayStr = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+            // 仅在启用繁殖模式且当前正式选用 3D 锦鲤特效(#23)时结算饥饿；切换其他特效期间自动托管冻结
+            if (!Koi3DBreedingEnabled || SelectedEffect != 23) return false;
+            DateTime today = DateTime.Today;
+            DateTime yesterday = today.AddDays(-1);
+            string yesterdayStr = yesterday.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             var preview = LoadKoi3DBreedingState();
-            if (preview.LastEvalDate == todayStr) return false;
+            if (string.IsNullOrEmpty(preview.PausedSinceDate) &&
+                string.CompareOrdinal(preview.LastEvalDate, yesterdayStr) >= 0)
+                return false;
 
             bool changed = false;
             Execute("BEGIN IMMEDIATE");
             try
             {
                 var state = LoadKoi3DBreedingState();
-                if (state.LastEvalDate == todayStr)
+                if (!string.IsNullOrEmpty(state.PausedSinceDate))
+                {
+                    state.PausedSinceDate = "";
+                    state.LastEvalDate = yesterdayStr;
+                    SaveKoi3DBreedingState(state);
+                    Execute("COMMIT");
+                    return false;
+                }
+                if (string.CompareOrdinal(state.LastEvalDate, yesterdayStr) >= 0)
                 {
                     Execute("COMMIT");
                     return false;
                 }
-                DateTime today = DateTime.Today;
                 if (!DateTime.TryParseExact(state.LastFeedDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime lastFeed))
                     lastFeed = today;
                 if (!DateTime.TryParseExact(state.LastEvalDate, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime lastEval))
                     lastEval = lastFeed;
 
-                DateTime startDay = (lastEval > lastFeed ? lastEval : lastFeed).AddDays(1);
+                // 只结算已结束的过去工作日（截止到昨天），当天尚未结束不提前扣饥饿
+                DateTime evalStart = (lastEval > lastFeed ? lastEval : lastFeed).AddDays(1);
                 int shrinkDays = 0;
                 int lostCount = 0;
-                for (DateTime d = startDay; d <= today; d = d.AddDays(1))
+                for (DateTime d = evalStart; d <= yesterday; d = d.AddDays(1))
                 {
-                    int gap = (d - lastFeed).Days;
-                    if (gap > 2)
+                    // 休息日与法定节假日自动免扣饥饿，仅计入正常工作日
+                    if (settings != null && !Logic.WorkingDay(d, settings))
+                        continue;
+                    state.MissedWorkdays++;
+
+                    if (state.MissedWorkdays > 2)
                     {
                         bool anyShrank = false;
                         for (int i = 0; i < state.FishDays.Count; i++)
@@ -319,29 +405,31 @@ namespace OffWorkWidget
                         }
                         if (anyShrank) shrinkDays++;
                     }
-                    if (gap > 15 && state.FishDays.Count > Koi3DBreedingMinFish)
+                    if (state.MissedWorkdays > 15 && state.FishDays.Count > Koi3DBreedingMinFish)
                     {
-                        // 保底机制：3 条时 5%，鱼越多消失概率越高，剩 2 条绝不再消失
+                        // 保底机制：3 条时 5%，鱼越多概率越高，剩 2 条绝不再消失
                         double deathProb = Math.Min(0.50, 0.05 + (state.FishDays.Count - 3) * 0.04);
                         if (Random.Shared.NextDouble() < deathProb)
                         {
                             int victimIdx = state.FishDays.Count - 1;
-                            int minDays = state.FishDays[victimIdx];
+                            int minScore = state.FishDays[victimIdx] + (victimIdx < state.FishVariants.Count && state.FishVariants[victimIdx] >= 4 ? 1000 : 0);
                             for (int i = state.FishDays.Count - 2; i >= 0; i--)
                             {
-                                if (state.FishDays[i] < minDays) { minDays = state.FishDays[i]; victimIdx = i; }
+                                int score = state.FishDays[i] + (i < state.FishVariants.Count && state.FishVariants[i] >= 4 ? 1000 : 0);
+                                if (score < minScore) { minScore = score; victimIdx = i; }
                             }
                             state.FishDays.RemoveAt(victimIdx);
                             if (victimIdx < state.FishVariants.Count) state.FishVariants.RemoveAt(victimIdx);
+                            if (victimIdx < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(victimIdx);
                             lostCount++;
                         }
                     }
                 }
                 if (lostCount > 0)
-                    state.LastEvent = $"超 15 天未喂食，{lostCount} 条锦鲤消失了（保底留 2 条）";
+                    state.LastEvent = $"超 15 个工作日未喂食，{lostCount} 条锦鲤消失了（保底留 2 条）";
                 else if (shrinkDays > 0)
-                    state.LastEvent = $"超 2 天未喂食，体型已缩小 {shrinkDays * Koi3DBreedingDailyStep:0.00}×";
-                state.LastEvalDate = todayStr;
+                    state.LastEvent = $"超 2 个工作日未喂食，鱼群已缩水 {shrinkDays} 天";
+                state.LastEvalDate = yesterdayStr;
                 SaveKoi3DBreedingState(state);
                 Execute("COMMIT");
                 changed = shrinkDays > 0 || lostCount > 0;
@@ -351,13 +439,13 @@ namespace OffWorkWidget
             return changed;
         }
 
-        internal bool TryRecordKoi3DDailyFeed(out bool bornNewFish)
+        internal bool TryRecordKoi3DDailyFeed(out bool bornNewFish, Settings? settings = null)
         {
             bornNewFish = false;
             string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
             if (Koi3DBreedingEnabled)
             {
-                EvaluateKoi3DBreedingHunger();
+                EvaluateKoi3DBreedingHunger(settings);
                 Execute("BEGIN IMMEDIATE");
                 try
                 {
@@ -368,25 +456,68 @@ namespace OffWorkWidget
                         return false;
                     }
                     for (int i = 0; i < state.FishDays.Count; i++)
-                        state.FishDays[i] = Math.Min(Koi3DBreedingAdultDays, state.FishDays[i] + 1);
+                        state.FishDays[i] = Math.Min(GetFishAdultDays(state, i), state.FishDays[i] + 1);
                     state.CycleFeedDays++;
+                    state.MissedWorkdays = 0;
+                    state.PausedSinceDate = "";
                     state.LastFeedDate = today;
                     state.LastEvalDate = today;
                     state.LastEvent = "";
 
-                    if (state.CycleFeedDays >= Koi3DBreedingCycleDays)
+                    int awardedBonusCoins = 0;
+                    int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
+                    if (state.CycleFeedDays >= cycleTarget)
                     {
                         state.CycleFeedDays = 0;
-                        int PickBabyVariant() => Random.Shared.Next(0, 4);
-                        if (state.BirthCyclesCompleted == 0)
+                        string? rareBornName = null;
+                        int PickBabyVariant()
                         {
-                            if (state.FishDays.Count < Koi3DBreedingMaxFish)
+                            // 2% 极低概率触发基因变异：孵出自带淡金星尘尾迹的「紫霞琉璃」或「墨玉龙鲤」
+                            if (Random.Shared.NextDouble() < 0.02)
                             {
-                                state.FishDays.Add(0);
-                                state.FishVariants.Add(PickBabyVariant());
-                                bornNewFish = true;
+                                var missingRare = new List<int>(2);
+                                if (!state.FishVariants.Contains(4)) missingRare.Add(4);
+                                if (!state.FishVariants.Contains(5)) missingRare.Add(5);
+                                int rare = missingRare.Count > 0
+                                    ? missingRare[Random.Shared.Next(0, missingRare.Count)]
+                                    : (Random.Shared.Next(0, 2) == 0 ? 4 : 5);
+                                rareBornName = Koi3DVariantName(rare);
+                                WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
+                                return rare;
                             }
-                            state.LastEvent = bornNewFish ? "喂满 15 天，喜添 1 条小锦鲤！" : $"鱼池已达 {Koi3DBreedingMaxFish} 条满池上限";
+                            // 优先补齐池内尚未集齐的常规四色，方便凑齐四色同堂
+                            var missing = new List<int>(4);
+                            for (int v = 0; v < 4; v++)
+                            {
+                                if (!state.FishVariants.Contains(v)) missing.Add(v);
+                            }
+                            return missing.Count > 0
+                                ? missing[Random.Shared.Next(0, missing.Count)]
+                                : Random.Shared.Next(0, 4);
+                        }
+                        if (state.FishDays.Count >= Koi3DBreedingMaxFish)
+                        {
+                            // 满池「锦鲤献瑞」：全池欢庆并随机赠 20~50 金币
+                            int reward = Random.Shared.Next(20, 51);
+                            int bal = CoinBalance;
+                            int credit = Math.Min(reward, Math.Max(0, CoinBalanceLimit - bal));
+                            if (credit > 0)
+                            {
+                                WriteMetaInt("coins_balance", bal + credit);
+                                awardedBonusCoins = credit;
+                            }
+                            bornNewFish = true; // 触发满池大庆祝水花与泡泡
+                            state.LastEvent = credit > 0
+                                ? $"锦鲤献瑞，获赠 {credit} 金币"
+                                : "锦鲤献瑞（金币已满）";
+                        }
+                        else if (state.BirthCyclesCompleted == 0)
+                        {
+                            state.FishDays.Add(0);
+                            state.FishVariants.Add(PickBabyVariant());
+                            state.FishAdultDays.Add(Koi3DBreedingAdultDays);
+                            bornNewFish = true;
+                            state.LastEvent = rareBornName != null ? $"稀有变异！孵出「{rareBornName}」" : $"喂满 {Koi3DBreedingFirstCycleDays} 天，喜添 1 条小锦鲤！";
                         }
                         else
                         {
@@ -398,14 +529,16 @@ namespace OffWorkWidget
                                 {
                                     state.FishDays.RemoveAt(0);
                                     if (state.FishVariants.Count > 0) state.FishVariants.RemoveAt(0);
+                                    if (state.FishAdultDays.Count > 0) state.FishAdultDays.RemoveAt(0);
                                 }
                                 if (state.FishDays.Count < Koi3DBreedingMaxFish)
                                 {
                                     state.FishDays.Add(0);
                                     state.FishVariants.Add(PickBabyVariant());
+                                    state.FishAdultDays.Add(Koi3DBreedingAdultDays);
                                     bornNewFish = true;
                                 }
-                                state.LastEvent = "产崽时 1 条鱼难产，新增 1 条小锦鲤";
+                                state.LastEvent = rareBornName != null ? $"1 条鱼难产，孵出稀有「{rareBornName}」" : "产崽时 1 条鱼难产，新增 1 条小锦鲤";
                             }
                             else
                             {
@@ -414,10 +547,11 @@ namespace OffWorkWidget
                                 {
                                     state.FishDays.Add(0);
                                     state.FishVariants.Add(PickBabyVariant());
+                                    state.FishAdultDays.Add(Koi3DBreedingAdultDays);
                                     born++;
                                 }
                                 bornNewFish = born > 0;
-                                state.LastEvent = born > 0 ? $"喂满 15 天，双喜临门新增 {born} 条小锦鲤！" : $"鱼池已达 {Koi3DBreedingMaxFish} 条满池上限";
+                                state.LastEvent = rareBornName != null ? $"稀有变异！孵出「{rareBornName}」" : (born > 0 ? $"喂满 {Koi3DBreedingCycleDays} 天，双喜临门新增 {born} 条小锦鲤！" : $"鱼池已达 {Koi3DBreedingMaxFish} 条满池上限");
                             }
                         }
                         state.BirthCyclesCompleted++;
@@ -425,6 +559,7 @@ namespace OffWorkWidget
                     SaveKoi3DBreedingState(state);
                     WriteMeta("koi3d_last_feed_date", today);
                     Execute("COMMIT");
+                    if (awardedBonusCoins > 0) BalanceChanged?.Invoke();
                 }
                 catch { Execute("ROLLBACK"); throw; }
                 EffectParametersChanged?.Invoke();
@@ -520,7 +655,32 @@ namespace OffWorkWidget
         public void SelectEffect(int effect)
         {
             if (!EffectUnlocked(effect)) throw new InvalidOperationException("请先解锁特效。");
-            WriteMetaInt("effect_selected", effect);
+            int previous = SelectedEffect;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                WriteMetaInt("effect_selected", effect);
+                if (Koi3DBreedingEnabled && previous != effect)
+                {
+                    string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                    if (previous == 23 && effect != 23)
+                    {
+                        var state = LoadKoi3DBreedingState();
+                        state.PausedSinceDate = today;
+                        state.LastEvalDate = today;
+                        SaveKoi3DBreedingState(state);
+                    }
+                    else if (previous != 23 && effect == 23)
+                    {
+                        var state = LoadKoi3DBreedingState();
+                        state.PausedSinceDate = "";
+                        state.LastEvalDate = DateTime.Today.AddDays(-1).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                        SaveKoi3DBreedingState(state);
+                    }
+                }
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
             EffectParametersChanged?.Invoke();
         }
         public bool HasPassword { get { return ReadRequired()[1].Length != 0; } }
