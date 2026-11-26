@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
@@ -236,13 +236,13 @@ internal sealed class TrayMenuWindow : Window
         {
             button.Foreground = foregroundBrush;
             button.Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-            button.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(highContrast
+            button.Resources.SetResource("ButtonBackgroundPointerOver", new SolidColorBrush(highContrast
                 ? systemColors.UIElementColor(UIElementType.Highlight)
-                : dark ? Windows.UI.Color.FromArgb(255, 58, 58, 62) : Windows.UI.Color.FromArgb(255, 235, 236, 239));
-            button.Resources["ButtonBackgroundPressed"] = button.Resources["ButtonBackgroundPointerOver"];
-            button.Resources["ButtonForegroundPointerOver"] = highContrast
-                ? new SolidColorBrush(systemColors.UIElementColor(UIElementType.HighlightText)) : foregroundBrush;
-            button.Resources["ButtonForegroundPressed"] = button.Resources["ButtonForegroundPointerOver"];
+                : dark ? Windows.UI.Color.FromArgb(255, 58, 58, 62) : Windows.UI.Color.FromArgb(255, 235, 236, 239)));
+            button.Resources.SetResource("ButtonBackgroundPressed", button.Resources["ButtonBackgroundPointerOver"]);
+            button.Resources.SetResource("ButtonForegroundPointerOver", highContrast
+                ? new SolidColorBrush(systemColors.UIElementColor(UIElementType.HighlightText)) : foregroundBrush);
+            button.Resources.SetResource("ButtonForegroundPressed", button.Resources["ButtonForegroundPointerOver"]);
         }
         int immersive = dark ? 1 : 0;
         DwmSetWindowAttribute(hwnd, 20, ref immersive, 4);

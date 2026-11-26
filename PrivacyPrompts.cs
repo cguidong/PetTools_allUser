@@ -263,7 +263,7 @@ namespace OffWorkWidget.WinUI
                 RequestedTheme = theme,
                 Background = SurfaceBrush(theme == ElementTheme.Dark)
             };
-            content.Resources["ContentDialogSmokeFill"] = new SolidColorBrush(Colors.Transparent);
+            content.Resources.SetResource("ContentDialogSmokeFill", new SolidColorBrush(Colors.Transparent));
             host.Content = content;
             var ownerId = source.ContentIslandEnvironment.AppWindowId;
             var owner = AppWindow.GetFromWindowId(ownerId);
@@ -498,8 +498,8 @@ namespace OffWorkWidget.WinUI
             AutomationProperties.SetName(btn, text);
             foreach (string state in new[] { "", "PointerOver", "Pressed" })
             {
-                btn.Resources["ButtonBackground" + state] = transparent;
-                btn.Resources["ButtonBorderBrush" + state] = transparent;
+                btn.Resources.SetResource("ButtonBackground" + state, transparent);
+                btn.Resources.SetResource("ButtonBorderBrush" + state, transparent);
             }
 
             Storyboard? activeAnim = null;
@@ -592,34 +592,34 @@ namespace OffWorkWidget.WinUI
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Right
             };
-            btn.Resources["ButtonBackground"] = transparent;
-            btn.Resources["ButtonBackgroundPointerOver"] = hoverBg;
-            btn.Resources["ButtonBackgroundPressed"] = pressedBg;
-            btn.Resources["ButtonForeground"] = accent;
-            btn.Resources["ButtonForegroundPointerOver"] = accent;
-            btn.Resources["ButtonForegroundPressed"] = accent;
-            btn.Resources["ButtonBorderBrush"] = transparent;
-            btn.Resources["ButtonBorderBrushPointerOver"] = transparent;
-            btn.Resources["ButtonBorderBrushPressed"] = transparent;
+            btn.Resources.SetResource("ButtonBackground", transparent);
+            btn.Resources.SetResource("ButtonBackgroundPointerOver", hoverBg);
+            btn.Resources.SetResource("ButtonBackgroundPressed", pressedBg);
+            btn.Resources.SetResource("ButtonForeground", accent);
+            btn.Resources.SetResource("ButtonForegroundPointerOver", accent);
+            btn.Resources.SetResource("ButtonForegroundPressed", accent);
+            btn.Resources.SetResource("ButtonBorderBrush", transparent);
+            btn.Resources.SetResource("ButtonBorderBrushPointerOver", transparent);
+            btn.Resources.SetResource("ButtonBorderBrushPressed", transparent);
             return btn;
         }
 
         static void StyleDialog(ContentDialog dialog, bool dark, bool hosted, bool destructive)
         {
             var transparent = new SolidColorBrush(Colors.Transparent);
-            dialog.Resources["ContentDialogMinWidth"] = hosted ? 320d : 316d;
-            dialog.Resources["ContentDialogMaxWidth"] = 356d;
-            dialog.Resources["ContentDialogPadding"] = new Thickness(20, 18, 20, 18);
-            dialog.Resources["ContentDialogTitleMargin"] = new Thickness(0, 0, 0, 6);
-            dialog.Resources["ContentDialogTopOverlay"] = transparent;
-            dialog.Resources["ContentDialogSeparatorThickness"] = new Thickness(0);
-            dialog.Resources["ContentDialogBorderWidth"] = new Thickness(0);
-            dialog.Resources["ContentDialogBorderBrush"] = transparent;
+            dialog.Resources.SetResource("ContentDialogMinWidth", hosted ? 320d : 316d);
+            dialog.Resources.SetResource("ContentDialogMaxWidth", 356d);
+            dialog.Resources.SetResource("ContentDialogPadding", new Thickness(20, 18, 20, 18));
+            dialog.Resources.SetResource("ContentDialogTitleMargin", new Thickness(0, 0, 0, 6));
+            dialog.Resources.SetResource("ContentDialogTopOverlay", transparent);
+            dialog.Resources.SetResource("ContentDialogSeparatorThickness", new Thickness(0));
+            dialog.Resources.SetResource("ContentDialogBorderWidth", new Thickness(0));
+            dialog.Resources.SetResource("ContentDialogBorderBrush", transparent);
             if (hosted)
             {
                 dialog.CornerRadius = new CornerRadius(0);
-                dialog.Resources["ContentDialogSmokeFill"] = transparent;
-                dialog.Resources["ContentDialogLightDismissOverlayBackground"] = transparent;
+                dialog.Resources.SetResource("ContentDialogSmokeFill", transparent);
+                dialog.Resources.SetResource("ContentDialogLightDismissOverlayBackground", transparent);
             }
 
             var primaryBg = destructive
@@ -632,25 +632,25 @@ namespace OffWorkWidget.WinUI
                 ? new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 224, 58, 48) : ColorHelper.FromArgb(255, 198, 40, 40))
                 : new SolidColorBrush(dark ? ColorHelper.FromArgb(255, 0, 113, 227) : ColorHelper.FromArgb(255, 0, 96, 210));
 
-            dialog.Resources["AccentButtonBackground"] = primaryBg;
-            dialog.Resources["AccentButtonBackgroundPointerOver"] = primaryHover;
-            dialog.Resources["AccentButtonBackgroundPressed"] = primaryPressed;
+            dialog.Resources.SetResource("AccentButtonBackground", primaryBg);
+            dialog.Resources.SetResource("AccentButtonBackgroundPointerOver", primaryHover);
+            dialog.Resources.SetResource("AccentButtonBackgroundPressed", primaryPressed);
 
-            dialog.Resources["ButtonBackground"] = SecondaryButtonBrush(dark);
-            dialog.Resources["ButtonBackgroundPointerOver"] = SecondaryButtonHoverBrush(dark);
-            dialog.Resources["ButtonBackgroundPressed"] = SecondaryButtonPressedBrush(dark);
+            dialog.Resources.SetResource("ButtonBackground", SecondaryButtonBrush(dark));
+            dialog.Resources.SetResource("ButtonBackgroundPointerOver", SecondaryButtonHoverBrush(dark));
+            dialog.Resources.SetResource("ButtonBackgroundPressed", SecondaryButtonPressedBrush(dark));
             var secondaryFg = InkBrush(dark);
             foreach (string state in new[] { "", "PointerOver", "Pressed" })
             {
-                dialog.Resources["AccentButtonForeground" + state] = new SolidColorBrush(Colors.White);
-                dialog.Resources["AccentButtonBorderBrush" + state] = transparent;
-                dialog.Resources["ButtonForeground" + state] = secondaryFg;
-                dialog.Resources["ButtonBorderBrush" + state] = transparent;
+                dialog.Resources.SetResource("AccentButtonForeground" + state, new SolidColorBrush(Colors.White));
+                dialog.Resources.SetResource("AccentButtonBorderBrush" + state, transparent);
+                dialog.Resources.SetResource("ButtonForeground" + state, secondaryFg);
+                dialog.Resources.SetResource("ButtonBorderBrush" + state, transparent);
             }
 
             var primaryStyle = ActionStyle(dark, true, primaryBg);
             var closeStyle = ActionStyle(dark, false, SecondaryButtonBrush(dark));
-            dialog.Resources["AccentButtonStyle"] = primaryStyle;
+            dialog.Resources.SetResource("AccentButtonStyle", primaryStyle);
             dialog.PrimaryButtonStyle = primaryStyle;
             dialog.CloseButtonStyle = closeStyle;
             dialog.Opened += (_, _) =>
@@ -677,15 +677,15 @@ namespace OffWorkWidget.WinUI
                         var fg = isPrimary ? new SolidColorBrush(Colors.White) : InkBrush(dark);
                         actionBtn.Background = isPrimary ? primaryBg : SecondaryButtonBrush(dark);
                         actionBtn.Foreground = fg;
-                        actionBtn.Resources["ButtonBackground"] = isPrimary ? primaryBg : SecondaryButtonBrush(dark);
-                        actionBtn.Resources["ButtonBackgroundPointerOver"] = isPrimary ? primaryHover : SecondaryButtonHoverBrush(dark);
-                        actionBtn.Resources["ButtonBackgroundPressed"] = isPrimary ? primaryPressed : SecondaryButtonPressedBrush(dark);
-                        actionBtn.Resources["ButtonForeground"] = fg;
-                        actionBtn.Resources["ButtonForegroundPointerOver"] = fg;
-                        actionBtn.Resources["ButtonForegroundPressed"] = fg;
-                        actionBtn.Resources["ButtonBorderBrush"] = transparent;
-                        actionBtn.Resources["ButtonBorderBrushPointerOver"] = transparent;
-                        actionBtn.Resources["ButtonBorderBrushPressed"] = transparent;
+                        actionBtn.Resources.SetResource("ButtonBackground", isPrimary ? primaryBg : SecondaryButtonBrush(dark));
+                        actionBtn.Resources.SetResource("ButtonBackgroundPointerOver", isPrimary ? primaryHover : SecondaryButtonHoverBrush(dark));
+                        actionBtn.Resources.SetResource("ButtonBackgroundPressed", isPrimary ? primaryPressed : SecondaryButtonPressedBrush(dark));
+                        actionBtn.Resources.SetResource("ButtonForeground", fg);
+                        actionBtn.Resources.SetResource("ButtonForegroundPointerOver", fg);
+                        actionBtn.Resources.SetResource("ButtonForegroundPressed", fg);
+                        actionBtn.Resources.SetResource("ButtonBorderBrush", transparent);
+                        actionBtn.Resources.SetResource("ButtonBorderBrushPointerOver", transparent);
+                        actionBtn.Resources.SetResource("ButtonBorderBrushPressed", transparent);
                     }
                     if (element is Grid command && command.Name == "CommandSpace")
                     {
@@ -751,11 +751,11 @@ namespace OffWorkWidget.WinUI
             };
             foreach (string state in new[] { "", "PointerOver", "Focused", "Disabled" })
             {
-                input.Resources["TextControlBorderBrush" + state] = transparent;
-                input.Resources["TextControlBackground" + state] = state == "Focused" ? focusBg : fieldBg;
+                input.Resources.SetResource("TextControlBorderBrush" + state, transparent);
+                input.Resources.SetResource("TextControlBackground" + state, state == "Focused" ? focusBg : fieldBg);
             }
-            input.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
-            input.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+            input.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+            input.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(0));
             input.Loaded += (_, _) => { input.ApplyTemplate(); CenterPasswordContent(input); };
             return input;
         }

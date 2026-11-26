@@ -400,7 +400,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
         if (disposed) return;
         disposed = true;
         running = false;
-        try { worker?.Join(300); } catch { }
+        // CaptureLoop owns and releases every WASAPI/COM resource in its finally.
+        // Never wait for device shutdown on the XAML thread during effect changes.
         worker = null;
     }
 

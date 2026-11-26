@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Diagnostics;
@@ -200,13 +200,9 @@ namespace OffWorkWidget.WinUI
         ScrollViewer settingsScroll = null!;
         Border? wishGroupRow;
         TextBlock? appearanceSummaryText, shopSummaryText, prefSummaryText;
-        void SyncCompactCardWithoutPetState()
+        void SyncCompactCardWithoutPetState(bool animate = true)
         {
-            bool petless = petId == "none";
-            if (compactCardWithoutPet != null) compactCardWithoutPet.IsEnabled = petless;
-            if (compactCardLabels != null) compactCardLabels.Opacity = petless ? 1.0 : 0.45;
-            if (compactCardSubtitle != null)
-                compactCardSubtitle.Text = petless ? "关闭后保持原长度" : "仅无桌宠时生效";
+            syncCompactCardReveal?.Invoke(petId == "none", animate);
         }
 
         void UpdateAppearanceSummary()
@@ -223,6 +219,7 @@ namespace OffWorkWidget.WinUI
             if (topmost?.IsOn == true) items.Add("置顶");
             if (mouseClickThrough?.IsOn == true) items.Add("鼠标穿透");
             if (stealthClock?.IsOn == true) items.Add("防窥中");
+            if (idleTextDimEnabled) items.Add(hideAllText ? "纯享隐藏文字" : "息屏淡隐");
             if (startup?.IsOn == true) items.Add("开机自启");
             prefSummaryText.Text = items.Count > 0 ? string.Join(" · ", items) : "标准窗口行为";
         }
@@ -280,10 +277,9 @@ namespace OffWorkWidget.WinUI
         bool salaryAuthorized, automatic, night, privacyPromptOpen;
         string? salaryDraft;
         string petId;
-        ToggleSwitch compactCardWithoutPet = null!;
-        StackPanel? compactCardLabels;
-        TextBlock? compactCardSubtitle;
-        ToggleSwitch showStatsCardSwitch = null!;
+        bool compactCardWithoutPetValue;
+        bool showStatsCardValue;
+        Action<bool, bool>? syncCompactCardReveal;
         string hoverEffect;
         decimal observedSalary;
         IntPtr hwnd;
@@ -320,6 +316,13 @@ namespace OffWorkWidget.WinUI
         readonly Action<string?>? previewPet;
         readonly Action<bool?>? previewCompactCardWithoutPet;
         readonly Action<bool?>? previewShowStatsCard;
+        readonly Action<OffWorkWidget.PrivacyStore.Koi3DBirthOutcome, int>? onKoiBirthConfirmed;
+        readonly Action<int>? onPingKoiFish;
+        readonly Action<int?>? previewIdleTextOpacity;
+        readonly Action<bool?>? previewShowCoinJar;
+        bool idleTextDimEnabled;
+        bool hideAllText;
+        int idleTextOpacity;
         readonly Action<bool?>? previewStealth;
         readonly Action? onDismissWelcomeHint;
         readonly AppUpdateService? updateService;
@@ -329,7 +332,11 @@ namespace OffWorkWidget.WinUI
             Action<OffWorkWidget.Settings> saveSettings, Action<int?> previewShopEffect, Action<double>? previewScale = null,
             AppUpdateService? updateService = null, Action<string?>? previewPet = null, Action<bool?>? previewStealth = null,
             Action? onDismissWelcomeHint = null, Action<bool?>? previewCompactCardWithoutPet = null,
-            Action<bool?>? previewShowStatsCard = null)
+            Action<bool?>? previewShowStatsCard = null,
+            Action<OffWorkWidget.PrivacyStore.Koi3DBirthOutcome, int>? onKoiBirthConfirmed = null,
+            Action<int>? onPingKoiFish = null,
+            Action<int?>? previewIdleTextOpacity = null,
+            Action<bool?>? previewShowCoinJar = null)
         {
             this.current = current; this.privacy = privacy; this.toggleSalaryLayout = toggleSalaryLayout;
             this.hideSalary = hideSalary; this.saveSettings = saveSettings; this.previewScale = previewScale;
@@ -338,6 +345,15 @@ namespace OffWorkWidget.WinUI
             this.previewPet = previewPet;
             this.previewCompactCardWithoutPet = previewCompactCardWithoutPet;
             this.previewShowStatsCard = previewShowStatsCard;
+            this.onKoiBirthConfirmed = onKoiBirthConfirmed;
+            this.onPingKoiFish = onPingKoiFish;
+            this.previewIdleTextOpacity = previewIdleTextOpacity;
+            this.previewShowCoinJar = previewShowCoinJar;
+            idleTextDimEnabled = current.IdleTextDimEnabled;
+            hideAllText = current.HideAllText;
+            idleTextOpacity = Math.Clamp(current.IdleTextOpacity, 0, 100);
+            compactCardWithoutPetValue = current.CompactCardWithoutPet;
+            showStatsCardValue = current.ShowStatsCard;
             this.previewStealth = previewStealth;
             this.onDismissWelcomeHint = onDismissWelcomeHint;
             automatic = current.AutomaticAppearance;
@@ -382,11 +398,13 @@ namespace OffWorkWidget.WinUI
                 presenter.SetBorderAndTitleBar(false, false);
                 presenter.IsResizable = false;
                 presenter.IsMaximizable = false;
+                presenter.IsMinimizable = true;
             }
             ExtendsContentIntoTitleBar = true;
             SetTitleBar(null);
             int style = GetWindowLong(hwnd, -16);
-            SetWindowLong(hwnd, -16, (style & ~(0x00C00000 | 0x00040000 | 0x00020000 | 0x00010000)) | unchecked((int)0x80000000));
+            // Keep WS_MINIMIZEBOX (0x00020000) & WS_SYSMENU (0x00080000) so clicking the Windows taskbar icon minimizes/restores SettingsWindow.
+            SetWindowLong(hwnd, -16, (style & ~(0x00C00000 | 0x00040000 | 0x00010000)) | unchecked((int)0x80000000) | 0x00020000 | 0x00080000);
             SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0037);
             int round = 1, noBorder = -2, ncDisabled = 1;
             DwmSetWindowAttribute(hwnd, 2, ref ncDisabled, 4);
@@ -397,10 +415,10 @@ namespace OffWorkWidget.WinUI
             root.Loaded += (_, __) => UpdateWindowContour();
             native.Changed += (_, args) => { if (args.DidSizeChange) UpdateWindowContour(); };
 
-            root.Resources["ContentControlThemeFontFamily"] = AppTypography.Ui;
+            root.Resources.SetResource("ContentControlThemeFontFamily", AppTypography.Ui);
             var textStyle = new Style(typeof(TextBlock));
             textStyle.Setters.Add(new Setter(TextBlock.FontFamilyProperty, AppTypography.Ui));
-            root.Resources[typeof(TextBlock)] = textStyle;
+            root.Resources.SetResource(typeof(TextBlock), textStyle);
 
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -657,6 +675,16 @@ namespace OffWorkWidget.WinUI
                 ShowThemeFade(snapshot);
                 ApplyThemeBrushes();
                 StartThemeFadeAnimation();
+            }
+            catch (Exception error) when (error is COMException || error is InvalidOperationException || error is ArgumentException)
+            {
+                App.RecordFailure(error);
+                if (!windowClosed)
+                {
+                    root.RequestedTheme = ElementTheme.Default;
+                    windowSurface.RequestedTheme = ElementTheme.Default;
+                    FinishThemeFade();
+                }
             }
             finally
             {
@@ -1062,12 +1090,12 @@ namespace OffWorkWidget.WinUI
             {
                 Width = 30, Height = 30, Padding = new Thickness(0),
                 CornerRadius = new CornerRadius(15), BorderThickness = new Thickness(0),
-                Background = updateHeaderBgBrush,
+                Background = updateHeaderBgBrush, UseSystemFocusVisuals = false,
                 Content = updateIconHost,
                 Visibility = Visibility.Collapsed
             };
-            headerUpdateButton.Resources["ButtonBackgroundPointerOver"] = updateHeaderHoverBrush;
-            headerUpdateButton.Resources["ButtonBackgroundPressed"] = updateHeaderPressedBrush;
+            headerUpdateButton.Resources.SetResource("ButtonBackgroundPointerOver", updateHeaderHoverBrush);
+            headerUpdateButton.Resources.SetResource("ButtonBackgroundPressed", updateHeaderPressedBrush);
             headerUpdateButton.Click += (_, __) =>
             {
                 if (updateService == null) return;
@@ -1148,8 +1176,8 @@ namespace OffWorkWidget.WinUI
                 BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            petBtn.Resources["ButtonBackgroundPointerOver"] = inputBackgroundBrush;
-            petBtn.Resources["ButtonBackgroundPressed"] = inputBackgroundBrush;
+            petBtn.Resources.SetResource("ButtonBackgroundPointerOver", inputBackgroundBrush);
+            petBtn.Resources.SetResource("ButtonBackgroundPressed", inputBackgroundBrush);
             var petStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
             var petThumbShift = new CompositeTransform { TranslateX = IconShift(petId) };
             petThumb = new Image
@@ -1456,7 +1484,6 @@ namespace OffWorkWidget.WinUI
                 petMenu.ShowAt(petBtn);
             }
             petBtn.Click += (_, __) => { if (petMenu.IsOpen) petMenu.Hide(); else ShowPetMenu(); };
-            ToolTipService.SetToolTip(petBtn, "切换桌面宠物");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(petBtn, "桌面宠物");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(petBtn, "PetSelector");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(petBtn, "当前：" + PetName(petId));
@@ -1628,6 +1655,7 @@ namespace OffWorkWidget.WinUI
                 CornerRadius = new CornerRadius(15),
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
                 BorderThickness = new Thickness(0),
+                UseSystemFocusVisuals = false,
                 Content = new FontIcon { Glyph = glyph, FontSize = 16, FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"), Foreground = subInkBrush }
             };
             btn.Click += (_, __) => onClick();
@@ -1645,6 +1673,19 @@ namespace OffWorkWidget.WinUI
             spring.DampingRatio = .32f;
             spring.Period = TimeSpan.FromMilliseconds(220);
             spring.InitialValue = new System.Numerics.Vector3(1.18f, 1.18f, 1);
+            spring.FinalValue = new System.Numerics.Vector3(1, 1, 1);
+            visual.StartAnimation("Scale", spring);
+        }
+
+        void PopSoftPill(FrameworkElement? element)
+        {
+            if (element == null || windowClosed || !animationSettings.AnimationsEnabled) return;
+            var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(element);
+            visual.CenterPoint = new System.Numerics.Vector3((float)element.ActualWidth / 2, (float)element.ActualHeight / 2, 0);
+            var spring = visual.Compositor.CreateSpringVector3Animation();
+            spring.DampingRatio = .62f;
+            spring.Period = TimeSpan.FromMilliseconds(130);
+            spring.InitialValue = new System.Numerics.Vector3(1.06f, 1.06f, 1);
             spring.FinalValue = new System.Numerics.Vector3(1, 1, 1);
             visual.StartAnimation("Scale", spring);
         }
@@ -1685,7 +1726,7 @@ namespace OffWorkWidget.WinUI
                 column.Children.Add(new TextBlock { Text = first ? "开始" : "结束", FontSize = 12, Foreground = subInkBrush });
                 var display = new TextBlock { Text = FormatTime(first ? lunchStart : lunchEnd), FontFamily = AppTypography.Numeric, FontSize = 17, IsTextScaleFactorEnabled = false, FontWeight = Microsoft.UI.Text.FontWeights.Medium, Foreground = inkBrush, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
                 var button = new Button { Height = 36, CornerRadius = new CornerRadius(8), Background = inputBackgroundBrush, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center, Content = display };
-                button.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush; button.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+                button.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush); button.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, first ? "午休开始时间" : "午休结束时间");
                 UiTypography.Preserve(button);
                 button.Click += (_, __) => ShowTimeWheelCore(button, display, false, false, null, 0,
@@ -1705,8 +1746,8 @@ namespace OffWorkWidget.WinUI
             var dayHeaderButton = new Button { Content = dayHeader, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0), Padding = new Thickness(0), MinHeight = 32, HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
             var dayArrowSurface = CreateChevronSurface(dayHeaderButton, dayTimeChevron);
             Grid.SetColumn(dayArrowSurface, 2); dayHeader.Children.Add(dayArrowSurface);
-            dayHeaderButton.Resources["ButtonBackgroundPointerOver"] = dayHeaderButton.Background;
-            dayHeaderButton.Resources["ButtonBackgroundPressed"] = dayHeaderButton.Background;
+            dayHeaderButton.Resources.SetResource("ButtonBackgroundPointerOver", dayHeaderButton.Background);
+            dayHeaderButton.Resources.SetResource("ButtonBackgroundPressed", dayHeaderButton.Background);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(dayHeaderButton, "按星期设置时段，展开或收起");
             dayHeaderButton.Click += (_, __) => { dayTimeExpanded = !dayTimeExpanded; RefreshDayTimeEditor(); };
             dayTimeSection.Children.Add(dayHeaderButton);
@@ -1733,7 +1774,7 @@ namespace OffWorkWidget.WinUI
                 var display = new TextBlock { FontFamily = AppTypography.Numeric, FontSize = 17, IsTextScaleFactorEnabled = false, FontWeight = Microsoft.UI.Text.FontWeights.Medium, Foreground = inkBrush, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
                 if (first) dayTimeStartDisplay = display; else dayTimeEndDisplay = display;
                 var button = new Button { Height = 36, CornerRadius = new CornerRadius(8), Background = inputBackgroundBrush, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center, Content = display };
-                button.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush; button.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+                button.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush); button.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, first ? "所选星期上班时间" : "所选星期下班时间");
                 UiTypography.Preserve(button);
                 button.Click += (_, __) => ShowTimeWheelCore(button, display, false, false, null, 0,
@@ -1839,8 +1880,8 @@ namespace OffWorkWidget.WinUI
                             CornerRadius = new CornerRadius(8),
                             BorderThickness = new Thickness(0)
                         };
-                        dayBtn.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-                        dayBtn.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+                        dayBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                        dayBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
                         dayBtn.Click += (_, __) => { if (loadingSchedule) return; RememberDayTime(); editingDay = day; LoadDayTime(); RefreshDayTimeEditor(); };
                         Grid.SetColumn(dayBtn, idx);
                         dayTimeDayBar.Children.Add(dayBtn);
@@ -1855,12 +1896,12 @@ namespace OffWorkWidget.WinUI
                     btn.Background = isSel ? restPresetSelectionBrush : inputBackgroundBrush;
                     btn.BorderThickness = new Thickness(1);
                     btn.BorderBrush = isSel ? restPresetBorderBrush : transparentBorder;
-                    btn.Resources["ButtonBackgroundPointerOver"] = isSel ? restPresetSelectionBrush : timeHoverBrush;
-                    btn.Resources["ButtonBackgroundPressed"] = isSel ? restPresetSelectionBrush : timePressedBrush;
-                    btn.Resources["ButtonBorderBrushPointerOver"] = isSel ? restPresetBorderBrush : transparentBorder;
-                    btn.Resources["ButtonBorderBrushPressed"] = isSel ? restPresetBorderBrush : transparentBorder;
+                    btn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                    btn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                    btn.Resources.SetResource("ButtonBorderBrushPointerOver", isSel ? restPresetBorderBrush : transparentBorder);
+                    btn.Resources.SetResource("ButtonBorderBrushPressed", isSel ? restPresetBorderBrush : transparentBorder);
                     lbl.Foreground = inkBrush;
-                    lbl.FontWeight = isSel ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+                    lbl.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
                     dot.Visibility = hasCustom ? Visibility.Visible : Visibility.Collapsed;
                     dot.Fill = accentBlue;
                 }
@@ -2002,8 +2043,8 @@ namespace OffWorkWidget.WinUI
                 Content = label
             };
 
-            btn.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            btn.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            btn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            btn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             UiTypography.Preserve(btn);
 
             btn.Click += (_, __) =>
@@ -2059,13 +2100,13 @@ namespace OffWorkWidget.WinUI
                     InputScope = new InputScope { Names = { new InputScopeName { NameValue = InputScopeNameValue.Number } } }
                 };
                 var transparentBorder = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                input.Resources["TextControlBackgroundPointerOver"] = selectedBackground;
-                input.Resources["TextControlBackgroundFocused"] = selectedBackground;
-                input.Resources["TextControlBorderBrush"] = transparentBorder;
-                input.Resources["TextControlBorderBrushPointerOver"] = transparentBorder;
-                input.Resources["TextControlBorderBrushFocused"] = transparentBorder;
-                input.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
-                input.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+                input.Resources.SetResource("TextControlBackgroundPointerOver", selectedBackground);
+                input.Resources.SetResource("TextControlBackgroundFocused", selectedBackground);
+                input.Resources.SetResource("TextControlBorderBrush", transparentBorder);
+                input.Resources.SetResource("TextControlBorderBrushPointerOver", transparentBorder);
+                input.Resources.SetResource("TextControlBorderBrushFocused", transparentBorder);
+                input.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+                input.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(0));
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(input, name);
                 input.GotFocus += (_, __) => input.SelectAll();
                 input.Loaded += (_, __) =>
@@ -2443,10 +2484,10 @@ namespace OffWorkWidget.WinUI
             var actions = new Grid { Margin = new Thickness(0, 8, 0, 0), ColumnSpacing = 10 };
             actions.ColumnDefinitions.Add(new ColumnDefinition()); actions.ColumnDefinitions.Add(new ColumnDefinition());
             var cancel = new Button { Content = "取消", MinHeight = 32, Padding = new Thickness(8, 4, 8, 4), FontSize = compact ? 13 : 14, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(8), Background = footerActionBrush, Foreground = inkBrush, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch };
-            cancel.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            cancel.Resources["ButtonBackgroundPressed"] = timePressedBrush;
-            cancel.Resources["ButtonForegroundPointerOver"] = inkBrush;
-            cancel.Resources["ButtonForegroundPressed"] = inkBrush;
+            cancel.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            cancel.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+            cancel.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+            cancel.Resources.SetResource("ButtonForegroundPressed", inkBrush);
             confirm = new Button { Content = "确定", MinHeight = 32, Padding = new Thickness(8, 4, 8, 4), FontSize = compact ? 13 : 14, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(8), Background = accentBlue, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch };
             cancel.Click += (_, __) => flyout.Hide();
             bool committed = false;
@@ -3007,12 +3048,12 @@ namespace OffWorkWidget.WinUI
             coinJarLabels.Children.Add(coinJarStealthHint);
             coinJarRow.Children.Add(coinJarLabels);
             showCoinJar = CreateGreenSwitch(current.ShowCoinJar);
+            showCoinJar.Toggled += (_, __) => previewShowCoinJar?.Invoke(showCoinJar.IsOn);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(showCoinJar, "显示金币罐");
             Grid.SetColumn(showCoinJar, 1); coinJarRow.Children.Add(showCoinJar);
             details.Children.Add(coinJarRow);
 
-            var balance = new TextBlock { FontSize = 12, Foreground = subInkBrush };
-            var activeLabel = new TextBlock { FontSize = 12, Foreground = subInkBrush, HorizontalAlignment = HorizontalAlignment.Right };
+            var activeLabel = new TextBlock { FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false };
             var notice = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
             void SetNotice(string message)
             {
@@ -3037,13 +3078,17 @@ namespace OffWorkWidget.WinUI
             {
                 Content = resetPillContent, Height = 24, MinWidth = 0, Padding = new Thickness(9, 0, 10, 0),
                 CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(0),
-                Background = inputBackgroundBrush, VerticalAlignment = VerticalAlignment.Center
+                Background = timeHoverBrush, VerticalAlignment = VerticalAlignment.Center
             };
-            resetPill.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            resetPill.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            resetPill.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            resetPill.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             resetPill.Click += (_, __) => { PopSpringElement(resetPill); resetCurrentEffect?.Invoke(); };
-            var parameterSection = CreateOptionsSection("实时参数微调", parameterPanel, null, null, resetPill);
-            var parameterBody = new Border { Child = parameterSection, Padding = new Thickness(0, 0, 0, 6), VerticalAlignment = VerticalAlignment.Top };
+            TextBlock? parameterTitleBlock = null;
+            var parameterSection = CreateOptionsSection("特效设置", parameterPanel, null, null, resetPill, onTitleCreated: tb => parameterTitleBlock = tb);
+            var parameterBodyStack = new StackPanel { Spacing = 0 };
+            parameterBodyStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(0, 6, 0, 2) });
+            parameterBodyStack.Children.Add(parameterSection);
+            var parameterBody = new Border { Child = parameterBodyStack, Padding = new Thickness(0, 0, 0, 2), VerticalAlignment = VerticalAlignment.Top };
             var parameterHost = new Grid { Height = 0, Opacity = 0 };
             parameterHost.Children.Add(parameterBody);
             var parameterClip = new RectangleGeometry();
@@ -3112,6 +3157,16 @@ namespace OffWorkWidget.WinUI
             {
                 if (effect == displayedEffect) return;
                 displayedEffect = effect;
+                if (parameterTitleBlock != null)
+                {
+                    parameterTitleBlock.Text = effect switch
+                    {
+                        23 => "锦鲤设置",
+                        25 => "地球设置",
+                        26 => "月球设置",
+                        _ => "特效设置"
+                    };
+                }
                 syncKoiGrowthRow = null;
                 parameterPanel.Children.Clear();
                 if (effect == 0 || !privacy.EffectUnlocked(effect)) return;
@@ -3140,15 +3195,15 @@ namespace OffWorkWidget.WinUI
                         Value = initial, IsThumbToolTipEnabled = false,
                         VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0)
                     };
-                    slider.Resources["SliderTrackValueFill"] = accentBlue;
-                    slider.Resources["SliderTrackValueFillPointerOver"] = accentBlue;
-                    slider.Resources["SliderTrackValueFillPressed"] = accentBlue;
-                    slider.Resources["SliderTrackFill"] = trackInactive;
-                    slider.Resources["SliderTrackFillPointerOver"] = trackInactive;
-                    slider.Resources["SliderTrackFillPressed"] = trackInactive;
-                    slider.Resources["SliderThumbBackground"] = thumbWhite;
-                    slider.Resources["SliderThumbBackgroundPointerOver"] = thumbWhite;
-                    slider.Resources["SliderThumbBackgroundPressed"] = thumbWhite;
+                    slider.Resources.SetResource("SliderTrackValueFill", accentBlue);
+                    slider.Resources.SetResource("SliderTrackValueFillPointerOver", accentBlue);
+                    slider.Resources.SetResource("SliderTrackValueFillPressed", accentBlue);
+                    slider.Resources.SetResource("SliderTrackFill", trackInactive);
+                    slider.Resources.SetResource("SliderTrackFillPointerOver", trackInactive);
+                    slider.Resources.SetResource("SliderTrackFillPressed", trackInactive);
+                    slider.Resources.SetResource("SliderThumbBackground", thumbWhite);
+                    slider.Resources.SetResource("SliderThumbBackgroundPointerOver", thumbWhite);
+                    slider.Resources.SetResource("SliderThumbBackgroundPressed", thumbWhite);
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slider, label);
                     Grid.SetColumn(slider, 1);
                     row.Children.Add(slider);
@@ -3163,18 +3218,18 @@ namespace OffWorkWidget.WinUI
                         BorderThickness = new Thickness(0), Background = transparentReadout,
                         IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
                     };
-                    readout.Resources["TextControlBackground"] = transparentReadout;
-                    readout.Resources["TextControlBackgroundPointerOver"] = timeHoverBrush;
-                    readout.Resources["TextControlBackgroundFocused"] = selectionBackgroundBrush;
-                    readout.Resources["TextControlBorderBrush"] = transparentReadout;
-                    readout.Resources["TextControlBorderBrushPointerOver"] = transparentReadout;
-                    readout.Resources["TextControlBorderBrushFocused"] = accentBlue;
-                    readout.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
-                    readout.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(1.25);
+                    readout.Resources.SetResource("TextControlBackground", transparentReadout);
+                    readout.Resources.SetResource("TextControlBackgroundPointerOver", timeHoverBrush);
+                    readout.Resources.SetResource("TextControlBackgroundFocused", selectionBackgroundBrush);
+                    readout.Resources.SetResource("TextControlBorderBrush", transparentReadout);
+                    readout.Resources.SetResource("TextControlBorderBrushPointerOver", transparentReadout);
+                    readout.Resources.SetResource("TextControlBorderBrushFocused", accentBlue);
+                    readout.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+                    readout.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(1.25));
                     readout.Loaded += (_, __) => HideTextBoxClearButton(readout);
-                    readout.Resources["TextControlForeground"] = inkBrush;
-                    readout.Resources["TextControlForegroundPointerOver"] = inkBrush;
-                    readout.Resources["TextControlForegroundFocused"] = inkBrush;
+                    readout.Resources.SetResource("TextControlForeground", inkBrush);
+                    readout.Resources.SetResource("TextControlForegroundPointerOver", inkBrush);
+                    readout.Resources.SetResource("TextControlForegroundFocused", inkBrush);
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(readout, label + "数值");
                     bool editingReadout = false;
                     double currentVal = initial;
@@ -3273,27 +3328,34 @@ namespace OffWorkWidget.WinUI
                     segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     segGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     var transparentBg = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                    var whiteFg = new SolidColorBrush(Microsoft.UI.Colors.White);
-                    Button MakeQualityBtn(string text)
+                    (Button Btn, Border Pill, TextBlock Label) MakeQualityBtn(string text)
                     {
+                        var lbl = new TextBlock
+                        {
+                            Text = text, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                            IsTextScaleFactorEnabled = false
+                        };
+                        var pill = new Border
+                        {
+                            Height = 22, MinWidth = 64, Padding = new Thickness(10, 0, 10, 0),
+                            CornerRadius = new CornerRadius(11), BorderThickness = new Thickness(1), Child = lbl
+                        };
                         var btn = new Button
                         {
-                            Content = text, Height = 22, MinHeight = 0, MinWidth = 64,
-                            Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(11),
-                            BorderThickness = new Thickness(0), FontSize = 11.5,
-                            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                            VerticalAlignment = VerticalAlignment.Center
+                            Content = pill, Padding = new Thickness(0), MinHeight = 0, MinWidth = 0,
+                            CornerRadius = new CornerRadius(11), BorderThickness = new Thickness(0),
+                            Background = transparentBg, VerticalAlignment = VerticalAlignment.Center
                         };
-                        btn.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-                        btn.Resources["ButtonBackgroundPressed"] = timePressedBrush;
-                        return btn;
+                        ApplySegmentHover(btn, pill);
+                        return (btn, pill, lbl);
                     }
                     var btn2k = MakeQualityBtn("2K 标准");
                     var btn4k = MakeQualityBtn("4K 超清");
-                    Grid.SetColumn(btn2k, 0);
-                    Grid.SetColumn(btn4k, 1);
-                    segGrid.Children.Add(btn2k);
-                    segGrid.Children.Add(btn4k);
+                    Grid.SetColumn(btn2k.Btn, 0);
+                    Grid.SetColumn(btn4k.Btn, 1);
+                    segGrid.Children.Add(btn2k.Btn);
+                    segGrid.Children.Add(btn4k.Btn);
                     capsule.Child = segGrid;
                     Grid.SetColumn(capsule, 1);
                     qRow.Children.Add(capsule);
@@ -3302,31 +3364,22 @@ namespace OffWorkWidget.WinUI
                     void SyncQualityCapsule(int q)
                     {
                         bool is4k = q == 1;
-                        btn2k.Background = is4k ? transparentBg : accentBlue;
-                        btn2k.Foreground = is4k ? subInkBrush : whiteFg;
-                        btn2k.Resources["ButtonBackgroundPointerOver"] = is4k ? timeHoverBrush : accentBlue;
-                        btn2k.Resources["ButtonBackgroundPressed"] = is4k ? timePressedBrush : accentBlue;
-                        btn2k.Resources["ButtonForegroundPointerOver"] = is4k ? inkBrush : whiteFg;
-                        btn2k.Resources["ButtonForegroundPressed"] = is4k ? inkBrush : whiteFg;
-
-                        btn4k.Background = is4k ? accentBlue : transparentBg;
-                        btn4k.Foreground = is4k ? whiteFg : subInkBrush;
-                        btn4k.Resources["ButtonBackgroundPointerOver"] = is4k ? accentBlue : timeHoverBrush;
-                        btn4k.Resources["ButtonBackgroundPressed"] = is4k ? accentBlue : timePressedBrush;
-                        btn4k.Resources["ButtonForegroundPointerOver"] = is4k ? whiteFg : inkBrush;
-                        btn4k.Resources["ButtonForegroundPressed"] = is4k ? whiteFg : inkBrush;
+                        btn2k.Pill.Background = is4k ? transparentBg : restPresetSelectionBrush;
+                        btn2k.Pill.BorderBrush = is4k ? transparentBg : restPresetBorderBrush;
+                        btn2k.Label.Foreground = is4k ? subInkBrush : inkBrush;
+                        btn4k.Pill.Background = is4k ? restPresetSelectionBrush : transparentBg;
+                        btn4k.Pill.BorderBrush = is4k ? restPresetBorderBrush : transparentBg;
+                        btn4k.Label.Foreground = is4k ? inkBrush : subInkBrush;
                     }
                     SyncQualityCapsule(privacy.EarthTextureQuality);
-                    btn2k.Click += (_, __) =>
+                    btn2k.Btn.Click += (_, __) =>
                     {
-                        PopSpringElement(btn2k);
-                        try { privacy.SetEarthTextureQuality(0); SyncQualityCapsule(0); }
+                        try { privacy.SetEarthTextureQuality(0); SyncQualityCapsule(0); PopSoftPill(btn2k.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
-                    btn4k.Click += (_, __) =>
+                    btn4k.Btn.Click += (_, __) =>
                     {
-                        PopSpringElement(btn4k);
-                        try { privacy.SetEarthTextureQuality(1); SyncQualityCapsule(1); }
+                        try { privacy.SetEarthTextureQuality(1); SyncQualityCapsule(1); PopSoftPill(btn4k.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
 
@@ -3351,10 +3404,10 @@ namespace OffWorkWidget.WinUI
                     solarGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     var btnClassic = MakeQualityBtn("经典自转");
                     var btnRealSolar = MakeQualityBtn("实时太阳");
-                    Grid.SetColumn(btnClassic, 0);
-                    Grid.SetColumn(btnRealSolar, 1);
-                    solarGrid.Children.Add(btnClassic);
-                    solarGrid.Children.Add(btnRealSolar);
+                    Grid.SetColumn(btnClassic.Btn, 0);
+                    Grid.SetColumn(btnRealSolar.Btn, 1);
+                    solarGrid.Children.Add(btnClassic.Btn);
+                    solarGrid.Children.Add(btnRealSolar.Btn);
                     solarCapsule.Child = solarGrid;
                     Grid.SetColumn(solarCapsule, 1);
                     solarRow.Children.Add(solarCapsule);
@@ -3362,35 +3415,107 @@ namespace OffWorkWidget.WinUI
 
                     void SyncSolarCapsule(bool realSolar)
                     {
-                        btnClassic.Background = realSolar ? transparentBg : accentBlue;
-                        btnClassic.Foreground = realSolar ? subInkBrush : whiteFg;
-                        btnClassic.Resources["ButtonBackgroundPointerOver"] = realSolar ? timeHoverBrush : accentBlue;
-                        btnClassic.Resources["ButtonBackgroundPressed"] = realSolar ? timePressedBrush : accentBlue;
-                        btnClassic.Resources["ButtonForegroundPointerOver"] = realSolar ? inkBrush : whiteFg;
-                        btnClassic.Resources["ButtonForegroundPressed"] = realSolar ? inkBrush : whiteFg;
-
-                        btnRealSolar.Background = realSolar ? accentBlue : transparentBg;
-                        btnRealSolar.Foreground = realSolar ? whiteFg : subInkBrush;
-                        btnRealSolar.Resources["ButtonBackgroundPointerOver"] = realSolar ? accentBlue : timeHoverBrush;
-                        btnRealSolar.Resources["ButtonBackgroundPressed"] = realSolar ? accentBlue : timePressedBrush;
-                        btnRealSolar.Resources["ButtonForegroundPointerOver"] = realSolar ? whiteFg : inkBrush;
-                        btnRealSolar.Resources["ButtonForegroundPressed"] = realSolar ? whiteFg : inkBrush;
+                        btnClassic.Pill.Background = realSolar ? transparentBg : restPresetSelectionBrush;
+                        btnClassic.Pill.BorderBrush = realSolar ? transparentBg : restPresetBorderBrush;
+                        btnClassic.Label.Foreground = realSolar ? subInkBrush : inkBrush;
+                        btnRealSolar.Pill.Background = realSolar ? restPresetSelectionBrush : transparentBg;
+                        btnRealSolar.Pill.BorderBrush = realSolar ? restPresetBorderBrush : transparentBg;
+                        btnRealSolar.Label.Foreground = realSolar ? inkBrush : subInkBrush;
                     }
                     SyncSolarCapsule(privacy.EarthRealSolarSync);
-                    btnClassic.Click += (_, __) =>
+                    btnClassic.Btn.Click += (_, __) =>
                     {
-                        PopSpringElement(btnClassic);
-                        try { privacy.SetEarthRealSolarSync(false); SyncSolarCapsule(false); }
+                        try { privacy.SetEarthRealSolarSync(false); SyncSolarCapsule(false); PopSoftPill(btnClassic.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
-                    btnRealSolar.Click += (_, __) =>
+                    btnRealSolar.Btn.Click += (_, __) =>
                     {
-                        PopSpringElement(btnRealSolar);
-                        try { privacy.SetEarthRealSolarSync(true); SyncSolarCapsule(true); }
+                        try { privacy.SetEarthRealSolarSync(true); SyncSolarCapsule(true); PopSoftPill(btnRealSolar.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
                 }
-                if (effect is not (9 or 25 or 26) && !(effect == 23 && privacy.Koi3DBreedingEnabled))
+                (Border Host, Action<bool, bool> SetShown) CreateKoiRowReveal(FrameworkElement inner, bool initialShow)
+                {
+                    bool shown = initialShow;
+                    var host = new Border
+                    {
+                        Child = inner,
+                        Visibility = shown ? Visibility.Visible : Visibility.Collapsed,
+                        Opacity = shown ? 1 : 0,
+                        IsHitTestVisible = shown
+                    };
+                    var clip = new RectangleGeometry();
+                    var clock = new Stopwatch();
+                    bool anim = false;
+                    double fromH = 0, targetH = 0, curH = 0, fromOp = shown ? 1 : 0;
+                    void Finish()
+                    {
+                        if (anim) { CompositionTarget.Rendering -= Step; anim = false; }
+                        clock.Stop();
+                        host.Clip = null;
+                        host.Height = double.NaN;
+                        host.Opacity = shown ? 1 : 0;
+                        host.Visibility = shown ? Visibility.Visible : Visibility.Collapsed;
+                        host.IsHitTestVisible = shown;
+                        curH = shown ? host.ActualHeight : 0;
+                    }
+                    void Step(object? s, object e)
+                    {
+                        double t = Math.Clamp(clock.Elapsed.TotalMilliseconds / 220.0, 0, 1);
+                        double eased = 1 - Math.Pow(1 - t, 3);
+                        curH = fromH + (targetH - fromH) * eased;
+                        host.Height = Math.Max(0, curH);
+                        host.Opacity = fromOp + ((shown ? 1.0 : 0.0) - fromOp) * eased;
+                        clip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, paramStack.ActualWidth), Math.Max(0, curH));
+                        host.Clip = clip;
+                        if (t >= 1) Finish();
+                    }
+                    void SetShown(bool show, bool animate)
+                    {
+                        if (shown == show && !anim) return;
+                        shown = show;
+                        fromH = anim ? curH : (host.Visibility == Visibility.Collapsed ? 0 : host.ActualHeight);
+                        fromOp = host.Visibility == Visibility.Collapsed ? 0 : host.Opacity;
+                        if (show)
+                        {
+                            host.Visibility = Visibility.Visible;
+                            host.Height = double.NaN;
+                            double w = paramStack.ActualWidth > 1 ? paramStack.ActualWidth : 280;
+                            inner.Measure(new Windows.Foundation.Size(w, double.PositiveInfinity));
+                            targetH = Math.Max(36.0, inner.DesiredSize.Height);
+                        }
+                        else targetH = 0;
+                        host.IsHitTestVisible = show;
+                        if (!animate || !root.IsLoaded || !animationSettings.AnimationsEnabled) { Finish(); return; }
+                        host.Height = Math.Max(0, fromH);
+                        clock.Restart();
+                        if (!anim) { anim = true; CompositionTarget.Rendering += Step; }
+                        Step(null, null!);
+                    }
+                    Closed += (_, __) => { if (anim) { CompositionTarget.Rendering -= Step; anim = false; } clock.Stop(); };
+                    return (host, SetShown);
+                }
+
+                Action<bool, bool>? setKoiCountReveal = null;
+                if (effect == 23)
+                {
+                    var (minCount, maxCount) = OffWorkWidget.EffectParameters.GetCountRange(effect);
+                    int beforeIdx = paramStack.Children.Count;
+                    AddSlider("数量", minCount, maxCount, 1, Math.Clamp(value.Count, minCount, maxCount), v => v.ToString("0", CultureInfo.InvariantCulture), (p, n) => p with { Count = (int)n });
+                    var countInner = new StackPanel { Spacing = 0 };
+                    while (paramStack.Children.Count > beforeIdx)
+                    {
+                        var ch = paramStack.Children[beforeIdx];
+                        paramStack.Children.RemoveAt(beforeIdx);
+                        countInner.Children.Add(ch);
+                    }
+                    countInner.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+                    var countReveal = CreateKoiRowReveal(countInner, !privacy.Koi3DBreedingEnabled);
+                    setKoiCountReveal = countReveal.SetShown;
+                    paramStack.Children.Add(countReveal.Host);
+                    rowCount = 0;
+                }
+                else if (effect is not (9 or 25 or 26))
                 {
                     var (minCount, maxCount) = OffWorkWidget.EffectParameters.GetCountRange(effect);
                     AddSlider("数量", minCount, maxCount, 1, Math.Clamp(value.Count, minCount, maxCount), v => v.ToString("0", CultureInfo.InvariantCulture), (p, n) => p with { Count = (int)n });
@@ -3411,26 +3536,50 @@ namespace OffWorkWidget.WinUI
                     var breedCapsule = new Border
                     {
                         CornerRadius = new CornerRadius(9), Padding = new Thickness(2),
-                        Background = trackInactive, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center
+                        Background = inputBackgroundBrush, BorderBrush = dividerBrush, BorderThickness = new Thickness(1),
+                        HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center
                     };
                     var breedGrid = new Grid { ColumnSpacing = 2 };
-                    breedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    breedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    breedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    breedGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     var transparentBg = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
                     var whiteFg = new SolidColorBrush(Microsoft.UI.Colors.White);
-                    Button MakeBreedSeg(string label) => new Button
+                    var breedThumbSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(200) };
+                    var breedThumb = new Border
                     {
-                        Content = label, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        Padding = new Thickness(9, 3, 9, 3), MinHeight = 24, MinWidth = 0,
-                        CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
-                        Background = transparentBg, Foreground = subInkBrush
+                        CornerRadius = new CornerRadius(7),
+                        Background = restPresetSelectionBrush,
+                        BorderBrush = restPresetBorderBrush,
+                        BorderThickness = new Thickness(1),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        IsHitTestVisible = false
                     };
+                    Grid.SetColumn(breedThumb, 0);
+                    Grid.SetColumnSpan(breedThumb, 2);
+                    breedGrid.Children.Add(breedThumb);
+                    (Button Btn, TextBlock Label) MakeBreedSeg(string label)
+                    {
+                        var lbl = new TextBlock
+                        {
+                            Text = label, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                            IsTextScaleFactorEnabled = false
+                        };
+                        var btn = new Button
+                        {
+                            Content = lbl, Padding = new Thickness(9, 3, 9, 3), MinHeight = 24, MinWidth = 0,
+                            CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
+                            Background = transparentBg, HorizontalAlignment = HorizontalAlignment.Stretch, UseSystemFocusVisuals = false
+                        };
+                        ApplySegmentHover(btn);
+                        return (btn, lbl);
+                    }
                     var btnSingle = MakeBreedSeg("单鱼养成");
                     var btnBreed = MakeBreedSeg("繁殖模式");
-                    Grid.SetColumn(btnSingle, 0);
-                    Grid.SetColumn(btnBreed, 1);
-                    breedGrid.Children.Add(btnSingle);
-                    breedGrid.Children.Add(btnBreed);
+                    Grid.SetColumn(btnSingle.Btn, 0);
+                    Grid.SetColumn(btnBreed.Btn, 1);
+                    breedGrid.Children.Add(btnSingle.Btn);
+                    breedGrid.Children.Add(btnBreed.Btn);
                     breedCapsule.Child = breedGrid;
                     Grid.SetColumn(breedCapsule, 1);
                     breedRow.Children.Add(breedCapsule);
@@ -3438,52 +3587,73 @@ namespace OffWorkWidget.WinUI
 
                     paramStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
                     var growthRow = new Grid { Height = 36 };
-                    growthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                    growthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(54) });
                     growthRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     growthRow.Children.Add(new TextBlock
                     {
                         Text = "成长进度", Foreground = subInkBrush, FontSize = 12,
                         VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
                     });
-                    var growthInfo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
+                    var growthInfo = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
                     var growthValueText = new TextBlock
                     {
-                        Foreground = inkBrush, FontSize = 12,
+                        Foreground = inkBrush, FontSize = 11.5,
                         FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                         VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
                     };
                     var growthTagText = new TextBlock
                     {
-                        FontSize = 10.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        FontSize = 10, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                         IsTextScaleFactorEnabled = false
                     };
+                    var birthAmberBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 245, 158, 11));
                     var growthTagBorder = new Border
                     {
-                        CornerRadius = new CornerRadius(9), Padding = new Thickness(7, 2, 7, 2),
+                        CornerRadius = new CornerRadius(9), Padding = new Thickness(6, 2, 6, 2),
                         Child = growthTagText
                     };
-                    var breedEventText = new TextBlock
+                    var growthTagBtn = new Button
                     {
-                        Foreground = subInkBrush, FontSize = 11, Margin = new Thickness(0, 0, 0, 6),
-                        HorizontalAlignment = HorizontalAlignment.Right, IsTextScaleFactorEnabled = false,
-                        Visibility = Visibility.Collapsed
+                        Content = growthTagBorder, Padding = new Thickness(0), MinWidth = 0, MinHeight = 0,
+                        Background = transparentBg, BorderThickness = new Thickness(0),
+                        CornerRadius = new CornerRadius(9), IsHitTestVisible = false
                     };
-                    void SyncBreedCapsule(bool breeding)
+                    growthTagBtn.Resources.SetResource("ButtonBackgroundPointerOver", transparentBg);
+                    growthTagBtn.Resources.SetResource("ButtonBackgroundPressed", transparentBg);
+                    MainWindow.PrewarmKoi3DThumbnailsAsync();
+                    growthTagBtn.Click += (_, __) =>
                     {
-                        btnSingle.Background = breeding ? transparentBg : accentBlue;
-                        btnSingle.Foreground = breeding ? subInkBrush : whiteFg;
-                        btnSingle.Resources["ButtonBackgroundPointerOver"] = breeding ? timeHoverBrush : accentBlue;
-                        btnSingle.Resources["ButtonBackgroundPressed"] = breeding ? timePressedBrush : accentBlue;
-                        btnSingle.Resources["ButtonForegroundPointerOver"] = breeding ? inkBrush : whiteFg;
-                        btnSingle.Resources["ButtonForegroundPressed"] = breeding ? inkBrush : whiteFg;
+                        try
+                        {
+                            var outcome = privacy.ConfirmKoi3DBirth(out string _, out int rareVar);
+                            if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
+                            {
+                                onKoiBirthConfirmed?.Invoke(outcome, rareVar);
+                                PopSoftPill(growthTagBtn);
+                            }
+                        }
+                        catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                    };
 
-                        btnBreed.Background = breeding ? accentBlue : transparentBg;
-                        btnBreed.Foreground = breeding ? whiteFg : subInkBrush;
-                        btnBreed.Resources["ButtonBackgroundPointerOver"] = breeding ? accentBlue : timeHoverBrush;
-                        btnBreed.Resources["ButtonBackgroundPressed"] = breeding ? accentBlue : timePressedBrush;
-                        btnBreed.Resources["ButtonForegroundPointerOver"] = breeding ? whiteFg : inkBrush;
-                        btnBreed.Resources["ButtonForegroundPressed"] = breeding ? whiteFg : inkBrush;
+                    void SyncBreedCapsule(bool breeding, bool animate = false)
+                    {
+                        btnSingle.Label.Foreground = breeding ? subInkBrush : inkBrush;
+                        btnBreed.Label.Foreground = breeding ? inkBrush : subInkBrush;
+                        double lw = btnSingle.Btn.ActualWidth;
+                        double rw = btnBreed.Btn.ActualWidth;
+                        if (lw <= 1 || rw <= 1) return;
+                        if (Math.Abs(lw - rw) > 0.5)
+                        {
+                            double eqW = Math.Ceiling(Math.Max(lw, rw));
+                            if (btnSingle.Btn.MinWidth < eqW) btnSingle.Btn.MinWidth = eqW;
+                            if (btnBreed.Btn.MinWidth < eqW) btnBreed.Btn.MinWidth = eqW;
+                        }
+                        breedThumb.Width = breeding ? rw : lw;
+                        breedThumb.TranslationTransition = animate && animationSettings.AnimationsEnabled ? breedThumbSlide : null;
+                        breedThumb.Translation = new System.Numerics.Vector3(breeding ? (float)(lw + 2.0) : 0f, 0f, 0f);
                     }
+                    btnSingle.Btn.SizeChanged += (_, __) => SyncBreedCapsule(privacy.Koi3DBreedingEnabled, animate: false);
+                    btnBreed.Btn.SizeChanged += (_, __) => SyncBreedCapsule(privacy.Koi3DBreedingEnabled, animate: false);
                     var variantRow = new Grid { Height = 36 };
                     variantRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
                     variantRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -3519,28 +3689,69 @@ namespace OffWorkWidget.WinUI
                         MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 255, 232, 138), Windows.UI.Color.FromArgb(255, 224, 152, 22)),  // 1 招财鎏金
                         MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 218, 224, 232), Windows.UI.Color.FromArgb(255, 36, 44, 56)),    // 2 水墨昭和
                         MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 224, 242, 254), Windows.UI.Color.FromArgb(255, 86, 154, 196)),  // 3 冰瓷青鲤
-                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 243, 226, 255), Windows.UI.Color.FromArgb(255, 162, 92, 206)),  // 4 紫霞琉璃
-                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 212, 170, 74),  Windows.UI.Color.FromArgb(255, 22, 30, 36))     // 5 墨玉龙鲤
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 250, 253, 255), Windows.UI.Color.FromArgb(255, 250, 204, 62)),  // 4 琉璃金鲤
+                        MakeKoiSwatch(Windows.UI.Color.FromArgb(255, 236, 192, 74),  Windows.UI.Color.FromArgb(255, 22, 30, 36))     // 5 墨玉金龙
                     };
                     var variantPillBg = new SolidColorBrush(Windows.UI.Color.FromArgb(220, 255, 255, 255));
                     var variantRings = new Border[6];
                     var variantBtns = new Button[6];
                     var variantLocks = new FontIcon[6];
+                    FrameworkElement BuildKoiPreviewTooltip(int variant, bool unlocked)
+                    {
+                        var thumbImg = new Image
+                        {
+                            Source = MainWindow.CreateKoi3DVariantThumbnail(variant),
+                            Width = 92, Height = 46,
+                            Stretch = Stretch.UniformToFill
+                        };
+                        var pond = new Border
+                        {
+                            Width = 92, Height = 46, CornerRadius = new CornerRadius(9),
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            Child = thumbImg,
+                            Opacity = unlocked ? 1.0 : 0.72
+                        };
+
+                        string name = OffWorkWidget.PrivacyStore.Koi3DVariantName(variant);
+                        var box = new StackPanel { Spacing = 4, Padding = new Thickness(0) };
+                        box.Children.Add(pond);
+                        box.Children.Add(new TextBlock
+                        {
+                            Text = variant >= 4 ? $"{name} · 隐藏款" : name,
+                            FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                            HorizontalAlignment = HorizontalAlignment.Center,
+                            IsTextScaleFactorEnabled = false
+                        });
+                        if (!unlocked)
+                        {
+                            box.Children.Add(new TextBlock
+                            {
+                                Text = "待在繁殖模式孵育解锁",
+                                FontSize = 10.5, Opacity = 0.72,
+                                HorizontalAlignment = HorizontalAlignment.Center,
+                                IsTextScaleFactorEnabled = false
+                            });
+                        }
+                        return box;
+                    }
                     void SyncVariantDots(int selectedVariant)
                     {
                         for (int vi = 0; vi < 6; vi++)
                         {
                             bool unlocked = vi < 4 || privacy.IsKoi3DRareUnlocked(vi);
                             bool active = vi == selectedVariant;
-                            variantBtns[vi].IsEnabled = unlocked;
+                            // Keep button enabled so hovering locked hidden koi still displays its preview tooltip.
+                            variantBtns[vi].IsEnabled = true;
                             variantLocks[vi].Visibility = unlocked ? Visibility.Collapsed : Visibility.Visible;
                             variantRings[vi].Background = active ? variantPillBg : transparentBg;
                             variantRings[vi].BorderBrush = active ? accentBlue : transparentBg;
-                            variantRings[vi].Opacity = !unlocked ? 0.38 : (active ? 1.0 : 0.85);
-                            string name = OffWorkWidget.PrivacyStore.Koi3DVariantName(vi);
-                            ToolTipService.SetToolTip(variantBtns[vi], unlocked
-                                ? (vi >= 4 ? $"{name} · 隐藏款" : name)
-                                : $"{name} · 繁殖概率解锁");
+                            variantRings[vi].Opacity = !unlocked ? 0.42 : (active ? 1.0 : 0.85);
+                            ToolTipService.SetToolTip(variantBtns[vi], new ToolTip
+                            {
+                                Content = BuildKoiPreviewTooltip(vi, unlocked),
+                                CornerRadius = new CornerRadius(12),
+                                Padding = new Thickness(8, 7, 8, 7)
+                            });
                         }
                     }
                     for (int vi = 0; vi < 6; vi++)
@@ -3581,11 +3792,12 @@ namespace OffWorkWidget.WinUI
                             Background = transparentBg, BorderThickness = new Thickness(0),
                             CornerRadius = new CornerRadius(7)
                         };
-                        dotBtn.Resources["ButtonBackgroundPointerOver"] = transparentBg;
-                        dotBtn.Resources["ButtonBackgroundPressed"] = transparentBg;
+                        dotBtn.Resources.SetResource("ButtonBackgroundPointerOver", transparentBg);
+                        dotBtn.Resources.SetResource("ButtonBackgroundPressed", transparentBg);
                         variantBtns[vi] = dotBtn;
                         dotBtn.Click += (_, __) =>
                         {
+                            if (capturedVariant >= 4 && !privacy.IsKoi3DRareUnlocked(capturedVariant)) return;
                             PopSpringElement(dotBtn);
                             try { privacy.SetKoi3DSingleVariant(capturedVariant); SyncVariantDots(capturedVariant); syncKoiGrowthRow?.Invoke(); }
                             catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
@@ -3607,21 +3819,501 @@ namespace OffWorkWidget.WinUI
                     Grid.SetColumn(variantCapsule, 1);
                     variantRow.Children.Add(variantCapsule);
 
-                    syncKoiGrowthRow = () =>
+                    var dangerRedFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 220, 38, 38));
+                    var dangerRedBg = new SolidColorBrush(Windows.UI.Color.FromArgb(20, 220, 38, 38));
+                    var dangerRedHover = new SolidColorBrush(Windows.UI.Color.FromArgb(42, 220, 38, 38));
+                    var softBlueBg = new SolidColorBrush(Windows.UI.Color.FromArgb(22, 10, 132, 255));
+                    var softBlueHover = new SolidColorBrush(Windows.UI.Color.FromArgb(42, 10, 132, 255));
+
+
+                    TextBox MakeKoiNameBox(string initialText, string placeholder, Brush bg, double height, double fontSize)
+                    {
+                        var box = new TextBox
+                        {
+                            Text = initialText, MaxLength = 8, PlaceholderText = placeholder,
+                            FontSize = fontSize, FontFamily = AppTypography.Ui,
+                            Padding = new Thickness(9, 4, 9, 4), MinWidth = 0, MinHeight = height, Height = height,
+                            CornerRadius = new CornerRadius(9), BorderThickness = new Thickness(0),
+                            Background = bg, Foreground = inkBrush,
+                            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
+                            IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
+                        };
+                        box.Resources.SetResource("TextControlBackground", bg);
+                        box.Resources.SetResource("TextControlBackgroundPointerOver", bg);
+                        box.Resources.SetResource("TextControlBackgroundFocused", bg);
+                        box.Resources.SetResource("TextControlBorderBrush", transparentBg);
+                        box.Resources.SetResource("TextControlBorderBrushPointerOver", transparentBg);
+                        box.Resources.SetResource("TextControlBorderBrushFocused", accentBlue);
+                        box.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+                        box.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(1.2));
+                        box.Resources.SetResource("TextControlForeground", inkBrush);
+                        box.Resources.SetResource("TextControlForegroundPointerOver", inkBrush);
+                        box.Resources.SetResource("TextControlForegroundFocused", inkBrush);
+                        box.Loaded += (_, __) => HideTextBoxClearButton(box);
+                        return box;
+                    }
+
+                    var pondInlineContainer = new StackPanel { Spacing = 0, Padding = new Thickness(0, 2, 0, 6) };
+                    var pondInlineReveal = CreateKoiRowReveal(pondInlineContainer, initialShow: false);
+                    bool pondInlineExpanded = false;
+                    Action? refreshPondInlineContent = null;
+                    Action? closePondInline = null;
+
+                    Button MakeKoiNameAction(string label, bool primary)
+                    {
+                        var foreground = primary ? whiteFg : inkBrush;
+                        var button = new Button
+                        {
+                            Content = new TextBlock
+                            {
+                                Text = label, FontFamily = AppTypography.Ui, FontSize = 11.5,
+                                Foreground = foreground, IsTextScaleFactorEnabled = false,
+                                VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap
+                            },
+                            Width = 44, Height = 28, MinWidth = 44, MinHeight = 0,
+                            Padding = new Thickness(4, 0, 4, 0), CornerRadius = new CornerRadius(7),
+                            BorderThickness = new Thickness(0), Background = primary ? accentBlue : inputBackgroundBrush,
+                            Foreground = foreground, UseSystemFocusVisuals = false,
+                            HorizontalContentAlignment = HorizontalAlignment.Center,
+                            VerticalContentAlignment = VerticalAlignment.Center
+                        };
+                        button.Resources.SetResource("ButtonBackgroundPointerOver", primary ? updateBtnHoverBrush : timeHoverBrush);
+                        button.Resources.SetResource("ButtonBackgroundPressed", primary ? updateBtnPressedBrush : timePressedBrush);
+                        button.Resources.SetResource("ButtonForegroundPointerOver", foreground);
+                        button.Resources.SetResource("ButtonForegroundPressed", foreground);
+                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, label + "锦鲤名字");
+                        return button;
+                    }
+
+                    FrameworkElement BuildKoiPondInlinePanel()
+                    {
+                        bool isDark = root.ActualTheme == ElementTheme.Dark;
+                        var cardSolidBg = new SolidColorBrush(isDark ? Windows.UI.Color.FromArgb(255, 48, 48, 54) : Windows.UI.Color.FromArgb(255, 240, 242, 246));
+                        var inputSolidBg = new SolidColorBrush(isDark ? Windows.UI.Color.FromArgb(255, 34, 34, 38) : Windows.UI.Color.FromArgb(255, 255, 255, 255));
+
+                        if (!privacy.Koi3DBreedingEnabled)
+                        {
+                            int curV = privacy.Koi3DSingleVariant;
+                            string variantTitle = OffWorkWidget.PrivacyStore.Koi3DVariantName(curV);
+                            string savedName = (privacy.Koi3DSingleName ?? "").Trim();
+                            var rootBox = new StackPanel { Spacing = 8 };
+                            var cardWrap = new Border
+                            {
+                                CornerRadius = new CornerRadius(11),
+                                Padding = new Thickness(10, 9, 10, 9),
+                                Background = cardSolidBg,
+                                Child = rootBox
+                            };
+
+                            var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 9, VerticalAlignment = VerticalAlignment.Center };
+                            header.Children.Add(new Border
+                            {
+                                Width = 46, Height = 28, CornerRadius = new CornerRadius(7),
+                                Child = new Image { Source = MainWindow.CreateKoi3DVariantThumbnail(curV), Width = 46, Height = 28, Stretch = Stretch.UniformToFill }
+                            });
+                            var meta = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
+                            var titleTb = new TextBlock
+                            {
+                                FontFamily = AppTypography.Ui, FontSize = 12.5, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                                Foreground = inkBrush, TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1,
+                                IsTextScaleFactorEnabled = false
+                            };
+                            var subTb = new TextBlock
+                            {
+                                FontFamily = AppTypography.Ui, FontSize = 10.5, Foreground = subInkBrush,
+                                IsTextScaleFactorEnabled = false
+                            };
+                            meta.Children.Add(titleTb);
+                            meta.Children.Add(subTb);
+                            header.Children.Add(meta);
+                            rootBox.Children.Add(header);
+
+                            var viewRow = new Grid { ColumnSpacing = 6, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) } };
+                            viewRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                            viewRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                            var renameBtn = new Button
+                            {
+                                Content = "修改名字", FontFamily = AppTypography.Ui, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                                Height = 28, MinHeight = 0, MinWidth = 0, Padding = new Thickness(10, 0, 10, 0),
+                                CornerRadius = new CornerRadius(8), Background = inputSolidBg, Foreground = inkBrush,
+                                BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch, UseSystemFocusVisuals = false
+                            };
+                            renameBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                            renameBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                            var clearBtn = new Button
+                            {
+                                Content = "恢复默认", FontFamily = AppTypography.Ui, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                                Height = 28, MinHeight = 0, MinWidth = 0, Padding = new Thickness(9, 0, 9, 0),
+                                CornerRadius = new CornerRadius(8), Background = transparentBg, Foreground = subInkBrush,
+                                BorderThickness = new Thickness(0), UseSystemFocusVisuals = false
+                            };
+                            clearBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                            clearBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                            Grid.SetColumn(renameBtn, 0); viewRow.Children.Add(renameBtn);
+                            Grid.SetColumn(clearBtn, 1); viewRow.Children.Add(clearBtn);
+
+                            var editRow = new Grid { ColumnSpacing = 6, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) } };
+                            editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                            editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                            editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                            var tb = MakeKoiNameBox(savedName, "输入名字，最多 8 字", inputSolidBg, 28, 11.5);
+                            tb.FontFamily = AppTypography.Ui;
+                            var cancelBtn = MakeKoiNameAction("取消", primary: false);
+                            var saveBtn = MakeKoiNameAction("保存", primary: true);
+                            Grid.SetColumn(tb, 0); editRow.Children.Add(tb);
+                            Grid.SetColumn(cancelBtn, 1); editRow.Children.Add(cancelBtn);
+                            Grid.SetColumn(saveBtn, 2); editRow.Children.Add(saveBtn);
+
+                            var modeHost = new Grid();
+                            modeHost.Children.Add(viewRow);
+                            modeHost.Children.Add(editRow);
+                            rootBox.Children.Add(modeHost);
+
+                            void SetEditMode(bool editing, bool focusInput)
+                            {
+                                savedName = (privacy.Koi3DSingleName ?? "").Trim();
+                                bool hasName = !string.IsNullOrEmpty(savedName);
+                                titleTb.Text = hasName ? savedName : "给我的锦鲤起名";
+                                subTb.Text = editing ? $"{variantTitle} · 最多 8 字" : variantTitle;
+                                viewRow.Visibility = editing ? Visibility.Collapsed : Visibility.Visible;
+                                viewRow.Opacity = editing ? 0 : 1;
+                                editRow.Visibility = editing ? Visibility.Visible : Visibility.Collapsed;
+                                editRow.Opacity = editing ? 1 : 0;
+                                if (editing && focusInput)
+                                {
+                                    tb.Text = savedName;
+                                    DispatcherQueue.TryEnqueue(() => { if (!windowClosed && editRow.Visibility == Visibility.Visible) { tb.Focus(FocusState.Programmatic); tb.SelectAll(); } });
+                                }
+                            }
+                            void CommitSingleName()
+                            {
+                                try
+                                {
+                                    privacy.SetKoi3DSingleName(tb.Text);
+                                    syncKoiGrowthRow?.Invoke();
+                                    savedName = (privacy.Koi3DSingleName ?? "").Trim();
+                                    SetEditMode(editing: string.IsNullOrEmpty(savedName), focusInput: false);
+                                }
+                                catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                            }
+                            void CancelSingleName()
+                            {
+                                tb.Text = savedName;
+                                SetEditMode(editing: false, focusInput: false);
+                                if (string.IsNullOrEmpty(savedName)) closePondInline?.Invoke();
+                            }
+                            tb.KeyDown += (_, ke) =>
+                            {
+                                if (ke.Key == Windows.System.VirtualKey.Enter) { ke.Handled = true; CommitSingleName(); }
+                                else if (ke.Key == Windows.System.VirtualKey.Escape)
+                                {
+                                    ke.Handled = true;
+                                    CancelSingleName();
+                                }
+                            };
+                            saveBtn.Click += (_, __) => CommitSingleName();
+                            cancelBtn.Click += (_, __) => CancelSingleName();
+                            renameBtn.Click += (_, __) => SetEditMode(editing: true, focusInput: true);
+                            clearBtn.Click += (_, __) =>
+                            {
+                                try { privacy.SetKoi3DSingleName(""); syncKoiGrowthRow?.Invoke(); SetEditMode(editing: true, focusInput: true); }
+                                catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                            };
+
+                            SetEditMode(editing: string.IsNullOrEmpty(savedName), focusInput: false);
+                            return cardWrap;
+                        }
+
+                        var cardsStack = new StackPanel { Spacing = 6 };
+                        var fishList = privacy.GetKoi3DBreedingFishList();
+                        bool canRemove = OffWorkWidget.PrivacyStore.Koi3DAdminUnlockAllRare && fishList.Length > OffWorkWidget.PrivacyStore.Koi3DBreedingMinFish;
+                        foreach (var fish in fishList)
+                        {
+                            int capturedIdx = fish.Index;
+                            string curFishName = (fish.CustomName ?? "").Trim();
+                            var cardStack = new StackPanel { Spacing = 0 };
+                            var card = new Border
+                            {
+                                CornerRadius = new CornerRadius(11),
+                                Padding = new Thickness(8, 7, 8, 7),
+                                Background = cardSolidBg,
+                                Child = cardStack
+                            };
+
+                            var row = new Grid { ColumnSpacing = 8 };
+                            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                            var thumb = new Border
+                            {
+                                Width = 44, Height = 26, CornerRadius = new CornerRadius(6),
+                                VerticalAlignment = VerticalAlignment.Center,
+                                Child = new Image
+                                {
+                                    Source = MainWindow.CreateKoi3DVariantThumbnail(fish.Variant),
+                                    Width = 44, Height = 26, Stretch = Stretch.UniformToFill
+                                }
+                            };
+                            Grid.SetColumn(thumb, 0);
+                            row.Children.Add(thumb);
+
+                            var textCol = new StackPanel { Spacing = 1, VerticalAlignment = VerticalAlignment.Center };
+                            var titleName = new TextBlock
+                            {
+                                FontFamily = AppTypography.Ui, FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                                Foreground = inkBrush, IsTextScaleFactorEnabled = false,
+                                TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1
+                            };
+                            var titleMeta = new TextBlock
+                            {
+                                FontFamily = AppTypography.Ui, FontSize = 10,
+                                Foreground = subInkBrush, IsTextScaleFactorEnabled = false,
+                                TextTrimming = TextTrimming.CharacterEllipsis, MaxLines = 1
+                            };
+                            void SyncFishTexts()
+                            {
+                                bool named = !string.IsNullOrEmpty(curFishName);
+                                titleName.Text = named ? curFishName : $"#{fish.Index + 1} {fish.VariantName}";
+                                titleMeta.Text = named
+                                    ? $"{fish.VariantName} · {fish.Days}/{fish.AdultDays}天"
+                                    : $"{fish.Days}/{fish.AdultDays}天 · {fish.Scale:0.00}×";
+                            }
+                            SyncFishTexts();
+                            textCol.Children.Add(titleName);
+                            textCol.Children.Add(titleMeta);
+                            Grid.SetColumn(textCol, 1);
+                            row.Children.Add(textCol);
+
+                            var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+                            var editIconBtn = new Button
+                            {
+                                Content = new FontIcon
+                                {
+                                    Glyph = "\uE70F", FontSize = 11, Foreground = subInkBrush,
+                                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                                    IsTextScaleFactorEnabled = false
+                                },
+                                Width = 24, Height = 24, MinWidth = 0, MinHeight = 0, Padding = new Thickness(0),
+                                CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
+                                Background = inputSolidBg, UseSystemFocusVisuals = false
+                            };
+                            editIconBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                            editIconBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                            ToolTipService.SetToolTip(editIconBtn, "改名");
+                            actions.Children.Add(editIconBtn);
+
+                            var pingContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+                            pingContent.Children.Add(new FontIcon
+                            {
+                                Glyph = "\uE81D", FontSize = 10, Foreground = accentBlue,
+                                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                            });
+                            pingContent.Children.Add(new TextBlock
+                            {
+                                Text = "定位", FontFamily = AppTypography.Ui, FontSize = 10.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                                Foreground = accentBlue, VerticalAlignment = VerticalAlignment.Center,
+                                IsTextScaleFactorEnabled = false
+                            });
+                            var pingBtn = new Button
+                            {
+                                Content = pingContent, Padding = new Thickness(7, 0, 7, 0),
+                                Height = 24, MinHeight = 0, MinWidth = 0,
+                                CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
+                                Background = softBlueBg, UseSystemFocusVisuals = false
+                            };
+                            pingBtn.Resources.SetResource("ButtonBackgroundPointerOver", softBlueHover);
+                            pingBtn.Resources.SetResource("ButtonBackgroundPressed", softBlueHover);
+                            pingBtn.Click += (_, __) => { onPingKoiFish?.Invoke(capturedIdx); PopSoftPill(pingBtn); };
+                            actions.Children.Add(pingBtn);
+
+                            if (canRemove)
+                            {
+                                var delBtn = new Button
+                                {
+                                    Content = "淘汰", FontFamily = AppTypography.Ui, FontSize = 10, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                                    Padding = new Thickness(6, 0, 6, 0), Height = 24, MinHeight = 0, MinWidth = 0,
+                                    CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
+                                    Background = dangerRedBg, Foreground = dangerRedFg, UseSystemFocusVisuals = false
+                                };
+                                delBtn.Resources.SetResource("ButtonBackgroundPointerOver", dangerRedHover);
+                                delBtn.Resources.SetResource("ButtonBackgroundPressed", dangerRedHover);
+                                delBtn.Click += (_, __) =>
+                                {
+                                    try
+                                    {
+                                        if (privacy.AdminRemoveKoi3DFish(capturedIdx, out string msg))
+                                        {
+                                            syncKoiGrowthRow?.Invoke();
+                                            refreshPondInlineContent?.Invoke();
+                                        }
+                                        else if (!string.IsNullOrEmpty(msg))
+                                            SetNotice(msg);
+                                    }
+                                    catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                                };
+                                actions.Children.Add(delBtn);
+                            }
+                            Grid.SetColumn(actions, 2);
+                            row.Children.Add(actions);
+                            cardStack.Children.Add(row);
+
+                            var renameBar = new Grid { ColumnSpacing = 5, Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed, Opacity = 0, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) } };
+                            renameBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                            renameBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                            renameBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                            var nameBox = MakeKoiNameBox(curFishName, "输入名字，最多 8 字", inputSolidBg, 28, 11.5);
+                            var cancelNameBtn = MakeKoiNameAction("取消", primary: false);
+                            var saveNameBtn = MakeKoiNameAction("保存", primary: true);
+                            Grid.SetColumn(nameBox, 0); renameBar.Children.Add(nameBox);
+                            Grid.SetColumn(cancelNameBtn, 1); renameBar.Children.Add(cancelNameBtn);
+                            Grid.SetColumn(saveNameBtn, 2); renameBar.Children.Add(saveNameBtn);
+                            cardStack.Children.Add(renameBar);
+
+                            void SetCardEditing(bool ed)
+                            {
+                                renameBar.Visibility = ed ? Visibility.Visible : Visibility.Collapsed;
+                                renameBar.Opacity = ed ? 1 : 0;
+                                if (ed)
+                                {
+                                    nameBox.Text = curFishName;
+                                    DispatcherQueue.TryEnqueue(() => { if (!windowClosed && renameBar.Visibility == Visibility.Visible) { nameBox.Focus(FocusState.Programmatic); nameBox.SelectAll(); } });
+                                }
+                            }
+                            void CancelName()
+                            {
+                                nameBox.Text = curFishName;
+                                SetCardEditing(false);
+                            }
+                            void SaveName()
+                            {
+                                try
+                                {
+                                    if (privacy.SetKoi3DBreedingFishName(capturedIdx, nameBox.Text))
+                                        syncKoiGrowthRow?.Invoke();
+                                    curFishName = (nameBox.Text ?? "").Trim();
+                                    if (curFishName.Length > 8) curFishName = curFishName.Substring(0, 8);
+                                    SyncFishTexts();
+                                    SetCardEditing(false);
+                                }
+                                catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                            }
+                            editIconBtn.Click += (_, __) => SetCardEditing(renameBar.Visibility != Visibility.Visible);
+                            saveNameBtn.Click += (_, __) => SaveName();
+                            cancelNameBtn.Click += (_, __) => CancelName();
+                            nameBox.KeyDown += (_, ke) =>
+                            {
+                                if (ke.Key == Windows.System.VirtualKey.Enter) { ke.Handled = true; SaveName(); }
+                                else if (ke.Key == Windows.System.VirtualKey.Escape) { ke.Handled = true; CancelName(); }
+                            };
+                            cardsStack.Children.Add(card);
+                        }
+                        return cardsStack;
+                    }
+
+                    refreshPondInlineContent = () =>
+                    {
+                        pondInlineContainer.Children.Clear();
+                        if (pondInlineExpanded)
+                            pondInlineContainer.Children.Add(BuildKoiPondInlinePanel());
+                    };
+
+                    var variantReveal = CreateKoiRowReveal(variantRow, !privacy.Koi3DBreedingEnabled);
+
+                    var pondEntryTitle = new TextBlock
+                    {
+                        FontSize = 12, Foreground = subInkBrush,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    };
+                    var pondEntryValue = new TextBlock
+                    {
+                        FontSize = 12, VerticalAlignment = VerticalAlignment.Center,
+                        TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 136,
+                        IsTextScaleFactorEnabled = false
+                    };
+                    var pondEntryChevron = CreateChevron(0);
+                    pondEntryChevron.Width = pondEntryChevron.Height = 12;
+                    pondEntryChevron.Opacity = 0.65;
+                    pondEntryChevron.RenderTransformOrigin = new Windows.Foundation.Point(0.5, 0.5);
+                    var animatePondChevron = CreateChevronAnimation(pondEntryChevron);
+                    var pondEntryRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+                    pondEntryRight.Children.Add(pondEntryValue);
+                    pondEntryRight.Children.Add(pondEntryChevron);
+                    var pondEntryGrid = new Grid { ColumnSpacing = 8 };
+                    pondEntryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                    pondEntryGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    pondEntryGrid.Children.Add(pondEntryTitle);
+                    Grid.SetColumn(pondEntryRight, 1); pondEntryGrid.Children.Add(pondEntryRight);
+                    var pondEntryBtn = new Button
+                    {
+                        Content = pondEntryGrid, Height = 34, MinHeight = 0, MinWidth = 0,
+                        Padding = new Thickness(0),
+                        CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0),
+                        Background = transparentBg, HorizontalAlignment = HorizontalAlignment.Stretch,
+                        HorizontalContentAlignment = HorizontalAlignment.Stretch, UseSystemFocusVisuals = false
+                    };
+                    pondEntryBtn.Resources.SetResource("ButtonBackgroundPointerOver", transparentBg);
+                    pondEntryBtn.Resources.SetResource("ButtonBackgroundPressed", transparentBg);
+                    pondEntryBtn.Resources.SetResource("ButtonBorderBrushPointerOver", transparentBg);
+                    pondEntryBtn.Resources.SetResource("ButtonBorderBrushPressed", transparentBg);
+                    void SetPondInlineExpanded(bool open, bool animate)
+                    {
+                        pondInlineExpanded = open;
+                        animatePondChevron(open, animate);
+                        if (open)
+                        {
+                            pondInlineContainer.Children.Clear();
+                            pondInlineContainer.Children.Add(BuildKoiPondInlinePanel());
+                        }
+                        pondInlineReveal.SetShown(open, animate);
+                    }
+                    pondEntryBtn.Click += (_, __) => SetPondInlineExpanded(!pondInlineExpanded, animate: true);
+                    closePondInline = () => SetPondInlineExpanded(false, animate: true);
+
+                    Grid? adminKoiRow = null;
+                    void SyncKoiGrowthRowCore(bool animateMode)
                     {
                         bool breeding = privacy.Koi3DBreedingEnabled;
-                        SyncBreedCapsule(breeding);
-                        variantRow.Visibility = breeding ? Visibility.Collapsed : Visibility.Visible;
+                        SyncBreedCapsule(breeding, animate: animateMode);
+                        variantReveal.SetShown(!breeding, animateMode);
+                        setKoiCountReveal?.Invoke(!breeding, animateMode);
+                        if (adminKoiRow != null) adminKoiRow.Visibility = breeding ? Visibility.Visible : Visibility.Collapsed;
+                        string customSingleName = (privacy.Koi3DSingleName ?? "").Trim();
+                        pondEntryTitle.Text = breeding ? "我的鱼池" : "锦鲤名字";
+                        if (breeding)
+                        {
+                            var bSum = privacy.GetKoi3DBreedingSummary();
+                            pondEntryValue.Text = $"{bSum.FishCount} 条锦鲤 · 管理";
+                            pondEntryValue.Foreground = inkBrush;
+                        }
+                        else
+                        {
+                            bool hasName = !string.IsNullOrEmpty(customSingleName);
+                            pondEntryValue.Text = hasName ? customSingleName : "去起名";
+                            pondEntryValue.Foreground = hasName ? inkBrush : accentBlue;
+                        }
                         if (breeding)
                         {
                             var summary = privacy.GetKoi3DBreedingSummary();
-                            growthValueText.Text = $"{summary.FishCount}条 · 产崽{summary.CycleFeedDays}/{summary.CycleTargetDays} · {summary.PrimaryScale:0.00}×";
-                            growthTagText.Text = summary.FedToday ? "今日已喂" : "点鱼喂食";
-                            growthTagBorder.Background = summary.FedToday ? accentBlue : timeHoverBrush;
-                            growthTagText.Foreground = summary.FedToday ? whiteFg : subInkBrush;
-                            breedEventText.Text = summary.LastEvent;
-                            breedEventText.Visibility = string.IsNullOrEmpty(summary.LastEvent) ? Visibility.Collapsed : Visibility.Visible;
-                            ToolTipService.SetToolTip(growthRow, string.IsNullOrEmpty(summary.DetailTooltip) ? null : summary.DetailTooltip);
+                            growthValueText.Text = $"{summary.FishCount}条 · 产崽{summary.CycleFeedDays}/{summary.CycleTargetDays}";
+                            if (summary.PendingBirth)
+                            {
+                                growthTagText.Text = summary.FishCount >= OffWorkWidget.PrivacyStore.Koi3DBreedingMaxFish ? "锦鲤献瑞" : "点我接生";
+                                growthTagBorder.Background = birthAmberBrush;
+                                growthTagText.Foreground = whiteFg;
+                                growthTagBtn.IsHitTestVisible = true;
+                                ToolTipService.SetToolTip(growthTagBtn, summary.FishCount >= OffWorkWidget.PrivacyStore.Koi3DBreedingMaxFish ? "点击揭晓惊喜" : "点击接生小鱼");
+                            }
+                            else
+                            {
+                                growthTagText.Text = summary.FedToday ? "今日已喂" : "点鱼喂食";
+                                growthTagBorder.Background = summary.FedToday ? accentBlue : timeHoverBrush;
+                                growthTagText.Foreground = summary.FedToday ? whiteFg : subInkBrush;
+                                growthTagBtn.IsHitTestVisible = false;
+                                ToolTipService.SetToolTip(growthTagBtn, null);
+                            }
+
                         }
                         else
                         {
@@ -3629,41 +4321,124 @@ namespace OffWorkWidget.WinUI
                             double scale = privacy.Koi3DGrowthScale;
                             int v = privacy.Koi3DSingleVariant;
                             string stage = OffWorkWidget.PrivacyStore.Koi3DSingleStageName(days);
-                            string vName = OffWorkWidget.PrivacyStore.Koi3DVariantName(v);
                             SyncVariantDots(v);
                             bool highlighted = days >= OffWorkWidget.PrivacyStore.Koi3DMaxGrowthDays || privacy.Koi3DFedToday;
                             growthValueText.Text = $"{stage} · {days}/30 · {scale:0.00}×";
                             growthTagText.Text = days >= OffWorkWidget.PrivacyStore.Koi3DMaxGrowthDays ? "已满级" : privacy.Koi3DFedToday ? "今日已喂" : "点鱼喂食";
                             growthTagBorder.Background = highlighted ? accentBlue : timeHoverBrush;
                             growthTagText.Foreground = highlighted ? whiteFg : subInkBrush;
-                            breedEventText.Visibility = Visibility.Collapsed;
-                            ToolTipService.SetToolTip(growthRow, $"{vName} · {stage} · {days}/30天 ({scale:0.00}×)");
+                            growthTagBtn.IsHitTestVisible = false;
+                            ToolTipService.SetToolTip(growthTagBtn, null);
+
                         }
-                    };
-                    syncKoiGrowthRow();
-                    btnSingle.Click += (_, __) =>
+                    }
+                    syncKoiGrowthRow = () => SyncKoiGrowthRowCore(animateMode: false);
+                    SyncKoiGrowthRowCore(animateMode: false);
+                    btnSingle.Btn.Click += (_, __) =>
                     {
-                        PopSpringElement(btnSingle);
-                        try { privacy.SetKoi3DBreedingEnabled(false); displayedEffect = -1; RefreshParameters(effect); }
+                        if (!privacy.Koi3DBreedingEnabled) return;
+                        try
+                        {
+                            privacy.SetKoi3DBreedingEnabled(false);
+                            SyncKoiGrowthRowCore(animateMode: true);
+                            if (pondInlineExpanded) SetPondInlineExpanded(true, animate: true);
+                        }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
-                    btnBreed.Click += (_, __) =>
+                    btnBreed.Btn.Click += (_, __) =>
                     {
-                        PopSpringElement(btnBreed);
-                        try { privacy.SetKoi3DBreedingEnabled(true); displayedEffect = -1; RefreshParameters(effect); }
+                        if (privacy.Koi3DBreedingEnabled) return;
+                        try
+                        {
+                            privacy.SetKoi3DBreedingEnabled(true);
+                            SyncKoiGrowthRowCore(animateMode: true);
+                            if (pondInlineExpanded) SetPondInlineExpanded(true, animate: true);
+                        }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
                     growthInfo.Children.Add(growthValueText);
-                    growthInfo.Children.Add(growthTagBorder);
+                    growthInfo.Children.Add(growthTagBtn);
                     Grid.SetColumn(growthInfo, 1);
                     growthRow.Children.Add(growthInfo);
-                    paramStack.Children.Add(variantRow);
+                    if (OffWorkWidget.PrivacyStore.Koi3DAdminUnlockAllRare)
+                    {
+                        adminKoiRow = new Grid { Height = 34 };
+                        adminKoiRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(60) });
+                        adminKoiRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        adminKoiRow.Children.Add(new TextBlock
+                        {
+                            Text = "管理测试", Foreground = subInkBrush, FontSize = 12,
+                            VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                        });
+                        var adminBtns = new StackPanel
+                        {
+                            Orientation = Orientation.Horizontal, Spacing = 5,
+                            HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center
+                        };
+                        Button MakeAdminPill(string text)
+                        {
+                            var b = new Button
+                            {
+                                Content = text, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                                Padding = new Thickness(8, 3, 8, 3), MinHeight = 24, MinWidth = 0,
+                                CornerRadius = new CornerRadius(7), BorderThickness = new Thickness(0),
+                                Background = timeHoverBrush, Foreground = inkBrush
+                            };
+                            b.Resources.SetResource("ButtonBackgroundPointerOver", timePressedBrush);
+                            b.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                            return b;
+                        }
+                        var btnBirthNow = MakeAdminPill("立即接生");
+                        btnBirthNow.Click += (_, __) =>
+                        {
+                            try
+                            {
+                                var outcome = privacy.AdminForceKoi3DBirth(forceRare: false, out string _, out int rareVar);
+                                if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
+                                {
+                                    onKoiBirthConfirmed?.Invoke(outcome, rareVar);
+                                    PopSoftPill(btnBirthNow);
+                                }
+                            }
+                            catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                        };
+                        var btnRareNow = MakeAdminPill("稀有动画");
+                        btnRareNow.Click += (_, __) =>
+                        {
+                            try
+                            {
+                                var outcome = privacy.AdminForceKoi3DBirth(forceRare: true, out string _, out int rareVar);
+                                if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
+                                {
+                                    onKoiBirthConfirmed?.Invoke(outcome, rareVar);
+                                    PopSoftPill(btnRareNow);
+                                }
+                            }
+                            catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                        };
+                        var btnKillFish = MakeAdminPill("鱼池淘汰");
+                        btnKillFish.Click += (_, __) => SetPondInlineExpanded(true, animate: true);
+                        adminBtns.Children.Add(btnBirthNow);
+                        adminBtns.Children.Add(btnRareNow);
+                        adminBtns.Children.Add(btnKillFish);
+                        Grid.SetColumn(adminBtns, 1);
+                        adminKoiRow.Children.Add(adminBtns);
+                    }
+                    paramStack.Children.Add(variantReveal.Host);
                     paramStack.Children.Add(growthRow);
-                    paramStack.Children.Add(breedEventText);
+                    paramStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+                    paramStack.Children.Add(pondEntryBtn);
+                    paramStack.Children.Add(pondInlineReveal.Host);
+                    if (adminKoiRow != null)
+                    {
+                        adminKoiRow.Visibility = privacy.Koi3DBreedingEnabled ? Visibility.Visible : Visibility.Collapsed;
+                        paramStack.Children.Add(adminKoiRow);
+                    }
+
                 }
                 if (effect is not (9 or 23))
                     AddSlider("大小", .5, 1.8, .1, value.Size, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Size = n });
-                AddSlider("透明度", 20, 100, 1, value.Opacity, v => v.ToString("0", CultureInfo.InvariantCulture) + "%", (p, n) => p with { Opacity = (int)n });
+                AddSlider(effect == 23 ? "水体浓度" : "透明度", effect == 23 ? 0 : 20, 100, 1, Math.Clamp(value.Opacity, effect == 23 ? 0 : 20, 100), v => v.ToString("0", CultureInfo.InvariantCulture) + "%", (p, n) => p with { Opacity = (int)n });
                 if (effect is not (1 or 2 or 9 or 11 or 12 or 13 or 16 or 17 or 19 or 20 or 22 or 23 or 25 or 26))
                 {
                     AddSlider("风力", -1.5, 1.5, .1, value.Wind,
@@ -3683,31 +4458,111 @@ namespace OffWorkWidget.WinUI
                 };
                 var paramCard = new Border
                 {
-                    CornerRadius = new CornerRadius(12),
-                    Background = inputBackgroundBrush,
-                    Padding = new Thickness(12, 4, 12, 4),
+                    CornerRadius = new CornerRadius(8),
+                    Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                    Padding = new Thickness(0, 2, 0, 2),
                     Child = paramStack
                 };
                 parameterPanel.Children.Add(paramCard);
             }
-                        int selectedIndex = Math.Max(0, Array.FindIndex(effects, e => e.Id == privacy.SelectedEffect));
-            var action = new Button { Height = 24, MinWidth = 0, Padding = new Thickness(10, 0, 10, 0), CornerRadius = new CornerRadius(12),
-                BorderThickness = new Thickness(0), Background = inputBackgroundBrush, Foreground = accentBlue, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, VerticalAlignment = VerticalAlignment.Center };
-            action.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            action.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            int selectedIndex = Math.Max(0, Array.FindIndex(effects, e => e.Id == privacy.SelectedEffect));
+            var statusGreenBg = new SolidColorBrush(Windows.UI.Color.FromArgb(36, 34, 197, 94));
+            var statusGreenFg = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 138, 68));
+            var statusBlueBg = new SolidColorBrush(Windows.UI.Color.FromArgb(32, 10, 132, 255));
+            var unlockWhiteFg = new SolidColorBrush(Microsoft.UI.Colors.White);
+            var statusPill = new Border
+            {
+                CornerRadius = new CornerRadius(11),
+                Padding = new Thickness(9, 3, 9, 3),
+                VerticalAlignment = VerticalAlignment.Center,
+                Child = activeLabel
+            };
 
-            var summaryRight = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
-            activeLabel.VerticalAlignment = VerticalAlignment.Center;
-            summaryRight.Children.Add(activeLabel);
-            summaryRight.Children.Add(action);
+            var action = new Button
+            {
+                Height = 36, MinWidth = 0, Padding = new Thickness(12, 0, 12, 0),
+                CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(0),
+                FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            action.Resources.SetResource("ButtonForegroundDisabled", subInkBrush);
+            action.Resources.SetResource("ButtonBackgroundDisabled", timeHoverBrush);
+            // Keep template resources stable while the live button changes state.
+            // Replacing resource entries during rapid previews invalidates WinUI's
+            // active resource lookups; update the existing brushes instead.
+            var unlockHoverBrush = new SolidColorBrush();
+            var unlockPressedBrush = new SolidColorBrush();
+            var unlockForegroundBrush = new SolidColorBrush();
+            action.Resources.SetResource("ButtonBackgroundPointerOver", unlockHoverBrush);
+            action.Resources.SetResource("ButtonBackgroundPressed", unlockPressedBrush);
+            action.Resources.SetResource("ButtonForegroundPointerOver", unlockForegroundBrush);
+            action.Resources.SetResource("ButtonForegroundPressed", unlockForegroundBrush);
 
-            balance.VerticalAlignment = VerticalAlignment.Center;
-            var summary = new Grid { ColumnSpacing = 8, MinHeight = 24 };
-            summary.ColumnDefinitions.Add(new ColumnDefinition());
-            summary.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            summary.Children.Add(balance);
-            Grid.SetColumn(summaryRight, 1); summary.Children.Add(summaryRight);
-            details.Children.Add(summary);
+            var unlockInner = new StackPanel { Spacing = 0 };
+            unlockInner.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(0, 6, 0, 8) });
+            unlockInner.Children.Add(action);
+            bool unlockShown = false;
+            var unlockRevealHost = new Border
+            {
+                Child = unlockInner,
+                Visibility = Visibility.Collapsed,
+                Opacity = 0,
+                IsHitTestVisible = false
+            };
+            var unlockClip = new RectangleGeometry();
+            var unlockClock = new Stopwatch();
+            bool unlockAnimating = false;
+            double unlockFromH = 0, unlockTargetH = 0, unlockCurH = 0, unlockFromOp = 0;
+
+            void FinishUnlockReveal()
+            {
+                if (unlockAnimating) { CompositionTarget.Rendering -= AnimateUnlockReveal; unlockAnimating = false; }
+                unlockClock.Stop();
+                unlockRevealHost.Clip = null;
+                unlockRevealHost.Height = double.NaN;
+                unlockRevealHost.Opacity = unlockShown ? 1 : 0;
+                unlockRevealHost.Visibility = unlockShown ? Visibility.Visible : Visibility.Collapsed;
+                unlockRevealHost.IsHitTestVisible = unlockShown;
+                unlockCurH = unlockShown ? unlockRevealHost.ActualHeight : 0;
+            }
+            void AnimateUnlockReveal(object? s, object e)
+            {
+                double t = Math.Clamp(unlockClock.Elapsed.TotalMilliseconds / 220.0, 0, 1);
+                double eased = 1 - Math.Pow(1 - t, 3);
+                unlockCurH = unlockFromH + (unlockTargetH - unlockFromH) * eased;
+                unlockRevealHost.Height = Math.Max(0, unlockCurH);
+                unlockRevealHost.Opacity = unlockFromOp + ((unlockShown ? 1.0 : 0.0) - unlockFromOp) * eased;
+                unlockClip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, unlockRevealHost.ActualWidth), Math.Max(0, unlockCurH));
+                unlockRevealHost.Clip = unlockClip;
+                if (t >= 1) FinishUnlockReveal();
+            }
+            void SetUnlockReveal(bool show, bool animate)
+            {
+                if (unlockShown == show && !unlockAnimating) return;
+                unlockShown = show;
+                unlockFromH = unlockAnimating ? unlockCurH : (unlockRevealHost.Visibility == Visibility.Collapsed ? 0 : unlockRevealHost.ActualHeight);
+                unlockFromOp = unlockRevealHost.Visibility == Visibility.Collapsed ? 0 : unlockRevealHost.Opacity;
+                if (show)
+                {
+                    unlockRevealHost.Visibility = Visibility.Visible;
+                    unlockRevealHost.Height = double.NaN;
+                    double w = details.ActualWidth > 24 ? details.ActualWidth - 24 : 280;
+                    unlockInner.Measure(new Windows.Foundation.Size(w, double.PositiveInfinity));
+                    unlockTargetH = Math.Max(50.0, unlockInner.DesiredSize.Height);
+                }
+                else
+                {
+                    unlockTargetH = 0;
+                }
+                unlockRevealHost.IsHitTestVisible = show;
+                if (!animate || !root.IsLoaded || !animationSettings.AnimationsEnabled) { FinishUnlockReveal(); return; }
+                unlockRevealHost.Height = Math.Max(0, unlockFromH);
+                unlockClock.Restart();
+                if (!unlockAnimating) { unlockAnimating = true; CompositionTarget.Rendering += AnimateUnlockReveal; }
+                AnimateUnlockReveal(null, null!);
+            }
 
             var chooser = BuildShopEffectSelector(effects, selectedIndex, index =>
             {
@@ -3734,7 +4589,86 @@ namespace OffWorkWidget.WinUI
                 }
                 RefreshEffects();
             });
-            details.Children.Add(chooser);
+
+            var topRow = new Grid { ColumnSpacing = 8 };
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            topRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            topRow.Children.Add(chooser);
+            Grid.SetColumn(statusPill, 1); topRow.Children.Add(statusPill);
+
+            var shopSubCardStack = new StackPanel { Spacing = 0 };
+            shopSubCardStack.Children.Add(topRow);
+            shopSubCardStack.Children.Add(unlockRevealHost);
+            shopSubCardStack.Children.Add(parameterHost);
+            var shopSubCard = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = inputBackgroundBrush,
+                Padding = new Thickness(12, 8, 12, 8),
+                Child = shopSubCardStack
+            };
+            details.Children.Add(shopSubCard);
+            details.Children.Add(notice);
+
+            void SyncShopDynamicState(bool animateUnlock)
+            {
+                int selected = privacy.SelectedEffect;
+                int selIdx = Math.Max(0, Array.FindIndex(effects, e => e.Id == selected));
+                int browsing = effects[selectedIndex].Id;
+                bool active = browsing == selected;
+                bool unlocked = privacy.EffectUnlocked(browsing);
+                long coins = 0;
+                try { coins = privacy.CoinBalance; }
+                catch (IOException ex) { Debug.WriteLine("无法读取金币余额：" + ex.Message); }
+
+                if (shopSummaryText != null)
+                    shopSummaryText.Text = $"可用 {coins.ToString("N0", CultureInfo.InvariantCulture)} 金币 · {effects[selIdx].Name}";
+
+                bool darkTheme = root.ActualTheme == ElementTheme.Dark;
+                statusGreenFg.Color = darkTheme
+                    ? Windows.UI.Color.FromArgb(255, 74, 222, 128)
+                    : Windows.UI.Color.FromArgb(255, 22, 138, 68);
+
+                if (unlocked)
+                {
+                    activeLabel.Text = "使用中";
+                    activeLabel.Foreground = statusGreenFg;
+                    statusPill.Background = statusGreenBg;
+                    SetUnlockReveal(false, animateUnlock);
+                }
+                else
+                {
+                    int price = OffWorkWidget.PrivacyStore.EffectPrice(browsing);
+                    long deficit = Math.Max(0, price - coins);
+                    bool canAfford = deficit == 0;
+                    activeLabel.Text = "预览中";
+                    activeLabel.Foreground = canAfford ? accentBlue : subInkBrush;
+                    statusPill.Background = canAfford ? statusBlueBg : timeHoverBrush;
+                    string priceText = price.ToString("N0", CultureInfo.InvariantCulture);
+                    if (canAfford)
+                    {
+                        action.Content = $"{priceText} 金币解锁";
+                        action.IsEnabled = true;
+                        action.Background = accentBlue;
+                        action.Foreground = unlockWhiteFg;
+                        unlockHoverBrush.Color = updateBtnHoverBrush.Color;
+                        unlockPressedBrush.Color = updateBtnPressedBrush.Color;
+                        unlockForegroundBrush.Color = unlockWhiteFg.Color;
+                    }
+                    else
+                    {
+                        action.Content = $"{priceText} 金币解锁（还差 {deficit.ToString("N0", CultureInfo.InvariantCulture)}）";
+                        action.IsEnabled = false;
+                        action.Background = timeHoverBrush;
+                        action.Foreground = subInkBrush;
+                        unlockHoverBrush.Color = timeHoverBrush.Color;
+                        unlockPressedBrush.Color = timeHoverBrush.Color;
+                        unlockForegroundBrush.Color = subInkBrush.Color;
+                    }
+                    SetUnlockReveal(true, animateUnlock);
+                }
+            }
+
             action.Click += (_, __) =>
             {
                 var effect = effects[selectedIndex];
@@ -3762,44 +4696,29 @@ namespace OffWorkWidget.WinUI
                 void Apply()
                 {
                     if (windowClosed) return;
-                    try
-                    {
-                        string text = privacy.CoinBalance.ToString("N0", CultureInfo.InvariantCulture);
-                        balance.Text = "可用金币：" + text;
-                        if (shopSummaryText != null)
-                        {
-                            int selected = privacy.SelectedEffect;
-                            int index = Math.Max(0, Array.FindIndex(effects, e => e.Id == selected));
-                            shopSummaryText.Text = $"可用 {text} 金币 · {effects[index].Name}";
-                        }
-                    }
-                    catch (IOException ex) { Debug.WriteLine("无法读取金币余额：" + ex.Message); }
+                    SyncShopDynamicState(animateUnlock: true);
                 }
                 if (DispatcherQueue.HasThreadAccess) Apply();
                 else DispatcherQueue.TryEnqueue(Apply);
             }
             void RefreshEffects()
             {
+                SyncShopDynamicState(animateUnlock: true);
                 int selected = privacy.SelectedEffect;
-                int index = Math.Max(0, Array.FindIndex(effects, e => e.Id == selected));
-                activeLabel.Text = privacy.EffectUnlocked(effects[selectedIndex].Id) ? "使用中" : "预览中";
-                if (shopSummaryText != null)
-                {
-                    try { shopSummaryText.Text = $"可用 {privacy.CoinBalance.ToString("N0", CultureInfo.InvariantCulture)} 金币 · {effects[index].Name}"; }
-                    catch (IOException) { shopSummaryText.Text = effects[index].Name; }
-                }
                 int browsing = effects[selectedIndex].Id;
                 bool active = browsing == selected;
-                bool unlocked = privacy.EffectUnlocked(browsing);
-                action.Content = unlocked ? "使用中" : OffWorkWidget.PrivacyStore.EffectPrice(browsing) + " 金币解锁";
-                action.IsEnabled = !unlocked;
-                action.Visibility = unlocked ? Visibility.Collapsed : Visibility.Visible;
                 if (active && selected != 0) RefreshParameters(selected);
                 ShowParameters(active && selected != 0);
             }
-            refreshEffectShop = () => { RefreshBalance(); RefreshEffects(); };
-            details.Children.Add(notice);
-            details.Children.Add(parameterHost);
+            refreshEffectShop = () => { SyncShopDynamicState(animateUnlock: false); RefreshEffects(); };
+            void OnShopThemeChanged(FrameworkElement s, object e) { if (!windowClosed) SyncShopDynamicState(animateUnlock: false); }
+            root.ActualThemeChanged += OnShopThemeChanged;
+            Closed += (_, __) =>
+            {
+                root.ActualThemeChanged -= OnShopThemeChanged;
+                if (unlockAnimating) { CompositionTarget.Rendering -= AnimateUnlockReveal; unlockAnimating = false; }
+                unlockClock.Stop();
+            };
 
 
             void OnKoiGrowthUpdated()
@@ -3825,7 +4744,8 @@ namespace OffWorkWidget.WinUI
             const double viewportHeight = rowHeight * 3;
             var thumbnail = new Image { Width = 32, Height = 26, Stretch = Stretch.Uniform, VerticalAlignment = VerticalAlignment.Center };
             var name = new TextBlock { FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
-            var arrow = CreateChevron(90);
+            var arrow = CreateChevron();
+            var animateSelectorChevron = CreateChevronAnimation(arrow);
             arrow.Width = arrow.Height = 14;
             var selectorContent = new Grid { ColumnSpacing = 4 };
             selectorContent.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -3836,13 +4756,13 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(arrow, 2); selectorContent.Children.Add(arrow);
             var selector = new Button
             {
-                Height = 36, MinWidth = 0, Padding = new Thickness(8, 0, 8, 0), CornerRadius = new CornerRadius(8),
-                Background = inputBackgroundBrush, BorderThickness = new Thickness(0),
+                Height = 36, MinWidth = 0, Padding = new Thickness(2, 0, 6, 0), CornerRadius = new CornerRadius(8),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0),
                 HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch,
                 Content = selectorContent
             };
-            selector.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            selector.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            selector.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            selector.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(selector, "选择背景特效");
 
             var wheelRowsTransform = new TranslateTransform();
@@ -3900,7 +4820,7 @@ namespace OffWorkWidget.WinUI
             void PositionOverlay()
             {
                 var at = selector.TransformToVisual(windowContent).TransformPoint(new Windows.Foundation.Point());
-                surface.Width = selector.ActualWidth;
+                surface.Width = Math.Max(184, selector.ActualWidth);
                 Canvas.SetLeft(surface, at.X);
                 Canvas.SetTop(surface, at.Y + (selector.ActualHeight - surface.Height) / 2);
             }
@@ -3923,15 +4843,23 @@ namespace OffWorkWidget.WinUI
 
             int committedIndex = selectedIndex;
             var commitTimer = DispatcherQueue.CreateTimer();
-            commitTimer.Interval = TimeSpan.FromMilliseconds(110);
             commitTimer.IsRepeating = false;
+            void ScheduleCommit(bool immediate = false)
+            {
+                commitTimer.Stop();
+                if (windowClosed || selectedIndex == committedIndex) return;
+                commitTimer.Interval = TimeSpan.FromMilliseconds(immediate ? 1 : 110);
+                commitTimer.Start();
+            }
             void CommitSelection()
             {
                 commitTimer.Stop();
                 if (windowClosed || selectedIndex == committedIndex) return;
+                // Rendering must only move the wheel. Rebuilding parameter controls (and
+                // switching renderers) inside Rendering can re-enter WinUI layout/input.
+                // Wait for the wheel to settle and commit on a separate dispatcher turn.
+                if (springing) { ScheduleCommit(); return; }
                 committedIndex = selectedIndex;
-                int effect = effects[selectedIndex].Id;
-                previewShopEffect(effect == privacy.SelectedEffect ? null : effect);
                 choose(selectedIndex);
             }
             commitTimer.Tick += (_, __) => CommitSelection();
@@ -3941,20 +4869,12 @@ namespace OffWorkWidget.WinUI
             {
                 if (index == selectedIndex)
                 {
-                    if (immediate && selectedIndex != committedIndex) CommitSelection();
+                    if (immediate) ScheduleCommit(immediate: true);
                     return;
                 }
                 selectedIndex = index;
                 ShowSelection();
-                if (immediate || !springing)
-                {
-                    CommitSelection();
-                }
-                else
-                {
-                    commitTimer.Stop();
-                    commitTimer.Start();
-                }
+                ScheduleCommit(immediate);
             }
 
             void UpdateWheel(double offset)
@@ -3987,7 +4907,7 @@ namespace OffWorkWidget.WinUI
                     CompositionTarget.Rendering -= MoveWheel;
                 }
                 velocity = 0;
-                CommitSelection();
+                ScheduleCommit(immediate: true);
             }
 
             void RecenterShop()
@@ -4135,6 +5055,7 @@ namespace OffWorkWidget.WinUI
             void CloseOverlay()
             {
                 ready = false;
+                animateSelectorChevron(false, true);
                 wheelDelta = 0;
                 StopMotion();
                 windowContent.Children.Remove(overlay);
@@ -4147,6 +5068,7 @@ namespace OffWorkWidget.WinUI
             selector.Click += (_, __) =>
             {
                 if (windowContent.Children.Contains(overlay)) return;
+                animateSelectorChevron(true, true);
                 bool dark = root.ActualTheme == ElementTheme.Dark;
                 surface.Background = new SolidColorBrush(WheelSurfaceColor(dark));
                 surface.BorderBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(46, 255, 255, 255) : Windows.UI.Color.FromArgb(30, 0, 0, 0));
@@ -4188,6 +5110,432 @@ namespace OffWorkWidget.WinUI
             overlay.LayoutUpdated += (_, __) => { if (ready) PositionOverlay(); };
             Closed += (_, __) => { ready = false; StopMotion(); };
             return selector;
+        }
+
+        Border BuildIdleTextRow()
+        {
+            var card = new Border();
+            var panel = new StackPanel { Spacing = 0 };
+            var header = new Grid { ColumnSpacing = 12 };
+            header.ColumnDefinitions.Add(new ColumnDefinition());
+            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var labels = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+            labels.Children.Add(new TextBlock
+            {
+                Text = "息屏淡隐", FontSize = 14, Foreground = inkBrush, TextWrapping = TextWrapping.Wrap
+            });
+            var summaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis };
+            labels.Children.Add(summaryText);
+            Grid.SetColumn(labels, 0); header.Children.Add(labels);
+
+            var dimSwitch = CreateGreenSwitch(idleTextDimEnabled);
+            dimSwitch.VerticalAlignment = VerticalAlignment.Center;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(dimSwitch, "启用息屏文字淡隐");
+            Grid.SetColumn(dimSwitch, 1); header.Children.Add(dimSwitch);
+            panel.Children.Add(header);
+
+            // Compact mode selector ([ 移开淡隐 | 完全隐藏 ]) with GPU sliding thumb + smooth reveal opacity bar
+            var idleInnerStack = new StackPanel { Spacing = 0, Padding = new Thickness(12, 9, 12, 9) };
+            var modeRow = new Grid { ColumnSpacing = 8 };
+            modeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            modeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            modeRow.Children.Add(new TextBlock
+            {
+                Text = "显示方式", FontSize = 12, Foreground = subInkBrush,
+                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+            });
+            var modeTransparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            var modeCapsule = new Border
+            {
+                CornerRadius = new CornerRadius(9), Padding = new Thickness(2),
+                Background = inputBackgroundBrush, BorderBrush = dividerBrush, BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var modeGrid = new Grid { ColumnSpacing = 2 };
+            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var modeThumbSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(200) };
+            var modeThumb = new Border
+            {
+                CornerRadius = new CornerRadius(7),
+                Background = restPresetSelectionBrush,
+                BorderBrush = restPresetBorderBrush,
+                BorderThickness = new Thickness(1),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                IsHitTestVisible = false
+            };
+            Grid.SetColumn(modeThumb, 0);
+            Grid.SetColumnSpan(modeThumb, 2);
+            modeGrid.Children.Add(modeThumb);
+            (Button Btn, TextBlock Label) MakeModeItem(string text)
+            {
+                var lbl = new TextBlock
+                {
+                    Text = text, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                    IsTextScaleFactorEnabled = false
+                };
+                var btn = new Button
+                {
+                    Content = lbl, Padding = new Thickness(9, 3.5, 9, 3.5), MinHeight = 0, MinWidth = 0,
+                    Background = modeTransparent, BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(7), HorizontalAlignment = HorizontalAlignment.Stretch
+                };
+                ApplySegmentHover(btn);
+                return (btn, lbl);
+            }
+            var modeDim = MakeModeItem("移开淡隐");
+            var modeHide = MakeModeItem("完全隐藏");
+            Grid.SetColumn(modeDim.Btn, 0); modeGrid.Children.Add(modeDim.Btn);
+            Grid.SetColumn(modeHide.Btn, 1); modeGrid.Children.Add(modeHide.Btn);
+            void SyncModeThumb(bool animate)
+            {
+                double lw = modeDim.Btn.ActualWidth;
+                double rw = modeHide.Btn.ActualWidth;
+                if (lw <= 1 || rw <= 1) return;
+                if (Math.Abs(lw - rw) > 0.5)
+                {
+                    double eqW = Math.Ceiling(Math.Max(lw, rw));
+                    if (modeDim.Btn.MinWidth < eqW) modeDim.Btn.MinWidth = eqW;
+                    if (modeHide.Btn.MinWidth < eqW) modeHide.Btn.MinWidth = eqW;
+                }
+                modeThumb.Width = hideAllText ? rw : lw;
+                modeThumb.TranslationTransition = animate && animationSettings.AnimationsEnabled ? modeThumbSlide : null;
+                float tx = hideAllText ? (float)(lw + 2.0) : 0f;
+                modeThumb.Translation = new System.Numerics.Vector3(tx, 0f, 0f);
+            }
+            modeDim.Btn.SizeChanged += (_, __) => SyncModeThumb(animate: false);
+            modeHide.Btn.SizeChanged += (_, __) => SyncModeThumb(animate: false);
+            modeCapsule.Child = modeGrid;
+            Grid.SetColumn(modeCapsule, 1); modeRow.Children.Add(modeCapsule);
+            idleInnerStack.Children.Add(modeRow);
+
+            var controlRow = new Grid { ColumnSpacing = 10, Margin = new Thickness(0, 8, 0, 0) };
+            controlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            controlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var controlRevealHost = new Border
+            {
+                Child = controlRow,
+                Visibility = hideAllText ? Visibility.Collapsed : Visibility.Visible,
+                Opacity = hideAllText ? 0 : 1,
+                IsHitTestVisible = !hideAllText
+            };
+            var ctrlRevealClip = new RectangleGeometry();
+            var ctrlRevealClock = new Stopwatch();
+            bool ctrlShown = !hideAllText, ctrlAnimating = false;
+            double ctrlH = 0, ctrlFrom = 0, ctrlTarget = 0, ctrlOpFrom = 0;
+            void FinishCtrlReveal()
+            {
+                CompositionTarget.Rendering -= AnimateCtrlReveal;
+                ctrlRevealClock.Stop(); ctrlAnimating = false; ctrlH = ctrlTarget;
+                controlRevealHost.Height = double.NaN; controlRevealHost.Clip = null;
+                controlRevealHost.Visibility = ctrlShown ? Visibility.Visible : Visibility.Collapsed;
+                controlRevealHost.Opacity = ctrlShown ? 1 : 0;
+                controlRevealHost.IsHitTestVisible = ctrlShown;
+            }
+            void AnimateCtrlReveal(object? sender, object args)
+            {
+                double p = animationSettings.AnimationsEnabled ? Math.Clamp(ctrlRevealClock.Elapsed.TotalMilliseconds / 210.0, 0, 1) : 1;
+                double eased = p * p * (3.0 - 2.0 * p);
+                ctrlH = ctrlFrom + (ctrlTarget - ctrlFrom) * eased;
+                controlRevealHost.Height = Math.Max(0, ctrlH);
+                controlRevealHost.Opacity = ctrlOpFrom + ((ctrlShown ? 1.0 : 0.0) - ctrlOpFrom) * eased;
+                ctrlRevealClip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, idleInnerStack.ActualWidth), Math.Max(0, ctrlH));
+                controlRevealHost.Clip = ctrlRevealClip;
+                if (p >= 1) FinishCtrlReveal();
+            }
+            void SetCtrlReveal(bool show)
+            {
+                if (ctrlShown == show && !ctrlAnimating) return;
+                ctrlShown = show;
+                ctrlFrom = ctrlAnimating ? ctrlH : (controlRevealHost.Visibility == Visibility.Collapsed ? 0 : controlRevealHost.ActualHeight);
+                ctrlOpFrom = controlRevealHost.Visibility == Visibility.Collapsed ? 0 : controlRevealHost.Opacity;
+                controlRevealHost.IsHitTestVisible = show;
+                if (show)
+                {
+                    controlRevealHost.Visibility = Visibility.Visible;
+                    controlRevealHost.Height = double.NaN;
+                    controlRow.Measure(new Windows.Foundation.Size(Math.Max(1, idleInnerStack.ActualWidth), double.PositiveInfinity));
+                    ctrlTarget = Math.Max(34.0, controlRow.DesiredSize.Height);
+                }
+                else
+                {
+                    ctrlTarget = 0;
+                }
+                if (!root.IsLoaded || !animationSettings.AnimationsEnabled) { FinishCtrlReveal(); return; }
+                controlRevealHost.Visibility = Visibility.Visible;
+                ctrlRevealClock.Restart();
+                if (!ctrlAnimating) { ctrlAnimating = true; CompositionTarget.Rendering += AnimateCtrlReveal; }
+                AnimateCtrlReveal(null, null!);
+            }
+            Closed += (_, __) => { CompositionTarget.Rendering -= AnimateCtrlReveal; ctrlRevealClock.Stop(); };
+
+            var pillTrack = new Grid
+            {
+                Height = 26, CornerRadius = new CornerRadius(13),
+                Background = timeHoverBrush, VerticalAlignment = VerticalAlignment.Center
+            };
+            var fillGradient = new LinearGradientBrush
+            {
+                StartPoint = new Windows.Foundation.Point(0, 0.5),
+                EndPoint = new Windows.Foundation.Point(1, 0.5)
+            };
+            fillGradient.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(95, 10, 132, 255), Offset = 0.0 });
+            fillGradient.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(225, 10, 132, 255), Offset = 1.0 });
+            var fillBar = new Border
+            {
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                CornerRadius = new CornerRadius(13),
+                Background = fillGradient,
+                IsHitTestVisible = false
+            };
+            var pillClip = new RectangleGeometry();
+            pillTrack.Clip = pillClip;
+            var iconOverlay = new Grid { Padding = new Thickness(9, 0, 9, 0), IsHitTestVisible = false };
+            iconOverlay.Children.Add(new FontIcon
+            {
+                Glyph = "\uE708", FontSize = 11, Foreground = inkBrush, Opacity = 0.55,
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center
+            });
+            iconOverlay.Children.Add(new FontIcon
+            {
+                Glyph = "\uE706", FontSize = 11, Foreground = inkBrush, Opacity = 0.55,
+                HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center
+            });
+            pillTrack.Children.Add(fillBar);
+            pillTrack.Children.Add(iconOverlay);
+
+            var transparentBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            bool editingReadout = false;
+            var readoutBox = new TextBox
+            {
+                TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Stretch, Height = 26, MinHeight = 0, MinWidth = 0,
+                Padding = new Thickness(4, 3, 4, 3), BorderThickness = new Thickness(0),
+                CornerRadius = new CornerRadius(13), Background = transparentBrush,
+                FontSize = 12, FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                Foreground = inkBrush, IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
+            };
+            readoutBox.Resources.SetResource("TextControlBackground", transparentBrush);
+            readoutBox.Resources.SetResource("TextControlBackgroundPointerOver", timeHoverBrush);
+            readoutBox.Resources.SetResource("TextControlBackgroundFocused", selectionBackgroundBrush);
+            readoutBox.Resources.SetResource("TextControlBorderBrush", transparentBrush);
+            readoutBox.Resources.SetResource("TextControlBorderBrushPointerOver", transparentBrush);
+            readoutBox.Resources.SetResource("TextControlBorderBrushFocused", accentBlue);
+            readoutBox.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+            readoutBox.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(1.25));
+            readoutBox.Resources.SetResource("TextControlForeground", inkBrush);
+            readoutBox.Resources.SetResource("TextControlForegroundPointerOver", inkBrush);
+            readoutBox.Resources.SetResource("TextControlForegroundFocused", inkBrush);
+            readoutBox.Loaded += (_, __) => HideTextBoxClearButton(readoutBox);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(readoutBox, "息屏文字不透明度百分比");
+
+            var readoutBadge = new Border
+            {
+                Width = 58, Height = 26, CornerRadius = new CornerRadius(13),
+                Background = timeHoverBrush, VerticalAlignment = VerticalAlignment.Center,
+                Child = readoutBox
+            };
+
+            string FormatIdleLabel(int v) => v == 0 ? "全隐" : $"{v}%";
+            void SyncIdleVisuals(bool emitPreview)
+            {
+                summaryText.Text = !idleTextDimEnabled
+                    ? "移开鼠标保持文字常亮"
+                    : (hideAllText
+                        ? "始终隐藏全部文字，悬停不显示"
+                        : (idleTextOpacity == 0 ? "移开鼠标隐藏文字，悬停恢复" : $"移开鼠标淡隐至 {idleTextOpacity}%，悬停恢复"));
+                modeDim.Label.Foreground = !hideAllText ? inkBrush : subInkBrush;
+                modeHide.Label.Foreground = hideAllText ? inkBrush : subInkBrush;
+                SyncModeThumb(animate: emitPreview);
+
+                if (!editingReadout) readoutBox.Text = FormatIdleLabel(idleTextOpacity);
+                double w = pillTrack.ActualWidth;
+                fillBar.Opacity = idleTextOpacity <= 0 ? 0.0 : (0.14 + 0.86 * (idleTextOpacity / 100.0));
+                if (w > 1)
+                {
+                    pillClip.Rect = new Windows.Foundation.Rect(0, 0, w, pillTrack.ActualHeight);
+                    fillBar.Width = Math.Max(0, w * (idleTextOpacity / 100.0));
+                }
+                if (emitPreview)
+                    previewIdleTextOpacity?.Invoke(!idleTextDimEnabled ? 100 : (hideAllText ? -1 : idleTextOpacity));
+            }
+
+            void ApplyPointerOpacity(double localX)
+            {
+                double w = Math.Max(1, pillTrack.ActualWidth);
+                int pct = Math.Clamp((int)Math.Round((localX / w) * 100.0), 0, 100);
+                if (pct != idleTextOpacity)
+                {
+                    idleTextOpacity = pct;
+                    SyncIdleVisuals(emitPreview: true);
+                }
+            }
+
+            bool draggingPill = false;
+            pillTrack.SizeChanged += (_, __) => SyncIdleVisuals(emitPreview: false);
+            pillTrack.PointerPressed += (_, e) =>
+            {
+                draggingPill = true;
+                pillTrack.CapturePointer(e.Pointer);
+                ApplyPointerOpacity(e.GetCurrentPoint(pillTrack).Position.X);
+                e.Handled = true;
+            };
+            pillTrack.PointerMoved += (_, e) =>
+            {
+                if (!draggingPill) return;
+                ApplyPointerOpacity(e.GetCurrentPoint(pillTrack).Position.X);
+                e.Handled = true;
+            };
+            pillTrack.PointerReleased += (_, e) =>
+            {
+                if (!draggingPill) return;
+                draggingPill = false;
+                pillTrack.ReleasePointerCapture(e.Pointer);
+                e.Handled = true;
+            };
+            pillTrack.PointerCaptureLost += (_, __) => draggingPill = false;
+            pillTrack.PointerCanceled += (_, __) => draggingPill = false;
+
+            void CommitReadoutInput()
+            {
+                editingReadout = false;
+                string raw = (readoutBox.Text ?? "").Trim().Replace("%", "").Replace("％", "").Trim();
+                if (int.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed))
+                {
+                    idleTextOpacity = Math.Clamp(parsed, 0, 100);
+                    SyncIdleVisuals(emitPreview: true);
+                }
+                else
+                {
+                    readoutBox.Text = FormatIdleLabel(idleTextOpacity);
+                }
+            }
+            readoutBox.GotFocus += (_, __) =>
+            {
+                editingReadout = true;
+                readoutBox.Text = idleTextOpacity.ToString(CultureInfo.InvariantCulture);
+                readoutBox.SelectAll();
+            };
+            readoutBox.LostFocus += (_, __) => CommitReadoutInput();
+            readoutBox.KeyDown += (_, e) =>
+            {
+                if (e.Key == Windows.System.VirtualKey.Enter)
+                {
+                    CommitReadoutInput();
+                    dimSwitch.Focus(FocusState.Programmatic);
+                    e.Handled = true;
+                }
+                else if (e.Key == Windows.System.VirtualKey.Escape)
+                {
+                    editingReadout = false;
+                    readoutBox.Text = FormatIdleLabel(idleTextOpacity);
+                    dimSwitch.Focus(FocusState.Programmatic);
+                    e.Handled = true;
+                }
+            };
+
+            Grid.SetColumn(pillTrack, 0); controlRow.Children.Add(pillTrack);
+            Grid.SetColumn(readoutBadge, 1); controlRow.Children.Add(readoutBadge);
+            idleInnerStack.Children.Add(controlRevealHost);
+
+            modeDim.Btn.Click += (_, __) =>
+            {
+                if (!hideAllText) return;
+                hideAllText = false;
+                SetCtrlReveal(true);
+                SyncIdleVisuals(emitPreview: true);
+                UpdatePrefSummary();
+            };
+            modeHide.Btn.Click += (_, __) =>
+            {
+                if (hideAllText) return;
+                hideAllText = true;
+                SetCtrlReveal(false);
+                SyncIdleVisuals(emitPreview: true);
+                UpdatePrefSummary();
+            };
+
+            var detailsCard = new Border
+            {
+                CornerRadius = new CornerRadius(12),
+                Background = inputBackgroundBrush,
+                Margin = new Thickness(0, 10, 0, 0),
+                Child = idleInnerStack
+            };
+            var detailsHost = new Border
+            {
+                Child = detailsCard,
+                Visibility = idleTextDimEnabled ? Visibility.Visible : Visibility.Collapsed,
+                Opacity = idleTextDimEnabled ? 1 : 0,
+                IsHitTestVisible = idleTextDimEnabled
+            };
+            var idleRevealClip = new RectangleGeometry();
+            var idleRevealClock = new Stopwatch();
+            bool idleShown = idleTextDimEnabled, idleAnimating = false;
+            double idleH = 0, idleFrom = 0, idleTarget = 0, idleOpFrom = 0;
+            void FinishIdleReveal()
+            {
+                CompositionTarget.Rendering -= AnimateIdleReveal;
+                idleRevealClock.Stop(); idleAnimating = false; idleH = idleTarget;
+                detailsHost.Height = double.NaN; detailsHost.Clip = null;
+                detailsHost.Visibility = idleShown ? Visibility.Visible : Visibility.Collapsed;
+                detailsHost.Opacity = idleShown ? 1 : 0;
+                detailsHost.IsHitTestVisible = idleShown;
+                if (idleShown) SyncIdleVisuals(emitPreview: false);
+            }
+            void AnimateIdleReveal(object? sender, object args)
+            {
+                double p = animationSettings.AnimationsEnabled ? Math.Clamp(idleRevealClock.Elapsed.TotalMilliseconds / 220.0, 0, 1) : 1;
+                double eased = p * p * (3.0 - 2.0 * p);
+                idleH = idleFrom + (idleTarget - idleFrom) * eased;
+                detailsHost.Height = Math.Max(0, idleH);
+                detailsHost.Opacity = idleOpFrom + ((idleShown ? 1.0 : 0.0) - idleOpFrom) * eased;
+                idleRevealClip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, panel.ActualWidth), Math.Max(0, idleH));
+                detailsHost.Clip = idleRevealClip;
+                if (p >= 1) FinishIdleReveal();
+            }
+            void SetIdleReveal(bool show)
+            {
+                if (idleShown == show && !idleAnimating) return;
+                idleShown = show;
+                idleFrom = idleAnimating ? idleH : (detailsHost.Visibility == Visibility.Collapsed ? 0 : detailsHost.ActualHeight);
+                idleOpFrom = detailsHost.Visibility == Visibility.Collapsed ? 0 : detailsHost.Opacity;
+                detailsHost.IsHitTestVisible = show;
+                if (show)
+                {
+                    detailsHost.Visibility = Visibility.Visible;
+                    detailsHost.Height = double.NaN;
+                    detailsCard.Measure(new Windows.Foundation.Size(Math.Max(1, panel.ActualWidth), double.PositiveInfinity));
+                    idleTarget = Math.Max(54.0, detailsCard.DesiredSize.Height);
+                }
+                else
+                {
+                    idleTarget = 0;
+                }
+                if (!root.IsLoaded || !animationSettings.AnimationsEnabled) { FinishIdleReveal(); return; }
+                detailsHost.Visibility = Visibility.Visible;
+                idleRevealClock.Restart();
+                if (!idleAnimating) { idleAnimating = true; CompositionTarget.Rendering += AnimateIdleReveal; }
+                AnimateIdleReveal(null, null!);
+            }
+            Closed += (_, __) => { CompositionTarget.Rendering -= AnimateIdleReveal; idleRevealClock.Stop(); };
+            panel.Children.Add(detailsHost);
+
+            dimSwitch.Toggled += (_, __) =>
+            {
+                idleTextDimEnabled = dimSwitch.IsOn;
+                if (idleTextDimEnabled && idleTextOpacity >= 100) idleTextOpacity = 25;
+                SetIdleReveal(idleTextDimEnabled);
+                SyncIdleVisuals(emitPreview: true);
+                UpdatePrefSummary();
+            };
+
+            SyncIdleVisuals(emitPreview: false);
+            card.Child = panel;
+            return card;
         }
 
         Border BuildCustomGoalRow()
@@ -4372,7 +5720,7 @@ namespace OffWorkWidget.WinUI
             wishAllocation.Items.Add(new ComboBoxItem { Content = "依次完成", Tag = "sequential" });
             wishAllocation.Items.Add(new ComboBoxItem { Content = "平均分配", Tag = "split" });
             wishAllocation.SelectedIndex = current.WishAllocation == "split" ? 1 : 0;
-            ToolTipService.SetToolTip(wishAllocation, "依次完成：总进度池依次填满前面的心愿；平均分配：总进度池平均分到每个心愿");
+            ToolTipService.SetToolTip(wishAllocation, "依次填满 / 平均分配进度");
             Grid.SetColumn(wishAllocation, 1); allocationRow.Children.Add(wishAllocation);
             var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             wishCount = new TextBlock { FontSize = 12.5, Foreground = subInkBrush, VerticalAlignment = VerticalAlignment.Center };
@@ -4390,14 +5738,13 @@ namespace OffWorkWidget.WinUI
                 BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            wishAdd.Resources["ButtonBackgroundPointerOver"] = accentTintHover;
-            wishAdd.Resources["ButtonBackgroundPressed"] = accentTintPressed;
-            wishAdd.Resources["ButtonBackgroundDisabled"] = accentTintDisabled;
-            wishAdd.Resources["ButtonForegroundPointerOver"] = accentBlue;
-            wishAdd.Resources["ButtonForegroundPressed"] = accentBlue;
-            wishAdd.Resources["ButtonForegroundDisabled"] = subInkBrush;
+            wishAdd.Resources.SetResource("ButtonBackgroundPointerOver", accentTintHover);
+            wishAdd.Resources.SetResource("ButtonBackgroundPressed", accentTintPressed);
+            wishAdd.Resources.SetResource("ButtonBackgroundDisabled", accentTintDisabled);
+            wishAdd.Resources.SetResource("ButtonForegroundPointerOver", accentBlue);
+            wishAdd.Resources.SetResource("ButtonForegroundPressed", accentBlue);
+            wishAdd.Resources.SetResource("ButtonForegroundDisabled", subInkBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(wishAdd, "添加心愿");
-            ToolTipService.SetToolTip(wishAdd, "添加一个新的小心愿");
             wishAdd.Click += (_, __) => { if (wishRows.Count < OffWorkWidget.Logic.MaxWishes) AddWishRow(new OffWorkWidget.WishEntry(), blank: true); };
             actions.Children.Add(wishCount); actions.Children.Add(wishAdd);
             Grid.SetColumn(actions, 2); allocationRow.Children.Add(actions);
@@ -4480,10 +5827,10 @@ namespace OffWorkWidget.WinUI
                 BorderThickness = new Thickness(0),
                 VerticalAlignment = VerticalAlignment.Center
             };
-            editor.Delete.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            editor.Delete.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            editor.Delete.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            editor.Delete.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(editor.Delete, "删除心愿 " + number);
-            ToolTipService.SetToolTip(editor.Delete, "删除这个心愿");
+            ToolTipService.SetToolTip(editor.Delete, "删除");
             editor.Delete.Click += (_, __) =>
             {
                 wishRows.Remove(editor);
@@ -4531,7 +5878,42 @@ namespace OffWorkWidget.WinUI
             if (wishCount != null) wishCount.Text = wishRows.Count + "/" + OffWorkWidget.Logic.MaxWishes;
             if (wishSummary != null)
                 wishSummary.Text = wishRows.Count == 0 ? "暂无心愿" : "共 " + wishRows.Count + " 个心愿";
-            ToolTipService.SetToolTip(wishAdd, wishAdd.IsEnabled ? "添加一个新的小心愿" : "最多添加 8 个小心愿");
+            ToolTipService.SetToolTip(wishAdd, wishAdd.IsEnabled ? null : "最多 8 个心愿");
+        }
+
+        void ApplySegmentHover(Button button, Border? contentPill = null)
+        {
+            const string prefix = "Button";
+            button.Resources.SetResource(prefix + "BackgroundPointerOver", timeHoverBrush);
+            button.Resources.SetResource(prefix + "BackgroundPressed", timePressedBrush);
+            button.Resources.SetResource(prefix + "ForegroundPointerOver", inkBrush);
+            button.Resources.SetResource(prefix + "ForegroundPressed", inkBrush);
+            if (contentPill == null) return;
+
+            // Some segments draw selection on a Border inside the button. That
+            // opaque content covers the template hover brush, so tint the same
+            // surface and remember selection changes made while it is hovered.
+            Brush? normal = contentPill.Background;
+            bool hovering = false, pressed = false, applying = false;
+            void Paint()
+            {
+                applying = true;
+                try { contentPill.Background = button.IsEnabled && hovering ? (pressed ? timePressedBrush : timeHoverBrush) : normal; }
+                finally { applying = false; }
+            }
+            contentPill.RegisterPropertyChangedCallback(Border.BackgroundProperty, (_, __) =>
+            {
+                if (applying) return;
+                normal = contentPill.Background;
+                Paint();
+            });
+            button.PointerEntered += (_, __) => { hovering = true; Paint(); };
+            button.PointerExited += (_, __) => { hovering = pressed = false; Paint(); };
+            button.PointerPressed += (_, __) => { pressed = true; Paint(); };
+            button.PointerReleased += (_, __) => { pressed = false; Paint(); };
+            button.PointerCaptureLost += (_, __) => { pressed = false; Paint(); };
+            button.PointerCanceled += (_, __) => { hovering = pressed = false; Paint(); };
+            button.RegisterPropertyChangedCallback(Control.IsEnabledProperty, (_, __) => Paint());
         }
 
         Border CreateChevronSurface(Button owner, Grid icon)
@@ -4545,6 +5927,45 @@ namespace OffWorkWidget.WinUI
             owner.PointerExited += (_, __) => surface.Background = eyeGlassBrush;
             owner.Click += (_, __) => PopSpringElement(surface);
             return surface;
+        }
+
+        Action<bool, bool> CreateChevronAnimation(Grid icon)
+        {
+            var rotation = (RotateTransform)icon.RenderTransform;
+            Storyboard? active = null;
+            void SetOpen(bool open, bool animate)
+            {
+                double current = rotation.Angle;
+                active?.Stop();
+                active = null;
+                double target = open ? 90 : 0;
+                rotation.Angle = current;
+                if (!animate || windowClosed || !animationSettings.AnimationsEnabled)
+                {
+                    rotation.Angle = target;
+                    return;
+                }
+                var story = new Storyboard();
+                var turn = new DoubleAnimation
+                {
+                    From = current, To = target, Duration = new Duration(TimeSpan.FromMilliseconds(220)),
+                    EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+                };
+                Storyboard.SetTarget(turn, rotation);
+                Storyboard.SetTargetProperty(turn, "Angle");
+                story.Children.Add(turn);
+                story.Completed += (_, __) =>
+                {
+                    if (!ReferenceEquals(active, story)) return;
+                    rotation.Angle = target;
+                    story.Stop();
+                    active = null;
+                };
+                active = story;
+                story.Begin();
+            }
+            Closed += (_, __) => { active?.Stop(); active = null; };
+            return SetOpen;
         }
 
         Grid CreateChevron(double angle = 0)
@@ -4571,8 +5992,8 @@ namespace OffWorkWidget.WinUI
                 CornerRadius = new CornerRadius(12)
             };
             var transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-            btn.Resources["ButtonBackgroundPointerOver"] = transparent;
-            btn.Resources["ButtonBackgroundPressed"] = transparent;
+            btn.Resources.SetResource("ButtonBackgroundPointerOver", transparent);
+            btn.Resources.SetResource("ButtonBackgroundPressed", transparent);
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -4715,37 +6136,196 @@ namespace OffWorkWidget.WinUI
             petRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             petRow.Children.Add(new TextBlock { Text = "桌面宠物", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
             Grid.SetColumn(petSelector, 1); petRow.Children.Add(petSelector);
-            appearanceBody.Children.Add(petRow);
-            appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
+            var petAndCompactGroup = new StackPanel { Spacing = 0 };
+            petAndCompactGroup.Children.Add(petRow);
+            appearanceBody.Children.Add(petAndCompactGroup);
+            var segTransparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            Border MakeAppearanceSegment(string leftText, string rightText, bool initialLeft, Action<bool> onChanged)
+            {
+                bool isLeft = initialLeft;
+                var capsule = new Border
+                {
+                    CornerRadius = new CornerRadius(9),
+                    Padding = new Thickness(2),
+                    Background = inputBackgroundBrush,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                var rowPanel = new Grid { ColumnSpacing = 2 };
+                rowPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowPanel.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+                var segThumbSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(200) };
+                var segThumb = new Border
+                {
+                    CornerRadius = new CornerRadius(7),
+                    Background = restPresetSelectionBrush,
+                    BorderBrush = restPresetBorderBrush,
+                    BorderThickness = new Thickness(1),
+                    HorizontalAlignment = HorizontalAlignment.Left,
+                    IsHitTestVisible = false
+                };
+                Grid.SetColumn(segThumb, 0);
+                Grid.SetColumnSpan(segThumb, 2);
+                rowPanel.Children.Add(segThumb);
+
+                (Button Btn, TextBlock Label) MakeSegItem(string text)
+                {
+                    var lbl = new TextBlock
+                    {
+                        Text = text, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                        HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+                        IsTextScaleFactorEnabled = false
+                    };
+                    var btn = new Button
+                    {
+                        Content = lbl, Padding = new Thickness(10, 3.5, 10, 3.5), MinHeight = 0, MinWidth = 0,
+                        Background = segTransparent, BorderThickness = new Thickness(0),
+                        CornerRadius = new CornerRadius(7), HorizontalAlignment = HorizontalAlignment.Stretch
+                    };
+                    ApplySegmentHover(btn);
+                    return (btn, lbl);
+                }
+
+                var left = MakeSegItem(leftText);
+                var right = MakeSegItem(rightText);
+                void SyncSeg(bool animate)
+                {
+                    left.Label.Foreground = isLeft ? inkBrush : subInkBrush;
+                    right.Label.Foreground = !isLeft ? inkBrush : subInkBrush;
+                    double lw = left.Btn.ActualWidth;
+                    double rw = right.Btn.ActualWidth;
+                    if (lw <= 1 || rw <= 1) return;
+                    if (Math.Abs(lw - rw) > 0.5)
+                    {
+                        double eqW = Math.Ceiling(Math.Max(lw, rw));
+                        if (left.Btn.MinWidth < eqW) left.Btn.MinWidth = eqW;
+                        if (right.Btn.MinWidth < eqW) right.Btn.MinWidth = eqW;
+                    }
+                    double targetW = isLeft ? lw : rw;
+                    double targetX = isLeft ? 0.0 : lw + 2.0;
+                    segThumb.Width = targetW;
+                    segThumb.TranslationTransition = animate && animationSettings.AnimationsEnabled ? segThumbSlide : null;
+                    segThumb.Translation = new System.Numerics.Vector3((float)targetX, 0f, 0f);
+                }
+                left.Btn.SizeChanged += (_, __) => SyncSeg(animate: false);
+                right.Btn.SizeChanged += (_, __) => SyncSeg(animate: false);
+                SyncSeg(animate: false);
+                left.Btn.Click += (_, __) => { if (isLeft) return; isLeft = true; SyncSeg(animate: true); onChanged(true); };
+                right.Btn.Click += (_, __) => { if (!isLeft) return; isLeft = false; SyncSeg(animate: true); onChanged(false); };
+                Grid.SetColumn(left.Btn, 0); rowPanel.Children.Add(left.Btn);
+                Grid.SetColumn(right.Btn, 1); rowPanel.Children.Add(right.Btn);
+                capsule.Child = rowPanel;
+                return capsule;
+            }
+
             var compactRow = new Grid();
             compactRow.ColumnDefinitions.Add(new ColumnDefinition());
             compactRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var compactLabels = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-            compactCardLabels = compactLabels;
-            compactLabels.Children.Add(new TextBlock { Text = "无宠物时缩短卡片", FontSize = 13, Foreground = inkBrush });
-            compactCardSubtitle = new TextBlock { FontSize = 11, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap };
-            compactLabels.Children.Add(compactCardSubtitle);
-            compactRow.Children.Add(compactLabels);
-            compactCardWithoutPet = CreateGreenSwitch(current.CompactCardWithoutPet);
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(compactCardWithoutPet, "无宠物时缩短卡片");
-            ToolTipService.SetToolTip(compactCardWithoutPet, "关闭后，无宠物时保持原卡片长度");
-            compactCardWithoutPet.Toggled += (_, __) =>
+            compactRow.Children.Add(new TextBlock { Text = "卡片宽度", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
+            var compactSeg = MakeAppearanceSegment("紧凑", "宽幅", compactCardWithoutPetValue, isCompact =>
             {
-                if (petId == "none") previewCompactCardWithoutPet?.Invoke(compactCardWithoutPet.IsOn);
+                compactCardWithoutPetValue = isCompact;
+                if (petId == "none") previewCompactCardWithoutPet?.Invoke(isCompact);
+            });
+            Grid.SetColumn(compactSeg, 1); compactRow.Children.Add(compactSeg);
+
+            var compactInner = new StackPanel { Spacing = 14, Padding = new Thickness(0, 14, 0, 0) };
+            compactInner.Children.Add(new Border { Height = 1, Background = dividerBrush });
+            compactInner.Children.Add(compactRow);
+
+            bool compactShown = petId == "none";
+            var compactRevealHost = new Border
+            {
+                Child = compactInner,
+                Visibility = compactShown ? Visibility.Visible : Visibility.Collapsed,
+                Opacity = compactShown ? 1 : 0,
+                IsHitTestVisible = compactShown
             };
-            Grid.SetColumn(compactCardWithoutPet, 1); compactRow.Children.Add(compactCardWithoutPet);
-            appearanceBody.Children.Add(compactRow);
-            SyncCompactCardWithoutPetState();
+            var compactRevealClip = new RectangleGeometry();
+            var compactRevealClock = new Stopwatch();
+            bool compactRevealAnimating = false;
+            double compactFromH = 0, compactTargetH = 0, compactCurH = 0, compactFromOp = compactShown ? 1 : 0;
+
+            void FinishCompactReveal()
+            {
+                if (compactRevealAnimating)
+                {
+                    CompositionTarget.Rendering -= AnimateCompactReveal;
+                    compactRevealAnimating = false;
+                }
+                compactRevealClock.Stop();
+                compactRevealHost.Clip = null;
+                compactRevealHost.Height = double.NaN;
+                compactRevealHost.Opacity = compactShown ? 1 : 0;
+                compactRevealHost.Visibility = compactShown ? Visibility.Visible : Visibility.Collapsed;
+                compactRevealHost.IsHitTestVisible = compactShown;
+                compactCurH = compactShown ? compactRevealHost.ActualHeight : 0;
+            }
+            void AnimateCompactReveal(object? s, object e)
+            {
+                double t = Math.Clamp(compactRevealClock.Elapsed.TotalMilliseconds / 240.0, 0, 1);
+                double eased = 1 - Math.Pow(1 - t, 3);
+                compactCurH = compactFromH + (compactTargetH - compactFromH) * eased;
+                compactRevealHost.Height = Math.Max(0, compactCurH);
+                compactRevealHost.Opacity = compactFromOp + ((compactShown ? 1.0 : 0.0) - compactFromOp) * eased;
+                compactRevealClip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, appearanceBody.ActualWidth), Math.Max(0, compactCurH));
+                compactRevealHost.Clip = compactRevealClip;
+                if (t >= 1) FinishCompactReveal();
+            }
+            syncCompactCardReveal = (show, animate) =>
+            {
+                if (compactShown == show && !compactRevealAnimating) return;
+                compactShown = show;
+                compactFromH = compactRevealAnimating
+                    ? compactCurH
+                    : (compactRevealHost.Visibility == Visibility.Collapsed ? 0 : compactRevealHost.ActualHeight);
+                compactFromOp = compactRevealHost.Visibility == Visibility.Collapsed ? 0 : compactRevealHost.Opacity;
+                if (show)
+                {
+                    compactRevealHost.Visibility = Visibility.Visible;
+                    compactRevealHost.Height = double.NaN;
+                    double w = appearanceBody.ActualWidth > 1 ? appearanceBody.ActualWidth : 320;
+                    compactInner.Measure(new Windows.Foundation.Size(w, double.PositiveInfinity));
+                    compactTargetH = Math.Max(42.0, compactInner.DesiredSize.Height);
+                }
+                else
+                {
+                    compactTargetH = 0;
+                }
+                compactRevealHost.IsHitTestVisible = show;
+                if (!animate || !root.IsLoaded || !animationSettings.AnimationsEnabled)
+                {
+                    FinishCompactReveal();
+                    return;
+                }
+                compactRevealHost.Height = Math.Max(0, compactFromH);
+                compactRevealClock.Restart();
+                if (!compactRevealAnimating)
+                {
+                    compactRevealAnimating = true;
+                    CompositionTarget.Rendering += AnimateCompactReveal;
+                }
+                AnimateCompactReveal(null, null!);
+            };
+            Closed += (_, __) =>
+            {
+                if (compactRevealAnimating) { CompositionTarget.Rendering -= AnimateCompactReveal; compactRevealAnimating = false; }
+                compactRevealClock.Stop();
+            };
+            petAndCompactGroup.Children.Add(compactRevealHost);
+            SyncCompactCardWithoutPetState(animate: false);
+
             appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
             var statsCardRow = new Grid();
             statsCardRow.ColumnDefinitions.Add(new ColumnDefinition());
             statsCardRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            statsCardRow.Children.Add(new TextBlock { Text = "显示底部信息卡片", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
-            showStatsCardSwitch = CreateGreenSwitch(current.ShowStatsCard);
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(showStatsCardSwitch, "显示底部信息卡片");
-            ToolTipService.SetToolTip(showStatsCardSwitch, "关闭后隐藏底部毛玻璃卡片");
-            showStatsCardSwitch.Toggled += (_, __) => previewShowStatsCard?.Invoke(showStatsCardSwitch.IsOn);
-            Grid.SetColumn(showStatsCardSwitch, 1); statsCardRow.Children.Add(showStatsCardSwitch);
+            statsCardRow.Children.Add(new TextBlock { Text = "底部信息栏", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
+            var statsSeg = MakeAppearanceSegment("薄雾", "透明", showStatsCardValue, showGlass =>
+            {
+                showStatsCardValue = showGlass;
+                previewShowStatsCard?.Invoke(showGlass);
+            });
+            Grid.SetColumn(statsSeg, 1); statsCardRow.Children.Add(statsSeg);
             appearanceBody.Children.Add(statsCardRow);
             appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
             appearanceBody.Children.Add(CreateScaleRuler());
@@ -4758,6 +6338,7 @@ namespace OffWorkWidget.WinUI
                 group2Stack.Children.Add(wishGroupRow);
                 group2Stack.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(16, 0, 16, 0) });
             }
+
             appearanceSummaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis, Height = 18 };
             group2Stack.Children.Add(new Border
             {
@@ -4869,8 +6450,8 @@ namespace OffWorkWidget.WinUI
                 FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            checkNowButton.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            checkNowButton.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            checkNowButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            checkNowButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             checkNowButton.Click += (_, __) =>
             {
                 if (updateService == null) return;
@@ -4937,8 +6518,8 @@ namespace OffWorkWidget.WinUI
                 Foreground = subInkBrush, FontSize = 11.5, VerticalAlignment = VerticalAlignment.Center,
                 Visibility = Visibility.Collapsed
             };
-            cancelDownloadButton.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            cancelDownloadButton.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            cancelDownloadButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            cancelDownloadButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             cancelDownloadButton.Click += (_, __) => updateService?.CancelUpdate();
             progressRow.Children.Add(progressLabel);
             Grid.SetColumn(cancelDownloadButton, 1);
@@ -4954,10 +6535,10 @@ namespace OffWorkWidget.WinUI
                 Background = accentBlue, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
                 FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
             };
-            updateButton.Resources["ButtonBackgroundPointerOver"] = updateBtnHoverBrush;
-            updateButton.Resources["ButtonBackgroundPressed"] = updateBtnPressedBrush;
-            updateButton.Resources["ButtonForegroundPointerOver"] = new SolidColorBrush(Microsoft.UI.Colors.White);
-            updateButton.Resources["ButtonForegroundPressed"] = new SolidColorBrush(Microsoft.UI.Colors.White);
+            updateButton.Resources.SetResource("ButtonBackgroundPointerOver", updateBtnHoverBrush);
+            updateButton.Resources.SetResource("ButtonBackgroundPressed", updateBtnPressedBrush);
+            updateButton.Resources.SetResource("ButtonForegroundPointerOver", new SolidColorBrush(Microsoft.UI.Colors.White));
+            updateButton.Resources.SetResource("ButtonForegroundPressed", new SolidColorBrush(Microsoft.UI.Colors.White));
             updateButton.Click += (_, __) =>
             {
                 if (updateService == null) return;
@@ -5108,7 +6689,7 @@ namespace OffWorkWidget.WinUI
                     {
                         UpdatePhase.Downloading => "正在下载…",
                         UpdatePhase.Verifying => "正在校验…",
-                        UpdatePhase.PreparingInstall => "正在准备安装…",
+                        UpdatePhase.PreparingInstall => "正在静默更新…",
                         UpdatePhase.Error => "重试更新",
                         _ => "立即更新"
                     };
@@ -5175,7 +6756,7 @@ namespace OffWorkWidget.WinUI
         FrameworkElement CreateScaleRuler()
         {
             var header = new Grid();
-            scaleLabel = new TextBlock { Text = "挂件大小", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
+            scaleLabel = new TextBlock { Text = "挂件大小", FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Normal, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
             var transparentScale = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
             scaleReadout = new TextBox
             {
@@ -5183,21 +6764,21 @@ namespace OffWorkWidget.WinUI
                 HorizontalAlignment = HorizontalAlignment.Stretch, Height = 22, MinHeight = 0, MinWidth = 0,
                 Padding = new Thickness(2, 1, 2, 1), BorderThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(11), Background = transparentScale,
-                FontSize = 12.5, FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                FontSize = 12.5, FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
                 Foreground = inkBrush, IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
             };
-            scaleReadout.Resources["TextControlBackground"] = transparentScale;
-            scaleReadout.Resources["TextControlBackgroundPointerOver"] = timeHoverBrush;
-            scaleReadout.Resources["TextControlBackgroundFocused"] = selectionBackgroundBrush;
-            scaleReadout.Resources["TextControlBorderBrush"] = transparentScale;
-            scaleReadout.Resources["TextControlBorderBrushPointerOver"] = transparentScale;
-            scaleReadout.Resources["TextControlBorderBrushFocused"] = accentBlue;
-            scaleReadout.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
-            scaleReadout.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(1.25);
+            scaleReadout.Resources.SetResource("TextControlBackground", transparentScale);
+            scaleReadout.Resources.SetResource("TextControlBackgroundPointerOver", timeHoverBrush);
+            scaleReadout.Resources.SetResource("TextControlBackgroundFocused", selectionBackgroundBrush);
+            scaleReadout.Resources.SetResource("TextControlBorderBrush", transparentScale);
+            scaleReadout.Resources.SetResource("TextControlBorderBrushPointerOver", transparentScale);
+            scaleReadout.Resources.SetResource("TextControlBorderBrushFocused", accentBlue);
+            scaleReadout.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+            scaleReadout.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(1.25));
             scaleReadout.Loaded += (_, __) => HideTextBoxClearButton(scaleReadout);
-            scaleReadout.Resources["TextControlForeground"] = inkBrush;
-            scaleReadout.Resources["TextControlForegroundPointerOver"] = inkBrush;
-            scaleReadout.Resources["TextControlForegroundFocused"] = inkBrush;
+            scaleReadout.Resources.SetResource("TextControlForeground", inkBrush);
+            scaleReadout.Resources.SetResource("TextControlForegroundPointerOver", inkBrush);
+            scaleReadout.Resources.SetResource("TextControlForegroundFocused", inkBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(scaleReadout, "挂件大小倍数");
             void CommitScaleInput()
             {
@@ -5444,10 +7025,10 @@ namespace OffWorkWidget.WinUI
                 Glyph = salaryAuthorized ? "\uE890" : "\uED1A", Foreground = subInkBrush
             };
             eyeBtn.Content = salaryVisibilityIcon;
-            eyeBtn.Resources["ButtonBackgroundPointerOver"] = chipHoverBrush;
-            eyeBtn.Resources["ButtonBackgroundPressed"] = chipHoverBrush;
-            eyeBtn.Resources["ButtonForegroundPointerOver"] = inkBrush;
-            eyeBtn.Resources["ButtonForegroundPressed"] = inkBrush;
+            eyeBtn.Resources.SetResource("ButtonBackgroundPointerOver", chipHoverBrush);
+            eyeBtn.Resources.SetResource("ButtonBackgroundPressed", chipHoverBrush);
+            eyeBtn.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+            eyeBtn.Resources.SetResource("ButtonForegroundPressed", inkBrush);
             eyeBtn.Click += async (_, __) =>
             {
                 PopSpringElement(eyeBtn);
@@ -5472,7 +7053,7 @@ namespace OffWorkWidget.WinUI
             var daysLabel = new TextBlock { Text = "计薪天数", FontSize = 14, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
             workDays = CreateInputBox(current.WorkDays.ToString(CultureInfo.InvariantCulture));
             workDays.Width = 136;
-            ToolTipService.SetToolTip(workDays, "每月计薪天数，支持小数");
+            ToolTipService.SetToolTip(workDays, "计薪天数，支持小数");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(workDays, "每月计薪天数");
             Grid.SetRow(daysLabel, 1); grid.Children.Add(daysLabel);
             var daysEditor = InputFocusShadow.Wrap(workDays);
@@ -5481,7 +7062,7 @@ namespace OffWorkWidget.WinUI
             var payLabel = new TextBlock { Text = "每月发薪日", FontSize = 14, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
             payDay = CreateInputBox(current.PayDay.ToString(CultureInfo.InvariantCulture));
             payDay.Width = 136; payDay.PlaceholderText = "1–31";
-            ToolTipService.SetToolTip(payDay, "每月发薪日期，填写1–31");
+            ToolTipService.SetToolTip(payDay, "发薪日 1–31");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(payDay, "每月发薪日，1至31");
             Grid.SetRow(payLabel, 2); grid.Children.Add(payLabel);
             var paydayEditor = InputFocusShadow.Wrap(payDay);
@@ -5509,7 +7090,7 @@ namespace OffWorkWidget.WinUI
             };
             Grid.SetColumn(salaryLayoutSwitch, 1); layoutRow.Children.Add(salaryLayoutSwitch);
             panel.Children.Add(layoutRow);
-            ToolTipService.SetToolTip(salaryLayoutSwitch, "控制桌面薪资列的显示；眼睛按钮只隐藏金额，查看时需验证密码。");
+            ToolTipService.SetToolTip(salaryLayoutSwitch, "在挂件中显示今日已赚");
 
             var durationRow = new Grid { ColumnSpacing = 12, Margin = new Thickness(0, 2, 0, 0) };
             durationRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -5531,8 +7112,8 @@ namespace OffWorkWidget.WinUI
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(amountDurationButton, "金额显示时长，分钟和秒");
             UiTypography.Preserve(amountDurationButton);
-            amountDurationButton.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            amountDurationButton.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            amountDurationButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            amountDurationButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             amountDurationButton.Click += (_, __) => ShowTimeWheel(amountDurationButton, amountDurationDisplay, false, true);
             RefreshSalaryLayoutButton();
             Grid.SetColumn(amountDurationButton, 1); durationRow.Children.Add(amountDurationButton);
@@ -5574,10 +7155,10 @@ namespace OffWorkWidget.WinUI
             };
             foreach (var action in new[] { changePwd, forgotPwd })
             {
-                action.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-                action.Resources["ButtonBackgroundPressed"] = timePressedBrush;
-                action.Resources["ButtonForegroundPointerOver"] = inkBrush;
-                action.Resources["ButtonForegroundPressed"] = inkBrush;
+                action.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                action.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                action.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+                action.Resources.SetResource("ButtonForegroundPressed", inkBrush);
             }
             forgotPwd.Click += async (_, __) =>
             {
@@ -5708,10 +7289,10 @@ namespace OffWorkWidget.WinUI
                 };
                 foreach (string state in new[] { "", "PointerOver", "Pressed" })
                 {
-                    preset.Resources["ToggleButtonBackground" + state] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                    preset.Resources["ToggleButtonBackgroundChecked" + state] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                    preset.Resources["ToggleButtonForegroundChecked" + state] = inkBrush;
-                    preset.Resources["ToggleButtonBorderBrushChecked" + state] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+                    preset.Resources.SetResource("ToggleButtonBackground" + state, new SolidColorBrush(Microsoft.UI.Colors.Transparent));
+                    preset.Resources.SetResource("ToggleButtonBackgroundChecked" + state, new SolidColorBrush(Microsoft.UI.Colors.Transparent));
+                    preset.Resources.SetResource("ToggleButtonForegroundChecked" + state, inkBrush);
+                    preset.Resources.SetResource("ToggleButtonBorderBrushChecked" + state, new SolidColorBrush(Microsoft.UI.Colors.Transparent));
                 }
                 preset.Click += (_, __) => SelectPreset(choice);
                 restPresetButtons.Add(preset); Grid.SetColumn(preset, i); presets.Children.Add(preset);
@@ -5723,6 +7304,25 @@ namespace OffWorkWidget.WinUI
                 else SetWeek(choice == 0 ? doubleRestDays : singleRestDays);
             }
 
+            var presetHoverShift = new TranslateTransform();
+            var presetHover = new Border
+            {
+                Background = timeHoverBrush, CornerRadius = new CornerRadius(8),
+                HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false, Visibility = Visibility.Collapsed, RenderTransform = presetHoverShift
+            };
+            void ShowPresetHover(double x, bool pressed = false)
+            {
+                int index = presets.ActualWidth > 0 && x >= 0 && x < presets.ActualWidth
+                    ? Math.Clamp((int)(x / presets.ActualWidth * restPresetButtons.Count), 0, restPresetButtons.Count - 1) : -1;
+                if (index < 0) { presetHover.Visibility = Visibility.Collapsed; return; }
+                var button = restPresetButtons[index];
+                presetHover.Width = button.ActualWidth;
+                presetHover.Height = button.ActualHeight;
+                presetHoverShift.X = button.TransformToVisual(presets).TransformPoint(default).X;
+                presetHover.Background = pressed ? timePressedBrush : timeHoverBrush;
+                presetHover.Visibility = Visibility.Visible;
+            }
             var presetInput = new Grid
             {
                 Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
@@ -5732,6 +7332,12 @@ namespace OffWorkWidget.WinUI
             Windows.Foundation.Point presetPress = default;
             double presetScrollStart = 0;
             int presetAxis = 0, pressedChoice = -1, lastSlideChoice = -1;
+            presetInput.PointerEntered += (_, e) =>
+            {
+                if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+                    ShowPresetHover(e.GetCurrentPoint(presetInput).Position.X);
+            };
+            presetInput.PointerExited += (_, __) => presetHover.Visibility = Visibility.Collapsed;
             int ChoiceAt(double x) => presets.ActualWidth > 0
                 ? Math.Clamp((int)(x / presets.ActualWidth * restPresetButtons.Count), 0, restPresetButtons.Count - 1) : -1;
             void SlideTo(double x)
@@ -5750,11 +7356,15 @@ namespace OffWorkWidget.WinUI
                 presetAxis = 0;
                 lastSlideChoice = -1;
                 pressedChoice = ChoiceAt(point.Position.X);
+                presetHover.Visibility = Visibility.Collapsed;
+                if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) ShowPresetHover(point.Position.X, true);
                 if (pressedChoice >= 0) restPresetButtons[pressedChoice].Focus(FocusState.Pointer);
                 e.Handled = true;
             };
             presetInput.PointerMoved += (_, e) =>
             {
+                if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
+                    ShowPresetHover(e.GetCurrentPoint(presetInput).Position.X, presetPointer.HasValue && e.GetCurrentPoint(presetInput).Properties.IsLeftButtonPressed);
                 if (presetPointer != e.Pointer.PointerId) return;
                 var point = e.GetCurrentPoint(presetInput).Position;
                 var gesturePoint = e.GetCurrentPoint(windowSurface).Position;
@@ -5775,6 +7385,7 @@ namespace OffWorkWidget.WinUI
                     SelectPreset(pressedChoice);
                 presetPointer = null;
                 presetInput.ReleasePointerCapture(e.Pointer);
+                if (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse) ShowPresetHover(point.X);
                 e.Handled = true;
             };
             presetInput.PointerCanceled += (_, e) =>
@@ -5782,6 +7393,7 @@ namespace OffWorkWidget.WinUI
                 if (presetPointer != e.Pointer.PointerId) return;
                 presetPointer = null;
                 presetInput.ReleasePointerCapture(e.Pointer);
+                presetHover.Visibility = Visibility.Collapsed;
                 UpdateRestPresets();
             };
             presetInput.PointerCaptureLost += (_, e) =>
@@ -5797,6 +7409,7 @@ namespace OffWorkWidget.WinUI
             restPresetTrack = presets;
             var indicatorLayer = new Grid { IsHitTestVisible = false };
             indicatorLayer.Children.Add(restPresetIndicator);
+            indicatorLayer.Children.Add(presetHover);
             indicatorLayer.SizeChanged += (_, e) =>
             {
                 int selected = restPresetButtons.FindIndex(button => button.IsChecked == true);
@@ -5825,9 +7438,8 @@ namespace OffWorkWidget.WinUI
                     FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Stretch,
                     HorizontalContentAlignment = HorizontalAlignment.Center
                 };
-                btn.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-                btn.Resources["ButtonBackgroundPressed"] = timePressedBrush;
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(btn, "大小周本周安排：" + label);
+                ApplySegmentHover(btn);
                 return btn;
             }
             var doubleWeekBtn = MakeWeekPhaseBtn("本周双休");
@@ -5838,11 +7450,15 @@ namespace OffWorkWidget.WinUI
             void SyncWeekPhaseVisual(bool isDouble)
             {
                 doubleWeekBtn.Background = isDouble ? restPresetSelectionBrush : transparentPhase;
+                doubleWeekBtn.BorderBrush = isDouble ? restPresetBorderBrush : transparentPhase;
+                doubleWeekBtn.BorderThickness = new Thickness(isDouble ? 1 : 0);
                 doubleWeekBtn.Foreground = isDouble ? inkBrush : subInkBrush;
-                doubleWeekBtn.FontWeight = isDouble ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+                doubleWeekBtn.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
                 singleWeekBtn.Background = isDouble ? transparentPhase : restPresetSelectionBrush;
+                singleWeekBtn.BorderBrush = isDouble ? transparentPhase : restPresetBorderBrush;
+                singleWeekBtn.BorderThickness = new Thickness(isDouble ? 0 : 1);
                 singleWeekBtn.Foreground = isDouble ? subInkBrush : inkBrush;
-                singleWeekBtn.FontWeight = isDouble ? Microsoft.UI.Text.FontWeights.Normal : Microsoft.UI.Text.FontWeights.SemiBold;
+                singleWeekBtn.FontWeight = Microsoft.UI.Text.FontWeights.Normal;
             }
             void SelectWeekPhase(bool isDouble, Button clicked)
             {
@@ -5887,10 +7503,13 @@ namespace OffWorkWidget.WinUI
                 };
                 foreach (string state in new[] { "", "PointerOver", "Pressed" })
                 {
-                    cb.Resources["ToggleButtonBackgroundChecked" + state] = restPresetSelectionBrush;
-                    cb.Resources["ToggleButtonForegroundChecked" + state] = inkBrush;
-                    cb.Resources["ToggleButtonBorderBrushChecked" + state] = restPresetBorderBrush;
+                    cb.Resources.SetResource("ToggleButtonBackgroundChecked" + state,
+                        state == "PointerOver" ? timeHoverBrush : state == "Pressed" ? timePressedBrush : restPresetSelectionBrush);
+                    cb.Resources.SetResource("ToggleButtonForegroundChecked" + state, inkBrush);
+                    cb.Resources.SetResource("ToggleButtonBorderBrushChecked" + state, restPresetBorderBrush);
                 }
+                cb.Resources.SetResource("ToggleButtonBackgroundPointerOver", timeHoverBrush);
+                cb.Resources.SetResource("ToggleButtonBackgroundPressed", timePressedBrush);
                 void UpdateDay()
                 {
                     bool selected = cb.IsChecked == true;
@@ -5901,7 +7520,6 @@ namespace OffWorkWidget.WinUI
                     cb.Padding = new Thickness(0, selected ? 2 : 0, 0, 0);
                     string description = day + (selected ? "：休息日" : "：工作日");
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(cb, description);
-                    ToolTipService.SetToolTip(cb, description);
                 }
                 void ChangeDay()
                 {
@@ -5948,8 +7566,8 @@ namespace OffWorkWidget.WinUI
             int calendarYear = DateTime.Now.Year;
             holidayStatus = new TextBlock { Text = current.Calendar == null ? "节假日数据未加载" : current.Calendar.Status(calendarYear), FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
             var updateBtn = new Button { Content = "更新", Height = 32, MinWidth = 64, Padding = new Thickness(12, 4, 12, 4), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0), Background = inputBackgroundBrush, Foreground = inkBrush, FontSize = 13 };
-            updateBtn.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            updateBtn.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            updateBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            updateBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             updateBtn.Click += async (_, __) =>
             {
                 if (current.Calendar == null) return;
@@ -5962,10 +7580,10 @@ namespace OffWorkWidget.WinUI
                         current.Calendar.RefreshAsync(calendarYear, true),
                         current.Calendar.RefreshAsync(calendarYear + 1, true),
                         current.Calendar.RefreshAsync(calendarYear + 2, true));
-                    holidayStatus.Text = current.Calendar.Status(calendarYear);
+                    if (!windowClosed) holidayStatus.Text = current.Calendar.Status(calendarYear);
                 }
-                catch { holidayStatus.Text = "更新失败，继续使用本地安排。"; }
-                finally { updateBtn.IsEnabled = true; }
+                catch { if (!windowClosed) holidayStatus.Text = "更新失败，继续使用本地安排。"; }
+                finally { if (!windowClosed) updateBtn.IsEnabled = true; }
             };
             Grid.SetColumn(holidayStatus, 0); holidayStatusRow.Children.Add(holidayStatus);
             Grid.SetColumn(updateBtn, 1); holidayStatusRow.Children.Add(updateBtn);
@@ -5989,8 +7607,8 @@ namespace OffWorkWidget.WinUI
                 Padding = new Thickness(0), MinHeight = 36, HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch
             };
-            adjustmentHeader.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-            adjustmentHeader.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            adjustmentHeader.Resources.SetResource("ButtonBackgroundPointerOver", new SolidColorBrush(Microsoft.UI.Colors.Transparent));
+            adjustmentHeader.Resources.SetResource("ButtonBackgroundPressed", new SolidColorBrush(Microsoft.UI.Colors.Transparent));
             var adjustmentTitle = new Grid { ColumnSpacing = 8 };
             adjustmentTitle.ColumnDefinitions.Add(new ColumnDefinition());
             adjustmentTitle.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -6089,8 +7707,8 @@ namespace OffWorkWidget.WinUI
 
 
 
-                picker.Resources["CalendarDatePickerBackgroundPointerOver"] = timeHoverBrush;
-                picker.Resources["CalendarDatePickerBackgroundPressed"] = timePressedBrush;
+                picker.Resources.SetResource("CalendarDatePickerBackgroundPointerOver", timeHoverBrush);
+                picker.Resources.SetResource("CalendarDatePickerBackgroundPressed", timePressedBrush);
             }
             var fromColumn = new StackPanel { Spacing = 4 };
             fromColumn.Children.Add(new TextBlock { Text = "开始日期", FontSize = 12, Foreground = subInkBrush }); fromColumn.Children.Add(from);
@@ -6100,16 +7718,16 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(toColumn, 1); adjustGrid.Children.Add(toColumn);
 
             var type = new ComboBox { Height = 38, FontSize = 13.5, FontFamily = AppTypography.Ui, Background = inputBackgroundBrush, Foreground = inkBrush, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(9), HorizontalAlignment = HorizontalAlignment.Stretch };
-            type.Resources["ComboBoxBackgroundPointerOver"] = timeHoverBrush;
-            type.Resources["ComboBoxBackgroundPressed"] = timePressedBrush;
+            type.Resources.SetResource("ComboBoxBackgroundPointerOver", timeHoverBrush);
+            type.Resources.SetResource("ComboBoxBackgroundPressed", timePressedBrush);
             type.Items.Add("休息"); type.Items.Add("上班"); type.SelectedIndex = 0;
             Grid.SetRow(type, 1); Grid.SetColumn(type, 0); adjustGrid.Children.Add(type);
 
             var add = new Button { Content = "应用安排", Height = 38, FontSize = 13.5, FontFamily = AppTypography.Ui, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(9), Background = accentBlue, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Stretch };
-            add.Resources["ButtonBackgroundPointerOver"] = updateBtnHoverBrush;
-            add.Resources["ButtonBackgroundPressed"] = updateBtnPressedBrush;
-            add.Resources["ButtonForegroundPointerOver"] = add.Foreground;
-            add.Resources["ButtonForegroundPressed"] = add.Foreground;
+            add.Resources.SetResource("ButtonBackgroundPointerOver", updateBtnHoverBrush);
+            add.Resources.SetResource("ButtonBackgroundPressed", updateBtnPressedBrush);
+            add.Resources.SetResource("ButtonForegroundPointerOver", add.Foreground);
+            add.Resources.SetResource("ButtonForegroundPressed", add.Foreground);
             var adjErr = new TextBlock { Foreground = new SolidColorBrush(Microsoft.UI.Colors.IndianRed), FontSize = 12, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
             add.Click += (_, __) =>
             {
@@ -6314,11 +7932,11 @@ namespace OffWorkWidget.WinUI
                     BorderThickness = new Thickness(0), Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
                     Foreground = subInkBrush, VerticalAlignment = VerticalAlignment.Center
                 };
-                del.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-                del.Resources["ButtonBackgroundPressed"] = timePressedBrush;
-                del.Resources["ButtonForegroundPointerOver"] = inkBrush;
-                del.Resources["ButtonForegroundPressed"] = inkBrush;
-                ToolTipService.SetToolTip(del, "撤销这段日期的手动安排，按每周规则和节假日安排计算。保存后生效。");
+                del.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                del.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                del.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+                del.Resources.SetResource("ButtonForegroundPressed", inkBrush);
+                ToolTipService.SetToolTip(del, "删除此条调休");
                 del.Click += (_, __) => { adjustments.RemoveAll(a => string.CompareOrdinal(a.Date, low) >= 0 && string.CompareOrdinal(a.Date, high) <= 0); RenderAdjustments(); };
                 Grid.SetColumn(txt, 0); row.Children.Add(txt);
                 Grid.SetColumn(del, 1); row.Children.Add(del);
@@ -6366,8 +7984,9 @@ namespace OffWorkWidget.WinUI
                 };
                 foreach (string state in new[] { "", "PointerOver", "Pressed" })
                 {
-                    button.Resources["ToggleButtonBackgroundChecked" + state] = restPresetSelectionBrush;
-                    button.Resources["ToggleButtonForegroundChecked" + state] = inkBrush;
+                    button.Resources.SetResource("ToggleButtonBackgroundChecked" + state,
+                        state == "PointerOver" ? timeHoverBrush : state == "Pressed" ? timePressedBrush : restPresetSelectionBrush);
+                    button.Resources.SetResource("ToggleButtonForegroundChecked" + state, inkBrush);
                 }
                 button.Click += (_, __) =>
                 {
@@ -6377,6 +7996,8 @@ namespace OffWorkWidget.WinUI
                     modeButtons[popup ? 0 : 1].IsChecked = false;
                     UpdatePopupOptionsReveal(popup);
                 };
+                button.Resources.SetResource("ToggleButtonBackgroundPointerOver", timeHoverBrush);
+                button.Resources.SetResource("ToggleButtonBackgroundPressed", timePressedBrush);
                 modeButtons[i] = button;
                 modes.ColumnDefinitions.Add(new ColumnDefinition());
                 Grid.SetColumn(button, i);
@@ -6446,10 +8067,9 @@ namespace OffWorkWidget.WinUI
                 CornerRadius = new CornerRadius(12), Background = inputBackgroundBrush,
                 BorderBrush = dividerBrush, BorderThickness = new Thickness(1), Foreground = inkBrush
             };
-            positionButton.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            positionButton.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            positionButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            positionButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(positionButton, "调整位置");
-            ToolTipService.SetToolTip(positionButton, "打开预览窗口，拖动调整弹窗位置");
             positionButton.Click += (_, __) => ShowPositionPreview(RefreshPositionSummary);
             positionCard.Children.Add(positionButton);
             popupOptions.Children.Add(new Border
@@ -6582,10 +8202,10 @@ namespace OffWorkWidget.WinUI
 
             const double corner = 24;
             var shell = new Grid { RequestedTheme = root.ActualTheme };
-            shell.Resources["ContentControlThemeFontFamily"] = AppTypography.Ui;
+            shell.Resources.SetResource("ContentControlThemeFontFamily", AppTypography.Ui);
             var previewTextStyle = new Style(typeof(TextBlock));
             previewTextStyle.Setters.Add(new Setter(TextBlock.FontFamilyProperty, AppTypography.Ui));
-            shell.Resources[typeof(TextBlock)] = previewTextStyle;
+            shell.Resources.SetResource(typeof(TextBlock), previewTextStyle);
             SystemBackdrop? previewAcrylic = null;
             if (Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController.IsSupported())
             {
@@ -6643,17 +8263,17 @@ namespace OffWorkWidget.WinUI
                 };
                 if (primary)
                 {
-                    button.Resources["ButtonBackgroundPointerOver"] = accentBlue;
-                    button.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 105, 225));
-                    button.Resources["ButtonForegroundPointerOver"] = button.Foreground;
-                    button.Resources["ButtonForegroundPressed"] = button.Foreground;
+                    button.Resources.SetResource("ButtonBackgroundPointerOver", accentBlue);
+                    button.Resources.SetResource("ButtonBackgroundPressed", new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 105, 225)));
+                    button.Resources.SetResource("ButtonForegroundPointerOver", button.Foreground);
+                    button.Resources.SetResource("ButtonForegroundPressed", button.Foreground);
                 }
                 else
                 {
-                    button.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-                    button.Resources["ButtonBackgroundPressed"] = timePressedBrush;
-                    button.Resources["ButtonForegroundPointerOver"] = inkBrush;
-                    button.Resources["ButtonForegroundPressed"] = inkBrush;
+                    button.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                    button.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                    button.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+                    button.Resources.SetResource("ButtonForegroundPressed", inkBrush);
                 }
                 return button;
             }
@@ -6820,11 +8440,11 @@ namespace OffWorkWidget.WinUI
                 Background = inputBackgroundBrush, BorderThickness = new Thickness(0),
                 HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Center
             };
-            button.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            button.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            button.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            button.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, (isWater ? "喝水" : "活动") + "提醒间隔，小时和分钟");
             UiTypography.Preserve(button);
-            ToolTipService.SetToolTip(button, "滚动或输入提醒间隔，1分钟至12小时");
+            ToolTipService.SetToolTip(button, "滚轮或输入（1分–12小时）");
             button.Click += (_, __) => ShowTimeWheelCore(button, label, false, false,
                 value => { if (isWater) waterMinutes = value; else walkMinutes = value; },
                 isWater ? waterMinutes : walkMinutes);
@@ -6879,7 +8499,6 @@ namespace OffWorkWidget.WinUI
             mouseClickThrough = CreateGreenSwitch(current.MouseClickThrough);
             mouseClickThrough.VerticalAlignment = VerticalAlignment.Center;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(mouseClickThrough, "鼠标穿透");
-            ToolTipService.SetToolTip(mouseClickThrough, "开启后点击穿透到桌面；悬停可临时拖动挂件");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(mouseClickThrough, "开启后点击穿透到桌面；悬停可临时拖动挂件");
             throughRow.Children.Add(throughLabels);
             Grid.SetColumn(mouseClickThrough, 1); throughRow.Children.Add(mouseClickThrough);
@@ -6907,7 +8526,7 @@ namespace OffWorkWidget.WinUI
                 if (seconds >= 1) hoverDragHint.Text = $"悬停 {seconds} 秒后可拖动";
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(hoverDragSeconds, "鼠标穿透悬停拖动时长");
-            ToolTipService.SetToolTip(hoverDragSeconds, "鼠标穿透时，悬停该时长即可临时拖动挂件");
+            ToolTipService.SetToolTip(hoverDragSeconds, "穿透时悬停此时长可拖动");
             hoverDragRow.Children.Add(hoverLabels);
             Grid.SetColumn(hoverDragSeconds, 1); hoverDragRow.Children.Add(hoverDragSeconds);
 
@@ -6977,7 +8596,6 @@ namespace OffWorkWidget.WinUI
             stealthClock = CreateGreenSwitch(current.StealthClockMode);
             stealthClock.VerticalAlignment = VerticalAlignment.Center;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(stealthClock, "防窥时钟");
-            ToolTipService.SetToolTip(stealthClock, "隐藏薪资与下班倒计时，伪装为极简桌面时钟");
             stealthRow.Children.Add(stealthLabels);
             Grid.SetColumn(stealthClock, 1); stealthRow.Children.Add(stealthClock);
             behavior.Children.Add(stealthRow);
@@ -7019,8 +8637,8 @@ namespace OffWorkWidget.WinUI
                 HorizontalContentAlignment = HorizontalAlignment.Center,
                 Content = FormatHotkeyLabel(stealthHotkeyValue)
             };
-            stealthHotkeyButton.Resources["ButtonBackgroundPointerOver"] = timeHoverBrush;
-            stealthHotkeyButton.Resources["ButtonBackgroundPressed"] = timePressedBrush;
+            stealthHotkeyButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            stealthHotkeyButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             void UpdateHotkeyButtonVisual()
             {
                 stealthHotkeyButton.Content = recordingStealthHotkey ? "按下快捷键…" : FormatHotkeyLabel(stealthHotkeyValue);
@@ -7100,10 +8718,12 @@ namespace OffWorkWidget.WinUI
                 }
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(stealthHotkeyButton, "防窥快捷键");
-            ToolTipService.SetToolTip(stealthHotkeyButton, "点击后直接按下键盘组合键录入，按 Backspace 清空");
+            ToolTipService.SetToolTip(stealthHotkeyButton, "点击录入，Backspace 清空");
             stealthKeyRow.Children.Add(stealthKeyLabels);
             Grid.SetColumn(stealthHotkeyButton, 1); stealthKeyRow.Children.Add(stealthHotkeyButton);
             behavior.Children.Add(stealthKeyRow);
+            behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
+            behavior.Children.Add(BuildIdleTextRow());
             behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
             behavior.Children.Add(BuildStartupRow());
             prefSummaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis, Height = 18 };
@@ -7121,7 +8741,7 @@ namespace OffWorkWidget.WinUI
             appearanceOptions.Children.Add(CreateOptionsSection("使用偏好", behavior, null, prefSummaryText));
         }
 
-        FrameworkElement CreateOptionsSection(string title, FrameworkElement content, Action? onOpen = null, TextBlock? subtitle = null, FrameworkElement? headerAction = null, Action<Action>? registerEnsureOpen = null, bool scrollToBottomOnOpen = false)
+        FrameworkElement CreateOptionsSection(string title, FrameworkElement content, Action? onOpen = null, TextBlock? subtitle = null, FrameworkElement? headerAction = null, Action<Action>? registerEnsureOpen = null, bool scrollToBottomOnOpen = false, Action<TextBlock>? onTitleCreated = null)
         {
             var section = new StackPanel();
             var transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -7131,8 +8751,8 @@ namespace OffWorkWidget.WinUI
                 Padding = new Thickness(0), MinHeight = subtitle != null ? 44 : 34, HorizontalAlignment = HorizontalAlignment.Stretch,
                 HorizontalContentAlignment = HorizontalAlignment.Stretch
             };
-            header.Resources["ButtonBackgroundPointerOver"] = transparent;
-            header.Resources["ButtonBackgroundPressed"] = transparent;
+            header.Resources.SetResource("ButtonBackgroundPointerOver", transparent);
+            header.Resources.SetResource("ButtonBackgroundPressed", transparent);
             var heading = new Grid();
             heading.ColumnDefinitions.Add(new ColumnDefinition());
             if (headerAction == null)
@@ -7140,21 +8760,25 @@ namespace OffWorkWidget.WinUI
             if (subtitle != null)
             {
                 var labels = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-                labels.Children.Add(new TextBlock
+                var titleBlock = new TextBlock
                 {
                     Text = title, FontSize = 14, LineHeight = 24, LineStackingStrategy = LineStackingStrategy.BlockLineHeight,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush
-                });
+                };
+                onTitleCreated?.Invoke(titleBlock);
+                labels.Children.Add(titleBlock);
                 labels.Children.Add(subtitle);
                 heading.Children.Add(labels);
             }
             else
             {
-                heading.Children.Add(new TextBlock
+                var titleBlock = new TextBlock
                 {
                     Text = title, FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                     Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center
-                });
+                };
+                onTitleCreated?.Invoke(titleBlock);
+                heading.Children.Add(titleBlock);
             }
             var arrow = CreateChevron();
             var rotation = (RotateTransform)arrow.RenderTransform;
@@ -7177,8 +8801,8 @@ namespace OffWorkWidget.WinUI
                     Background = transparent, BorderThickness = new Thickness(0), Padding = new Thickness(0),
                     MinWidth = 0, MinHeight = 0, VerticalAlignment = VerticalAlignment.Center
                 };
-                arrowButton.Resources["ButtonBackgroundPointerOver"] = transparent;
-                arrowButton.Resources["ButtonBackgroundPressed"] = transparent;
+                arrowButton.Resources.SetResource("ButtonBackgroundPointerOver", transparent);
+                arrowButton.Resources.SetResource("ButtonBackgroundPressed", transparent);
                 arrowButton.Content = CreateChevronSurface(arrowButton, arrow);
                 var bar = new Grid { ColumnSpacing = 8 };
                 bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -7207,11 +8831,13 @@ namespace OffWorkWidget.WinUI
             }
             void Animate(object? sender, object args)
             {
-                double p = animationSettings.AnimationsEnabled ? Math.Clamp(clock.Elapsed.TotalMilliseconds / 260, 0, 1) : 1;
-                double eased = p * p * (3 - 2 * p);
+                const double duration = 220.0;
+                double p = animationSettings.AnimationsEnabled ? Math.Clamp(clock.Elapsed.TotalMilliseconds / duration, 0, 1) : 1;
+                double eased = p * p * (3.0 - 2.0 * p);
                 height = from + (target - from) * eased;
-                reveal.Height = height; reveal.Opacity = fromOpacity + ((open ? 1 : 0) - fromOpacity) * eased;
-                rotation.Angle = fromAngle + ((open ? 90 : 0) - fromAngle) * eased;
+                reveal.Height = Math.Max(0, height);
+                reveal.Opacity = fromOpacity + ((open ? 1.0 : 0.0) - fromOpacity) * eased;
+                rotation.Angle = fromAngle + ((open ? 90.0 : 0.0) - fromAngle) * eased;
                 clip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, section.ActualWidth), Math.Max(0, height));
                 reveal.Clip = clip;
                 if (open && scrollToBottomOnOpen && settingsScroll != null && settingsScroll.ScrollableHeight > 0)
@@ -7223,17 +8849,27 @@ namespace OffWorkWidget.WinUI
                 open = !open;
                 if (open) onOpen?.Invoke();
                 if (headerAction != null) headerAction.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
-                from = animating ? height : reveal.Visibility == Visibility.Collapsed ? 0 : reveal.ActualHeight;
-                content.Height = double.NaN;
-                content.Measure(new Windows.Foundation.Size(Math.Max(1, section.ActualWidth), double.PositiveInfinity));
-                double natural = content.DesiredSize.Height;
-                target = open ? natural + reveal.Padding.Top + reveal.Padding.Bottom : 0;
+                from = animating ? height : (reveal.Visibility == Visibility.Collapsed ? 0 : reveal.ActualHeight);
                 fromOpacity = reveal.Visibility == Visibility.Collapsed ? 0 : reveal.Opacity;
                 fromAngle = rotation.Angle;
                 reveal.IsHitTestVisible = open;
                 Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(header, title + (open ? "，收起" : "，展开"));
-                if (!animationSettings.AnimationsEnabled) { Finish(); return; }
-                content.Height = natural; reveal.Visibility = Visibility.Visible;
+                if (open)
+                {
+                    content.Height = double.NaN;
+                    content.Measure(new Windows.Foundation.Size(Math.Max(1, section.ActualWidth), double.PositiveInfinity));
+                    double natural = content.DesiredSize.Height;
+                    target = natural + reveal.Padding.Top + reveal.Padding.Bottom;
+                    if (!animationSettings.AnimationsEnabled) { Finish(); return; }
+                    content.Height = natural;
+                    reveal.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    target = 0;
+                    if (!animationSettings.AnimationsEnabled || from <= 0.5) { Finish(); return; }
+                    reveal.Visibility = Visibility.Visible;
+                }
                 clock.Restart();
                 if (!animating) { animating = true; CompositionTarget.Rendering += Animate; }
                 Animate(null, null!);
@@ -7357,9 +8993,8 @@ namespace OffWorkWidget.WinUI
                 HorizontalContentAlignment = HorizontalAlignment.Center,
                 VerticalAlignment = VerticalAlignment.Center
             };
-            selector.Resources["ButtonBackgroundPointerOver"] = inputBackgroundBrush;
-            selector.Resources["ButtonBackgroundPressed"] = inputBackgroundBrush;
-            ToolTipService.SetToolTip(selector, "选择穿透悬停到点时的特效");
+            selector.Resources.SetResource("ButtonBackgroundPointerOver", inputBackgroundBrush);
+            selector.Resources.SetResource("ButtonBackgroundPressed", inputBackgroundBrush);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(selector, "悬停特效");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(selector, "HoverEffectSelector");
 
@@ -7638,10 +9273,10 @@ namespace OffWorkWidget.WinUI
                 FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
-            save.Resources["ButtonBackgroundPointerOver"] = accentBlue;
-            save.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 105, 225));
-            save.Resources["ButtonForegroundPointerOver"] = save.Foreground;
-            save.Resources["ButtonForegroundPressed"] = save.Foreground;
+            save.Resources.SetResource("ButtonBackgroundPointerOver", accentBlue);
+            save.Resources.SetResource("ButtonBackgroundPressed", new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 105, 225)));
+            save.Resources.SetResource("ButtonForegroundPointerOver", save.Foreground);
+            save.Resources.SetResource("ButtonForegroundPressed", save.Foreground);
             save.Click += Save;
             Grid.SetColumn(save, 0); actions.Children.Add(save);
 
@@ -7652,10 +9287,10 @@ namespace OffWorkWidget.WinUI
                 Background = footerActionBrush, Foreground = inkBrush,
                 HorizontalAlignment = HorizontalAlignment.Stretch
             };
-            cancel.Resources["ButtonBackgroundPointerOver"] = selectionBackgroundBrush;
-            cancel.Resources["ButtonBackgroundPressed"] = selectionBackgroundBrush;
-            cancel.Resources["ButtonForegroundPointerOver"] = inkBrush;
-            cancel.Resources["ButtonForegroundPressed"] = inkBrush;
+            cancel.Resources.SetResource("ButtonBackgroundPointerOver", selectionBackgroundBrush);
+            cancel.Resources.SetResource("ButtonBackgroundPressed", selectionBackgroundBrush);
+            cancel.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+            cancel.Resources.SetResource("ButtonForegroundPressed", inkBrush);
             footerCancel = cancel;
             cancel.Click += (_, __) => CloseSettings();
             Grid.SetColumn(cancel, 1); actions.Children.Add(cancel);
@@ -7668,8 +9303,8 @@ namespace OffWorkWidget.WinUI
             backToTop.RenderTransform = footerArrowScale;
             backToTop.BorderThickness = new Thickness(0);
             backToTop.Background = footerActionBrush;
-            backToTop.Resources["ButtonBackgroundPointerOver"] = selectionBackgroundBrush;
-            backToTop.Resources["ButtonBackgroundPressed"] = selectionBackgroundBrush;
+            backToTop.Resources.SetResource("ButtonBackgroundPointerOver", selectionBackgroundBrush);
+            backToTop.Resources.SetResource("ButtonBackgroundPressed", selectionBackgroundBrush);
             backToTop.Opacity = 0; backToTop.IsEnabled = false; backToTop.IsHitTestVisible = false; backToTop.IsTabStop = false;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAccessibilityView(backToTop, Microsoft.UI.Xaml.Automation.Peers.AccessibilityView.Raw);
             Grid.SetColumn(backToTop, 1); actions.Children.Add(backToTop);
@@ -7728,12 +9363,12 @@ namespace OffWorkWidget.WinUI
                 HorizontalAlignment = HorizontalAlignment.Stretch,
                 UseSystemFocusVisuals = false
             };
-            box.Resources["TextControlBackgroundFocused"] = selectionBackgroundBrush;
-            box.Resources["TextControlBackgroundPointerOver"] = timeHoverBrush;
+            box.Resources.SetResource("TextControlBackgroundFocused", selectionBackgroundBrush);
+            box.Resources.SetResource("TextControlBackgroundPointerOver", timeHoverBrush);
             foreach (string state in new[] { "", "PointerOver", "Focused", "Disabled" })
-                box.Resources["TextControlBorderBrush" + state] = transparentBorder;
-            box.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
-            box.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+                box.Resources.SetResource("TextControlBorderBrush" + state, transparentBorder);
+            box.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+            box.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(0));
             void CenterContent()
             {
                 box.ApplyTemplate();
@@ -7917,8 +9552,11 @@ namespace OffWorkWidget.WinUI
                 AutomaticAppearance = automatic,
                 NightMode = night,
                 PetId = petId,
-                CompactCardWithoutPet = compactCardWithoutPet.IsOn,
-                ShowStatsCard = showStatsCardSwitch.IsOn,
+                CompactCardWithoutPet = compactCardWithoutPetValue,
+                ShowStatsCard = showStatsCardValue,
+                IdleTextDimEnabled = idleTextDimEnabled,
+                HideAllText = hideAllText,
+                IdleTextOpacity = idleTextOpacity,
                 HideAmount = current.HideAmount,
                 ShowSalaryLayout = current.ShowSalaryLayout,
                 ShowCoinJar = showCoinJar?.IsOn ?? current.ShowCoinJar,
@@ -8014,6 +9652,7 @@ namespace OffWorkWidget.WinUI
             raisedForActivation = true;
             SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0003); // HWND_TOPMOST, no resize or move
             SetForegroundWindow(hwnd);
+            UpdateWindowContour();
         }
 
         [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr after, int x, int y, int width, int height, uint flags);

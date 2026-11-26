@@ -19,9 +19,9 @@ internal static class InputFocusShadow
         input.UseSystemFocusVisuals = false;
         var transparent = new SolidColorBrush(Colors.Transparent);
         foreach (string state in new[] { "", "PointerOver", "Focused", "Disabled" })
-            input.Resources["TextControlBorderBrush" + state] = transparent;
-        input.Resources["TextControlBorderThemeThickness"] = new Thickness(0);
-        input.Resources["TextControlBorderThemeThicknessFocused"] = new Thickness(0);
+            input.Resources.SetResource("TextControlBorderBrush" + state, transparent);
+        input.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
+        input.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(0));
 
         var ringBrush = new SolidColorBrush();
         var focusRing = new Border

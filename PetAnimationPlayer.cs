@@ -1,8 +1,9 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
@@ -29,6 +30,7 @@ internal sealed class PetAnimationPlayer : IDisposable
     Action? loopCompleted;
     internal const int TriggerQuietMilliseconds = 1000;
     const int EnterMilliseconds = 220, ReturnMilliseconds = 240;
+    static readonly SemaphoreSlim loadGate = new(2, 2);
 
     PetAnimationPlayer(Image target, byte[] frames, int width, int height, int count, int fps)
     {
@@ -38,34 +40,52 @@ internal sealed class PetAnimationPlayer : IDisposable
         pixels = bitmap.PixelBuffer.AsStream();
     }
 
-    internal static async Task<PetAnimationPlayer> LoadAsync(Image target, string path)
+    internal static async Task<PetAnimationPlayer> LoadAsync(Image target, string path, CancellationToken cancellationToken = default)
     {
         var dispatcher = target.DispatcherQueue;
-        var data = await Task.Run(() =>
+        await loadGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
         {
-            using var file = File.OpenRead(path);
-            using Stream decompressor = path.EndsWith(".br", StringComparison.OrdinalIgnoreCase)
-                ? new BrotliStream(file, CompressionMode.Decompress)
-                : new GZipStream(file, CompressionMode.Decompress);
-            using var reader = new BinaryReader(decompressor);
-            if (new string(reader.ReadChars(8)) != "OWPET001") throw new InvalidDataException("Invalid pet animation header.");
-            int w = reader.ReadInt32(), h = reader.ReadInt32(), n = reader.ReadInt32(), rate = reader.ReadInt32();
-            if (w < 1 || w > 512 || h < 1 || h > 512 || n < 1 || n > 1000 || rate < 1 || rate > 60)
-                throw new InvalidDataException("Invalid pet animation dimensions.");
-            int length = checked(w * h * 4 * n);
-            if (length > 100 * 1024 * 1024) throw new InvalidDataException("Pet animation is too large.");
-            var bytes = new byte[length];
-            decompressor.ReadExactly(bytes);
-            if (decompressor.ReadByte() != -1) throw new InvalidDataException("Unexpected pet animation data.");
-            return (bytes, w, h, n, rate);
-        });
-        var ready = new TaskCompletionSource<PetAnimationPlayer>(TaskCreationOptions.RunContinuationsAsynchronously);
-        if (!dispatcher.TryEnqueue(() =>
-        {
-            try { ready.SetResult(new PetAnimationPlayer(target, data.bytes, data.w, data.h, data.n, data.rate)); }
-            catch (Exception ex) { ready.SetException(ex); }
-        })) throw new InvalidOperationException("The pet window is closing.");
-        return await ready.Task.ConfigureAwait(false);
+            var data = await Task.Run(() =>
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                using var file = File.OpenRead(path);
+                using Stream decompressor = path.EndsWith(".br", StringComparison.OrdinalIgnoreCase)
+                    ? new BrotliStream(file, CompressionMode.Decompress)
+                    : new GZipStream(file, CompressionMode.Decompress);
+                using var reader = new BinaryReader(decompressor);
+                if (new string(reader.ReadChars(8)) != "OWPET001") throw new InvalidDataException("Invalid pet animation header.");
+                int w = reader.ReadInt32(), h = reader.ReadInt32(), n = reader.ReadInt32(), rate = reader.ReadInt32();
+                if (w < 1 || w > 512 || h < 1 || h > 512 || n < 1 || n > 1000 || rate < 1 || rate > 60)
+                    throw new InvalidDataException("Invalid pet animation dimensions.");
+                int length = checked(w * h * 4 * n);
+                if (length > 100 * 1024 * 1024) throw new InvalidDataException("Pet animation is too large.");
+                cancellationToken.ThrowIfCancellationRequested();
+                var bytes = new byte[length];
+                for (int offset = 0; offset < length;)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    int chunk = Math.Min(65536, length - offset);
+                    decompressor.ReadExactly(bytes.AsSpan(offset, chunk));
+                    offset += chunk;
+                }
+                if (decompressor.ReadByte() != -1) throw new InvalidDataException("Unexpected pet animation data.");
+                return (bytes, w, h, n, rate);
+            }, cancellationToken).ConfigureAwait(false);
+            var ready = new TaskCompletionSource<PetAnimationPlayer>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!dispatcher.TryEnqueue(() =>
+            {
+                try
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    ready.SetResult(new PetAnimationPlayer(target, data.bytes, data.w, data.h, data.n, data.rate));
+                }
+                catch (OperationCanceledException) { ready.SetCanceled(cancellationToken); }
+                catch (Exception ex) { ready.SetException(ex); }
+            })) throw new InvalidOperationException("The pet window is closing.");
+            return await ready.Task.ConfigureAwait(false);
+        }
+        finally { loadGate.Release(); }
     }
 
     internal void ShowPoster()

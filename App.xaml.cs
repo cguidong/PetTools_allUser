@@ -8,6 +8,11 @@ namespace OffWorkWidget.WinUI;
 public partial class App : Application
 {
     private MainWindow? window;
+    static readonly object diagnosticGate = new();
+    static string DiagnosticFolder => Path.Combine(
+        Environment.GetEnvironmentVariable("OFFWORKWIDGET_TEST_DATA") ??
+        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OffWorkWidget"),
+        "diagnostics");
     public App()
     {
         try { Directory.SetCurrentDirectory(AppContext.BaseDirectory); } catch { }
@@ -16,7 +21,10 @@ public partial class App : Application
         // Threads outside the XAML dispatcher do not reach UnhandledException;
         // record them instead of leaving an unexplained process exit.
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>
-            RecordEvent("unhandled-appdomain " + (e.ExceptionObject as Exception)?.GetType().Name + " terminating=" + e.IsTerminating);
+        {
+            if (e.ExceptionObject is Exception error) RecordFailure(error);
+            RecordEvent("unhandled-appdomain terminating=" + e.IsTerminating);
+        };
         System.Threading.Tasks.TaskScheduler.UnobservedTaskException += (_, e) =>
         {
             string detail = e.Exception.InnerException?.ToString() ?? e.Exception.ToString();
@@ -68,15 +76,15 @@ public partial class App : Application
     {
         try
         {
-            string folder = Path.Combine(
-                Environment.GetEnvironmentVariable("OFFWORKWIDGET_TEST_DATA") ??
-                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "OffWorkWidget"),
-                "diagnostics");
-            Directory.CreateDirectory(folder);
-            string path = Path.Combine(folder, "lifecycle.log");
-            var info = new System.IO.FileInfo(path);
-            if (info.Exists && info.Length > 96 * 1024) System.IO.File.Delete(path);
-            File.AppendAllText(path, DateTime.Now.ToString("O") + " " + note + Environment.NewLine, new System.Text.UTF8Encoding(false));
+            lock (diagnosticGate)
+            {
+                string folder = DiagnosticFolder;
+                Directory.CreateDirectory(folder);
+                string path = Path.Combine(folder, "lifecycle.log");
+                var info = new FileInfo(path);
+                if (info.Exists && info.Length > 96 * 1024) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("O") + " " + note + Environment.NewLine, new System.Text.UTF8Encoding(false));
+            }
         }
         catch { }
     }
@@ -84,9 +92,16 @@ public partial class App : Application
     {
         try
         {
-            string folder=Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),"OffWorkWidget","diagnostics");
-            Directory.CreateDirectory(folder);
-            File.AppendAllText(Path.Combine(folder,"startup-errors.log"),DateTime.Now.ToString("O")+Environment.NewLine+error.GetType().FullName+" HResult="+error.HResult.ToString("X8")+Environment.NewLine+(error is Microsoft.UI.Xaml.Markup.XamlParseException ? error.Message+Environment.NewLine : "")+error.StackTrace+Environment.NewLine,new System.Text.UTF8Encoding(true));
+            lock (diagnosticGate)
+            {
+                string folder = DiagnosticFolder;
+                Directory.CreateDirectory(folder);
+                string path = Path.Combine(folder, "startup-errors.log");
+                if (new FileInfo(path) is { Exists: true, Length: > 1024 * 1024 }) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("O") + Environment.NewLine +
+                    "HResult=" + error.HResult.ToString("X8") + Environment.NewLine + error + Environment.NewLine,
+                    new System.Text.UTF8Encoding(true));
+            }
         }
         catch { }
     }

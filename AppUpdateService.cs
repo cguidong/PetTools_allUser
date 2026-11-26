@@ -80,7 +80,7 @@ public sealed class AppUpdateService : IDisposable
     string? errorMessage;
     string? failureLogPath;
     int updateRunning;
-    bool disposed;
+    volatile bool disposed;
 
     public event Action<UpdateUiSnapshot>? StateChanged;
 
@@ -343,7 +343,7 @@ public sealed class AppUpdateService : IDisposable
             }
 
             // 4. Write independent updater script and hand off before exiting
-            SetPhase(UpdatePhase.PreparingInstall, 1.0, "校验通过，正在准备静默安装…", null, null);
+            SetPhase(UpdatePhase.PreparingInstall, 1.0, "校验完成，正在静默更新并自动重启（约 3~5 秒）…", null, null);
             string installDir = AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
             string appExePath = Path.Combine(installDir, "OffWorkWidget.WinUI.exe");
             string logsDir = Path.Combine(updatesRoot, "logs");
@@ -371,7 +371,9 @@ public sealed class AppUpdateService : IDisposable
             if (updaterProcess == null)
                 throw new InvalidOperationException("无法启动独立更新进程。");
 
+            try { File.WriteAllText(Path.Combine(updatesRoot, "just-updated.txt"), target.Version ?? "", new UTF8Encoding(false)); } catch { }
             App.RecordEvent($"update-handoff version={target.Version} log={setupLogPath}");
+            await Task.Delay(550).ConfigureAwait(false);
             prepareAndExitForInstall();
         }
         catch (OperationCanceledException) when (dlToken.IsCancellationRequested)
@@ -1054,6 +1056,23 @@ try {{
         try { if (File.Exists(path)) File.Delete(path); } catch { }
     }
 
+    public string? ConsumeJustUpdatedVersion()
+    {
+        try
+        {
+            string marker = Path.Combine(dataFolder, "updates", "just-updated.txt");
+            if (!File.Exists(marker)) return null;
+            string ver = (File.ReadAllText(marker, Encoding.UTF8) ?? "").Trim();
+            SafeDeleteFile(marker);
+            if (string.IsNullOrEmpty(ver)) return null;
+            string cur = currentVersionText ?? "";
+            if (!string.Equals(ver.TrimStart('v', 'V'), cur.TrimStart('v', 'V'), StringComparison.OrdinalIgnoreCase))
+                return null;
+            return ver.TrimStart('v', 'V');
+        }
+        catch { return null; }
+    }
+
     public static void CopyUpdateState(OffWorkWidget.Settings from, OffWorkWidget.Settings to)
     {
         to.UpdateLastAttemptUtc = from.UpdateLastAttemptUtc;
@@ -1074,7 +1093,9 @@ try {{
         disposed = true;
         try { lifetimeCts.Cancel(); } catch { }
         lifetimeCts.Dispose();
-        checkGate.Dispose();
+        // An in-flight check still owns this gate and releases it in finally.
+        // SemaphoreSlim owns no kernel handle here; let it be collected after
+        // those operations complete instead of racing their Release calls.
         if (ownsHttpClient)
         {
             http.Dispose();

@@ -78,6 +78,9 @@ namespace OffWorkWidget
         public string PetId = "polar-bear";
         public bool CompactCardWithoutPet = true;
         public bool ShowStatsCard = true;
+        public bool IdleTextDimEnabled = false;
+        public bool HideAllText = false;
+        public int IdleTextOpacity = 25;
         public bool UseChinaHolidays = true;
         internal ChinaHolidayCalendar? Calendar;
         public int RestDays = 65; // Sunday = bit 0, Saturday = bit 6.
@@ -360,9 +363,38 @@ namespace OffWorkWidget
         public static decimal EarnedSince(DateTime startDate, DateTime now, Settings s)
         {
             decimal total = 0;
-            for (DateTime day = startDate.Date; day < now.Date; day = day.AddDays(1))
-                if (WorkingDay(day, s)) total += s.Salary / s.WorkDays;
-            return total + Earned(now, s);
+            int count = CountWorkingDays(startDate.Date, now.Date, s);
+            if (count > 0)
+            {
+                try { total = s.Salary / s.WorkDays * count; }
+                catch (OverflowException) { total = decimal.MaxValue; }
+            }
+            return AddNonnegativeClamped(total, Earned(now, s));
+        }
+        static int CountWorkingDays(DateTime start, DateTime end, Settings s)
+        {
+            int days = (end - start).Days;
+            if (days <= 0) return 0;
+            // Weekly schedules repeat after 7 days, alternating weekends after
+            // 14. Count whole cycles once, then correct only explicit overrides.
+            int cycle = s.AlternatingWeekends ? 14 : 7;
+            int count = 0, cycleWorkdays = 0;
+            bool Scheduled(DateTime date) => (RestDaysForWeek(date, s) & (1 << (int)date.DayOfWeek)) == 0;
+            if (days >= cycle)
+            {
+                for (int i = 0; i < cycle; i++) if (Scheduled(start.AddDays(i))) cycleWorkdays++;
+                count = days / cycle * cycleWorkdays;
+            }
+            for (int i = 0; i < days % cycle; i++) if (Scheduled(start.AddDays(i))) count++;
+            var exceptions = new System.Collections.Generic.HashSet<DateTime>();
+            if (s.DateAdjustments != null) foreach (var adjustment in s.DateAdjustments)
+                if (adjustment != null && DateTime.TryParseExact(adjustment.Date, "yyyy-MM-dd", CultureInfo.InvariantCulture,
+                    DateTimeStyles.None, out DateTime date) && date >= start && date < end) exceptions.Add(date);
+            if (s.UseChinaHolidays && s.Calendar != null) foreach (DateTime date in s.Calendar.KnownDates)
+                if (date >= start && date < end) exceptions.Add(date);
+            foreach (DateTime date in exceptions)
+                count += (WorkingDay(date, s) ? 1 : 0) - (Scheduled(date) ? 1 : 0);
+            return count;
         }
         // Wish progress uses a fixed anchor so it never drops back at payday.
         public static decimal WishEarned(DateTime now, Settings s)
@@ -376,8 +408,18 @@ namespace OffWorkWidget
             decimal pool = WishEarned(now, s);
             if (s.Wishes != null) foreach (var wish in s.Wishes)
                 if (wish != null && !string.IsNullOrWhiteSpace(wish.Name) && wish.Target > 0 && wish.Saved >= 0)
-                    pool += Math.Max(0, wish.Saved);
+                    pool = AddNonnegativeClamped(pool, Math.Max(0, wish.Saved));
             return pool;
+        }
+        static decimal AddNonnegativeClamped(decimal left, decimal right) =>
+            right > decimal.MaxValue - left ? decimal.MaxValue : left + right;
+
+        public static decimal RemainingWorkdays(decimal remaining, decimal dailyWage)
+        {
+            if (remaining <= 0 || dailyWage <= 0) return 0;
+            // Both inputs may be valid decimals while their quotient overflows.
+            if (dailyWage < 1 && remaining > decimal.MaxValue * dailyWage) return decimal.MaxValue;
+            return Math.Ceiling(remaining / dailyWage);
         }
         public static decimal[] AllocateWishProgress(System.Collections.Generic.IReadOnlyList<WishEntry>? wishes, string allocation, decimal pool)
         {

@@ -11,7 +11,8 @@ using Microsoft.UI.Xaml.Media;
 namespace OffWorkWidget.WinUI;
 
 // Retain native ToggleSwitch keyboard, click, and automation behavior while
-// driving both knob Translation and track Opacity from one single source of truth.
+// driving knob Translation, track Opacity, and pressed Liquid Glass morph
+// directly on the Composition layer so WinUI VisualStates can never desync or stick.
 internal static class SettingsSwitchStyle
 {
     const double KnobOnOffset = 20;
@@ -30,6 +31,10 @@ internal static class SettingsSwitchStyle
 
         FrameworkElement? rootEl = null;
         FrameworkElement? knob = null;
+        FrameworkElement? knobVisual = null;
+        FrameworkElement? whiteKnob = null;
+        FrameworkElement? glassKnob = null;
+        FrameworkElement? knobShadow = null;
         Microsoft.UI.Xaml.Shapes.Rectangle? track = null;
         Thumb? thumb = null;
         bool pointerActive = false;
@@ -43,6 +48,8 @@ internal static class SettingsSwitchStyle
 
         var trackFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(150) };
         var knobSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(180) };
+        var pressFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) };
+        var pressScale = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(160) };
 
         void ApplyVisuals(bool animate, double? overrideX = null)
         {
@@ -59,6 +66,31 @@ internal static class SettingsSwitchStyle
             }
         }
 
+        void ApplyPressedVisual(bool pressed, bool animate)
+        {
+            if (whiteKnob != null)
+            {
+                whiteKnob.OpacityTransition = animate ? pressFade : null;
+                whiteKnob.Opacity = pressed ? 0.0 : 1.0;
+            }
+            if (glassKnob != null)
+            {
+                glassKnob.OpacityTransition = animate ? pressFade : null;
+                glassKnob.Opacity = pressed ? 1.0 : 0.0;
+            }
+            if (knobShadow != null)
+            {
+                knobShadow.OpacityTransition = animate ? pressFade : null;
+                knobShadow.Opacity = pressed ? 0.3 : 1.0;
+            }
+            if (knobVisual != null)
+            {
+                knobVisual.CenterPoint = new Vector3(15f, 10f, 0f);
+                knobVisual.ScaleTransition = animate ? pressScale : null;
+                knobVisual.Scale = pressed ? new Vector3(1.5f, 1.6f, 1f) : Vector3.One;
+            }
+        }
+
         void OnPointerPressed(object sender, PointerRoutedEventArgs args)
         {
             if (rootEl == null || !toggle.IsEnabled) return;
@@ -72,13 +104,14 @@ internal static class SettingsSwitchStyle
             pressStartX = pt.Position.X;
             dragStartX = toggle.IsOn ? KnobOnOffset : 0;
             dragX = dragStartX;
+            ApplyPressedVisual(pressed: true, animate: true);
         }
 
         void OnPointerMoved(object sender, PointerRoutedEventArgs args)
         {
             if (!pointerActive || rootEl == null || args.Pointer.PointerId != activePointerId) return;
             double dx = args.GetCurrentPoint(rootEl).Position.X - pressStartX;
-            if (!dragMoved && Math.Abs(dx) >= 3.0)
+            if (!dragMoved && Math.Abs(dx) >= 7.0)
             {
                 dragMoved = true;
                 dragging = true;
@@ -90,7 +123,6 @@ internal static class SettingsSwitchStyle
                     rootEl.CapturePointer(args.Pointer);
                 }
                 finally { switchingCapture = false; }
-                VisualStateManager.GoToState(toggle, "Pressed", true);
             }
             if (!dragMoved) return;
             dragX = Math.Clamp(dragStartX + dx, 0, KnobOnOffset);
@@ -105,12 +137,12 @@ internal static class SettingsSwitchStyle
             pointerActive = false;
             dragging = false;
             dragMoved = false;
+            ApplyPressedVisual(pressed: false, animate: true);
             if (wasDragged)
             {
                 switchingCapture = true;
                 try { rootEl?.ReleasePointerCapture(args.Pointer); }
                 finally { switchingCapture = false; }
-                VisualStateManager.GoToState(toggle, toggle.IsEnabled ? "Normal" : "Disabled", true);
                 if (!canceled && toggle.IsOn != dragTarget)
                     toggle.IsOn = dragTarget;
                 ApplyVisuals(animate: true);
@@ -142,6 +174,10 @@ internal static class SettingsSwitchStyle
             }
             rootEl = null;
             knob = null;
+            knobVisual = null;
+            whiteKnob = null;
+            glassKnob = null;
+            knobShadow = null;
             track = null;
             thumb = null;
             pointerActive = false;
@@ -150,19 +186,19 @@ internal static class SettingsSwitchStyle
             switchingCapture = false;
         }
 
-        toggle.Toggled += (_, __) =>
+        void EnsureAttached(bool forceReattach = false)
         {
-            if (!dragging) ApplyVisuals(animate: true);
-        };
-        toggle.Unloaded += (_, __) => Detach();
-        toggle.Loaded += (_, __) =>
-        {
+            if (rootEl != null && !forceReattach) return;
             toggle.ApplyTemplate();
             if (VisualTreeHelper.GetChildrenCount(toggle) == 0) return;
             var root = (FrameworkElement)VisualTreeHelper.GetChild(toggle, 0);
             Detach();
             rootEl = root;
             knob = root.FindName("SwitchKnob") as FrameworkElement;
+            knobVisual = root.FindName("KnobVisual") as FrameworkElement;
+            whiteKnob = root.FindName("WhiteKnob") as FrameworkElement;
+            glassKnob = root.FindName("GlassKnob") as FrameworkElement;
+            knobShadow = root.FindName("KnobShadow") as FrameworkElement;
             track = root.FindName("SwitchKnobBounds") as Microsoft.UI.Xaml.Shapes.Rectangle;
             thumb = root.FindName("SwitchThumb") as Thumb;
             root.AddHandler(UIElement.PointerPressedEvent, pressedHandler, true);
@@ -171,14 +207,35 @@ internal static class SettingsSwitchStyle
             root.AddHandler(UIElement.PointerCanceledEvent, canceledHandler, true);
             root.AddHandler(UIElement.PointerCaptureLostEvent, canceledHandler, true);
             ApplyVisuals(animate: false);
-            if (root.FindName("GlassKnob") is Border glass && glass.Background is not LiquidGlassBrush)
+            ApplyPressedVisual(pressed: false, animate: false);
+            if (glassKnob is Border glass && glass.Background is not LiquidGlassBrush)
                 glass.Background = new LiquidGlassBrush
                 {
                     BlurAmount = 0, RefThickness = 6, RefFactor = 1.3, RefDispersion = 0,
                     ShapeRadius = 1, ShapeRoundness = 2, GlareFactor = 45, GlareRange = 65, GlareHardness = 0, GlareConvergence = 25, GlareOppositeFactor = 55,
                     RefFresnelRange = 32, RefFresnelHardness = 0, RefFresnelFactor = 8, TintA = 0
                 };
+        }
+
+        toggle.Toggled += (_, __) =>
+        {
+            EnsureAttached();
+            if (!dragging) ApplyVisuals(animate: true);
         };
+        toggle.IsEnabledChanged += (_, __) =>
+        {
+            if (!toggle.IsEnabled)
+            {
+                pointerActive = false;
+                dragging = false;
+                dragMoved = false;
+                ApplyPressedVisual(pressed: false, animate: false);
+            }
+        };
+        toggle.Unloaded += (_, __) => Detach();
+        toggle.Loaded += (_, __) => EnsureAttached(forceReattach: true);
+        toggle.SizeChanged += (_, __) => { if (rootEl == null && toggle.ActualWidth > 0) EnsureAttached(); };
+        toggle.PointerEntered += (_, __) => { if (rootEl == null) EnsureAttached(); };
         return toggle;
     }
 
@@ -196,15 +253,7 @@ internal static class SettingsSwitchStyle
           <VisualStateGroup.Transitions><VisualTransition GeneratedDuration="0:0:0.16" /></VisualStateGroup.Transitions>
           <VisualState x:Name="Normal" />
           <VisualState x:Name="PointerOver" />
-          <VisualState x:Name="Pressed">
-            <VisualState.Setters>
-              <Setter Target="WhiteKnob.Opacity" Value="0" />
-              <Setter Target="GlassKnob.Opacity" Value="1" />
-              <Setter Target="KnobShadow.Opacity" Value="0.3" />
-              <Setter Target="KnobStretch.ScaleX" Value="1.5" />
-              <Setter Target="KnobStretch.ScaleY" Value="1.6" />
-            </VisualState.Setters>
-          </VisualState>
+          <VisualState x:Name="Pressed" />
           <VisualState x:Name="Disabled"><VisualState.Setters><Setter Target="SwitchRoot.Opacity" Value="0.45" /></VisualState.Setters></VisualState>
         </VisualStateGroup>
         <VisualStateGroup x:Name="ToggleStates">
@@ -217,8 +266,7 @@ internal static class SettingsSwitchStyle
         <Border x:Name="OuterBorder" Width="54" Height="24" CornerRadius="12" Background="{ThemeResource SettingsSwitchOff}" />
         <Rectangle x:Name="SwitchKnobBounds" Width="54" Height="24" RadiusX="12" RadiusY="12" Fill="#FF34C759" Opacity="0" />
         <Grid x:Name="SwitchKnob" Width="34" Height="24" HorizontalAlignment="Left">
-          <Grid Width="30" Height="20" RenderTransformOrigin="0.5,0.5">
-            <Grid.RenderTransform><ScaleTransform x:Name="KnobStretch" /></Grid.RenderTransform>
+          <Grid x:Name="KnobVisual" Width="30" Height="20">
             <Border x:Name="KnobShadow" CornerRadius="10" Background="#18000000" Margin="0,1,0,-1" />
             <Border x:Name="GlassKnob" CornerRadius="10" Opacity="0" />
             <Border x:Name="WhiteKnob" CornerRadius="10" Background="White" />

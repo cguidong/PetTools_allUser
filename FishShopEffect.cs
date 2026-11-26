@@ -50,7 +50,11 @@ public sealed partial class MainWindow
                 }
             }
             catch { }
-            frame.UriSource = new Uri($"ms-appx:///assets/shop-effects/{name}.png");
+            if (disposed || exiting) return;
+            try { frame.UriSource = new Uri($"ms-appx:///assets/shop-effects/{name}.png"); }
+            catch (Exception error) when (error is System.Runtime.InteropServices.COMException ||
+                error is InvalidOperationException || error is ArgumentException)
+            { App.RecordFailure(error); }
         }
         BitmapImage[] LoadFrames(string species)
         {

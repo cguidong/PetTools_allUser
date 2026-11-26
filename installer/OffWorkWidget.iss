@@ -5,7 +5,7 @@
   #error OutputDir is required
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.1.61"
+  #define AppVersion "1.1.63"
 #endif
 #ifndef MinWindowsVersion
   #define MinWindowsVersion "10.0.19041"

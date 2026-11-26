@@ -54,13 +54,14 @@ namespace OffWorkWidget
         };
 
         internal bool IsValid => Count is >= 2 and <= 55 && Speed is >= .3 and <= 2.2 &&
-            Size is >= .5 and <= 1.8 && Opacity is >= 20 and <= 100 && Wind is >= -1.5 and <= 1.5;
+            Size is >= .5 and <= 1.8 && Opacity is >= 0 and <= 100 && Wind is >= -1.5 and <= 1.5;
 
         internal bool IsValidFor(int effect)
         {
             var (min, max) = GetCountRange(effect);
+            int minOp = effect == 23 ? 0 : 20;
             return Count >= min && Count <= max && Speed is >= .3 and <= 2.2 &&
-                Size is >= .5 and <= 1.8 && Opacity is >= 20 and <= 100 && Wind is >= -1.5 and <= 1.5;
+                Size is >= .5 and <= 1.8 && Opacity >= minOp && Opacity <= 100 && Wind is >= -1.5 and <= 1.5;
         }
     }
 
@@ -171,13 +172,25 @@ namespace OffWorkWidget
         static int GetBreedingCycleTargetDays(int birthCyclesCompleted) =>
             birthCyclesCompleted == 0 ? Koi3DBreedingFirstCycleDays : Koi3DBreedingCycleDays;
 
+        public enum Koi3DBirthOutcome
+        {
+            None = 0,
+            NormalBirth = 1,
+            RareMutation = 2,
+            Dystocia = 3,
+            FullPondCoins = 4,
+            FullPondTransmute = 5
+        }
+
         sealed class Koi3DBreedingState
         {
             public List<int> FishDays { get; set; } = new() { 0, 0 };
             public List<int> FishVariants { get; set; } = new() { 0, 1 };
             public List<int> FishAdultDays { get; set; } = new() { Koi3DBreedingFirstCycleDays, Koi3DBreedingFirstCycleDays };
+            public List<string> FishNames { get; set; } = new() { "", "" };
             public int CycleFeedDays { get; set; }
             public int BirthCyclesCompleted { get; set; }
+            public bool PendingBirth { get; set; }
             public int MissedWorkdays { get; set; }
             public string PausedSinceDate { get; set; } = "";
             public string LastFeedDate { get; set; } = "";
@@ -190,8 +203,8 @@ namespace OffWorkWidget
             1 => "招财鎏金",
             2 => "水墨昭和",
             3 => "冰瓷青鲤",
-            4 => "紫霞琉璃",
-            5 => "墨玉龙鲤",
+            4 => "琉璃金鲤",
+            5 => "墨玉金龙",
             _ => "经典红白"
         };
 
@@ -221,6 +234,35 @@ namespace OffWorkWidget
             : days >= 20 ? "锦鲤"
             : days >= 10 ? "游鲤"
             : "幼鲤";
+
+        static string NormalizeKoiName(string? name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "";
+            string trimmed = name.Replace("\r", "").Replace("\n", "").Replace("\t", " ").Trim();
+            return trimmed.Length > 8 ? trimmed[..8] : trimmed;
+        }
+
+        internal static string FormatKoiDisplayName(int variant, string? customName)
+        {
+            string vName = Koi3DVariantName(variant);
+            string n = NormalizeKoiName(customName);
+            return string.IsNullOrEmpty(n) ? vName : $"{n}（{vName}）";
+        }
+
+        internal string Koi3DSingleName => NormalizeKoiName(ReadMeta("koi3d_single_name"));
+
+        internal void SetKoi3DSingleName(string? name)
+        {
+            string normalized = NormalizeKoiName(name);
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                WriteMeta("koi3d_single_name", normalized);
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+        }
 
         internal void SetKoi3DSingleVariant(int variant)
         {
@@ -265,6 +307,7 @@ namespace OffWorkWidget
                     FishDays = new List<int> { seedDays, seedDays },
                     FishVariants = new List<int> { 0, 1 },
                     FishAdultDays = new List<int> { Koi3DBreedingFirstCycleDays, Koi3DBreedingFirstCycleDays },
+                    FishNames = new List<string> { "", "" },
                     CycleFeedDays = Math.Min(seedDays, Koi3DBreedingFirstCycleDays - 1),
                     BirthCyclesCompleted = 0,
                     LastFeedDate = ReadMeta("koi3d_last_feed_date") ?? today,
@@ -293,7 +336,15 @@ namespace OffWorkWidget
                 state.FishVariants.RemoveRange(state.FishDays.Count, state.FishVariants.Count - state.FishDays.Count);
             for (int i = 0; i < state.FishVariants.Count; i++)
                 state.FishVariants[i] = Math.Clamp(state.FishVariants[i], 0, 5);
-            state.CycleFeedDays = Math.Clamp(state.CycleFeedDays, 0, GetBreedingCycleTargetDays(state.BirthCyclesCompleted) - 1);
+            state.FishNames ??= new List<string>();
+            while (state.FishNames.Count < state.FishDays.Count)
+                state.FishNames.Add("");
+            if (state.FishNames.Count > state.FishDays.Count)
+                state.FishNames.RemoveRange(state.FishDays.Count, state.FishNames.Count - state.FishDays.Count);
+            for (int i = 0; i < state.FishNames.Count; i++)
+                state.FishNames[i] = NormalizeKoiName(state.FishNames[i]);
+            int targetDays = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
+            state.CycleFeedDays = Math.Clamp(state.CycleFeedDays, 0, state.PendingBirth ? targetDays : targetDays - 1);
             return state;
         }
 
@@ -326,7 +377,7 @@ namespace OffWorkWidget
             return result;
         }
 
-        internal (int FishCount, int CycleFeedDays, int CycleTargetDays, bool FedToday, double PrimaryScale, string LastEvent, string DetailTooltip) GetKoi3DBreedingSummary()
+        internal (int FishCount, int CycleFeedDays, int CycleTargetDays, bool FedToday, bool PendingBirth, double PrimaryScale, string LastEvent, string DetailTooltip) GetKoi3DBreedingSummary()
         {
             var state = LoadKoi3DBreedingState();
             string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
@@ -339,11 +390,12 @@ namespace OffWorkWidget
                 double scale = BreedingDaysToScale(d, adult);
                 if (scale > primaryScale) primaryScale = scale;
                 if (i > 0) sb.Append('\n');
-                sb.Append($"#{i + 1} {Koi3DVariantName(state.FishVariants[i])} · {d}/{adult}天 ({scale:0.00}×)");
+                string displayName = FormatKoiDisplayName(state.FishVariants[i], state.FishNames[i]);
+                sb.Append($"#{i + 1} {displayName} · {d}/{adult}天 ({scale:0.00}×)");
             }
             sb.Append("\n繁殖有概率孵出隐藏星尘鱼");
             int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
-            return (state.FishDays.Count, state.CycleFeedDays, cycleTarget, state.LastFeedDate == today, primaryScale, state.LastEvent ?? "", sb.ToString());
+            return (state.FishDays.Count, state.CycleFeedDays, cycleTarget, state.LastFeedDate == today, state.PendingBirth, primaryScale, state.LastEvent ?? "", sb.ToString());
         }
 
         internal bool EvaluateKoi3DBreedingHunger(Settings? settings = null)
@@ -421,6 +473,7 @@ namespace OffWorkWidget
                             state.FishDays.RemoveAt(victimIdx);
                             if (victimIdx < state.FishVariants.Count) state.FishVariants.RemoveAt(victimIdx);
                             if (victimIdx < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(victimIdx);
+                            if (victimIdx < state.FishNames.Count) state.FishNames.RemoveAt(victimIdx);
                             lostCount++;
                         }
                     }
@@ -464,102 +517,22 @@ namespace OffWorkWidget
                     state.LastEvalDate = today;
                     state.LastEvent = "";
 
-                    int awardedBonusCoins = 0;
                     int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
-                    if (state.CycleFeedDays >= cycleTarget)
+                    if (!state.PendingBirth && state.CycleFeedDays >= cycleTarget)
                     {
-                        state.CycleFeedDays = 0;
-                        string? rareBornName = null;
-                        int PickBabyVariant()
-                        {
-                            // 2% 极低概率触发基因变异：孵出自带淡金星尘尾迹的「紫霞琉璃」或「墨玉龙鲤」
-                            if (Random.Shared.NextDouble() < 0.02)
-                            {
-                                var missingRare = new List<int>(2);
-                                if (!state.FishVariants.Contains(4)) missingRare.Add(4);
-                                if (!state.FishVariants.Contains(5)) missingRare.Add(5);
-                                int rare = missingRare.Count > 0
-                                    ? missingRare[Random.Shared.Next(0, missingRare.Count)]
-                                    : (Random.Shared.Next(0, 2) == 0 ? 4 : 5);
-                                rareBornName = Koi3DVariantName(rare);
-                                WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
-                                return rare;
-                            }
-                            // 优先补齐池内尚未集齐的常规四色，方便凑齐四色同堂
-                            var missing = new List<int>(4);
-                            for (int v = 0; v < 4; v++)
-                            {
-                                if (!state.FishVariants.Contains(v)) missing.Add(v);
-                            }
-                            return missing.Count > 0
-                                ? missing[Random.Shared.Next(0, missing.Count)]
-                                : Random.Shared.Next(0, 4);
-                        }
-                        if (state.FishDays.Count >= Koi3DBreedingMaxFish)
-                        {
-                            // 满池「锦鲤献瑞」：全池欢庆并随机赠 20~50 金币
-                            int reward = Random.Shared.Next(20, 51);
-                            int bal = CoinBalance;
-                            int credit = Math.Min(reward, Math.Max(0, CoinBalanceLimit - bal));
-                            if (credit > 0)
-                            {
-                                WriteMetaInt("coins_balance", bal + credit);
-                                awardedBonusCoins = credit;
-                            }
-                            bornNewFish = true; // 触发满池大庆祝水花与泡泡
-                            state.LastEvent = credit > 0
-                                ? $"锦鲤献瑞，获赠 {credit} 金币"
-                                : "锦鲤献瑞（金币已满）";
-                        }
-                        else if (state.BirthCyclesCompleted == 0)
-                        {
-                            state.FishDays.Add(0);
-                            state.FishVariants.Add(PickBabyVariant());
-                            state.FishAdultDays.Add(Koi3DBreedingAdultDays);
-                            bornNewFish = true;
-                            state.LastEvent = rareBornName != null ? $"稀有变异！孵出「{rareBornName}」" : $"喂满 {Koi3DBreedingFirstCycleDays} 天，喜添 1 条小锦鲤！";
-                        }
-                        else
-                        {
-                            bool dystocia = Random.Shared.NextDouble() < 0.05;
-                            if (dystocia)
-                            {
-                                // 5% 概率 1 条鱼难产：只生 1 条崽，且若超出 2 条底线则失去 1 条难产鱼
-                                if (state.FishDays.Count > Koi3DBreedingMinFish)
-                                {
-                                    state.FishDays.RemoveAt(0);
-                                    if (state.FishVariants.Count > 0) state.FishVariants.RemoveAt(0);
-                                    if (state.FishAdultDays.Count > 0) state.FishAdultDays.RemoveAt(0);
-                                }
-                                if (state.FishDays.Count < Koi3DBreedingMaxFish)
-                                {
-                                    state.FishDays.Add(0);
-                                    state.FishVariants.Add(PickBabyVariant());
-                                    state.FishAdultDays.Add(Koi3DBreedingAdultDays);
-                                    bornNewFish = true;
-                                }
-                                state.LastEvent = rareBornName != null ? $"1 条鱼难产，孵出稀有「{rareBornName}」" : "产崽时 1 条鱼难产，新增 1 条小锦鲤";
-                            }
-                            else
-                            {
-                                int born = 0;
-                                for (int b = 0; b < 2 && state.FishDays.Count < Koi3DBreedingMaxFish; b++)
-                                {
-                                    state.FishDays.Add(0);
-                                    state.FishVariants.Add(PickBabyVariant());
-                                    state.FishAdultDays.Add(Koi3DBreedingAdultDays);
-                                    born++;
-                                }
-                                bornNewFish = born > 0;
-                                state.LastEvent = rareBornName != null ? $"稀有变异！孵出「{rareBornName}」" : (born > 0 ? $"喂满 {Koi3DBreedingCycleDays} 天，双喜临门新增 {born} 条小锦鲤！" : $"鱼池已达 {Koi3DBreedingMaxFish} 条满池上限");
-                            }
-                        }
-                        state.BirthCyclesCompleted++;
+                        state.CycleFeedDays = cycleTarget;
+                        state.PendingBirth = true;
+                        state.LastEvent = state.FishDays.Count >= Koi3DBreedingMaxFish
+                            ? "满池已喂满，点「锦鲤献瑞」揭晓！"
+                            : "已喂满周期，点「点我接生」揭晓！";
+                    }
+                    else if (state.PendingBirth)
+                    {
+                        state.CycleFeedDays = cycleTarget;
                     }
                     SaveKoi3DBreedingState(state);
                     WriteMeta("koi3d_last_feed_date", today);
                     Execute("COMMIT");
-                    if (awardedBonusCoins > 0) BalanceChanged?.Invoke();
                 }
                 catch { Execute("ROLLBACK"); throw; }
                 EffectParametersChanged?.Invoke();
@@ -585,6 +558,314 @@ namespace OffWorkWidget
             EffectParametersChanged?.Invoke();
             return true;
         }
+        internal Koi3DBirthOutcome ConfirmKoi3DBirth(out string eventMessage, out int highlightVariant, bool bypassPendingCheck = false)
+        {
+            eventMessage = "";
+            highlightVariant = 0;
+            if (!Koi3DBreedingEnabled) return Koi3DBirthOutcome.None;
+
+            Koi3DBirthOutcome outcome = Koi3DBirthOutcome.None;
+            int awardedBonusCoins = 0;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
+                if (!bypassPendingCheck && !state.PendingBirth && state.CycleFeedDays < cycleTarget)
+                {
+                    Execute("ROLLBACK");
+                    return Koi3DBirthOutcome.None;
+                }
+
+                state.PendingBirth = false;
+                state.CycleFeedDays = 0;
+
+                string? rareBornName = null;
+                int rareBornId = 0;
+                int PickBabyVariant()
+                {
+                    if (Random.Shared.NextDouble() < 0.02)
+                    {
+                        var missingRare = new List<int>(2);
+                        if (!state.FishVariants.Contains(4)) missingRare.Add(4);
+                        if (!state.FishVariants.Contains(5)) missingRare.Add(5);
+                        int rare = missingRare.Count > 0
+                            ? missingRare[Random.Shared.Next(0, missingRare.Count)]
+                            : (Random.Shared.Next(0, 2) == 0 ? 4 : 5);
+                        rareBornId = rare;
+                        rareBornName = Koi3DVariantName(rare);
+                        WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
+                        return rare;
+                    }
+                    var missing = new List<int>(4);
+                    for (int v = 0; v < 4; v++)
+                    {
+                        if (!state.FishVariants.Contains(v)) missing.Add(v);
+                    }
+                    return missing.Count > 0
+                        ? missing[Random.Shared.Next(0, missing.Count)]
+                        : Random.Shared.Next(0, 4);
+                }
+
+                if (state.FishDays.Count >= Koi3DBreedingMaxFish)
+                {
+                    int reward = Random.Shared.Next(20, 51);
+                    int bal = CoinBalance;
+                    int credit = Math.Min(reward, Math.Max(0, CoinBalanceLimit - bal));
+                    if (credit > 0)
+                    {
+                        WriteMetaInt("coins_balance", bal + credit);
+                        awardedBonusCoins = credit;
+                    }
+
+                    // 满池献瑞：4% 概率触发「祥瑞蜕变」，将 1 条普通锦鲤蜕变为未集齐的隐藏星尘鱼
+                    var missingRare = new List<int>(2);
+                    if (!state.FishVariants.Contains(4)) missingRare.Add(4);
+                    if (!state.FishVariants.Contains(5)) missingRare.Add(5);
+                    int regularIdx = -1;
+                    int bestDays = -1;
+                    for (int i = 0; i < state.FishVariants.Count; i++)
+                    {
+                        if (state.FishVariants[i] < 4 && state.FishDays[i] >= bestDays)
+                        {
+                            bestDays = state.FishDays[i];
+                            regularIdx = i;
+                        }
+                    }
+
+                    if (missingRare.Count > 0 && regularIdx >= 0 && Random.Shared.NextDouble() < 0.04)
+                    {
+                        int rare = missingRare[Random.Shared.Next(0, missingRare.Count)];
+                        state.FishVariants[regularIdx] = rare;
+                        WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
+                        string rName = Koi3DVariantName(rare);
+                        highlightVariant = rare;
+                        outcome = Koi3DBirthOutcome.FullPondTransmute;
+                        state.LastEvent = credit > 0
+                            ? $"祥瑞蜕变！「{rName}」现世，赠 {credit} 金币"
+                            : $"祥瑞蜕变！1 条锦鲤化为「{rName}」";
+                    }
+                    else
+                    {
+                        outcome = Koi3DBirthOutcome.FullPondCoins;
+                        state.LastEvent = credit > 0 ? $"锦鲤献瑞，获赠 {credit} 金币" : "锦鲤献瑞（金币已满）";
+                    }
+                }
+                else if (state.BirthCyclesCompleted == 0)
+                {
+                    int v = PickBabyVariant();
+                    state.FishDays.Add(0);
+                    state.FishVariants.Add(v);
+                    state.FishAdultDays.Add(Koi3DBreedingAdultDays);
+                    state.FishNames.Add("");
+                    if (rareBornName != null)
+                    {
+                        highlightVariant = rareBornId;
+                        outcome = Koi3DBirthOutcome.RareMutation;
+                        state.LastEvent = $"稀有变异！孵出「{rareBornName}」";
+                    }
+                    else
+                    {
+                        highlightVariant = v;
+                        outcome = Koi3DBirthOutcome.NormalBirth;
+                        state.LastEvent = $"顺产！喜添 1 条{Koi3DVariantName(v)}小锦鲤";
+                    }
+                }
+                else
+                {
+                    bool dystocia = Random.Shared.NextDouble() < 0.05;
+                    if (dystocia)
+                    {
+                        if (state.FishDays.Count > Koi3DBreedingMinFish)
+                        {
+                            state.FishDays.RemoveAt(0);
+                            if (state.FishVariants.Count > 0) state.FishVariants.RemoveAt(0);
+                            if (state.FishAdultDays.Count > 0) state.FishAdultDays.RemoveAt(0);
+                            if (state.FishNames.Count > 0) state.FishNames.RemoveAt(0);
+                        }
+                        if (state.FishDays.Count < Koi3DBreedingMaxFish)
+                        {
+                            int v = PickBabyVariant();
+                            state.FishDays.Add(0);
+                            state.FishVariants.Add(v);
+                            state.FishAdultDays.Add(Koi3DBreedingAdultDays);
+                            state.FishNames.Add("");
+                            highlightVariant = rareBornName != null ? rareBornId : v;
+                        }
+                        outcome = rareBornName != null ? Koi3DBirthOutcome.RareMutation : Koi3DBirthOutcome.Dystocia;
+                        state.LastEvent = rareBornName != null
+                            ? $"1 条鱼难产，孵出稀有「{rareBornName}」"
+                            : "惊险难产：失去 1 条大鱼，保住 1 条小崽";
+                    }
+                    else
+                    {
+                        int born = 0;
+                        int lastV = 0;
+                        for (int b = 0; b < 2 && state.FishDays.Count < Koi3DBreedingMaxFish; b++)
+                        {
+                            lastV = PickBabyVariant();
+                            state.FishDays.Add(0);
+                            state.FishVariants.Add(lastV);
+                            state.FishAdultDays.Add(Koi3DBreedingAdultDays);
+                            state.FishNames.Add("");
+                            born++;
+                        }
+                        if (rareBornName != null)
+                        {
+                            highlightVariant = rareBornId;
+                            outcome = Koi3DBirthOutcome.RareMutation;
+                            state.LastEvent = $"稀有变异！孵出「{rareBornName}」";
+                        }
+                        else
+                        {
+                            highlightVariant = lastV;
+                            outcome = Koi3DBirthOutcome.NormalBirth;
+                            state.LastEvent = born > 0 ? $"顺产双喜！新增 {born} 条小锦鲤" : "鱼池已满";
+                        }
+                    }
+                }
+
+                state.BirthCyclesCompleted++;
+                eventMessage = state.LastEvent;
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+                if (awardedBonusCoins > 0) BalanceChanged?.Invoke();
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+            return outcome;
+        }
+
+        internal (int Index, int Variant, int Days, int AdultDays, double Scale, string CustomName, string VariantName)[] GetKoi3DBreedingFishList()
+        {
+            var state = LoadKoi3DBreedingState();
+            var list = new (int Index, int Variant, int Days, int AdultDays, double Scale, string CustomName, string VariantName)[state.FishDays.Count];
+            for (int i = 0; i < state.FishDays.Count; i++)
+            {
+                int v = state.FishVariants[i];
+                int d = state.FishDays[i];
+                int adult = GetFishAdultDays(state, i);
+                double scale = BreedingDaysToScale(d, adult);
+                list[i] = (i, v, d, adult, scale, state.FishNames[i], Koi3DVariantName(v));
+            }
+            return list;
+        }
+
+        internal bool SetKoi3DBreedingFishName(int index, string? name)
+        {
+            if (!Koi3DBreedingEnabled) return false;
+            string normalized = NormalizeKoiName(name);
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                if (index < 0 || index >= state.FishDays.Count)
+                {
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                if (state.FishNames[index] == normalized)
+                {
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                state.FishNames[index] = normalized;
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+            return true;
+        }
+
+        internal bool AdminRemoveKoi3DFish(int index, out string message)
+        {
+            message = "";
+            if (!Koi3DAdminUnlockAllRare || !Koi3DBreedingEnabled) return false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                if (state.FishDays.Count <= Koi3DBreedingMinFish)
+                {
+                    Execute("ROLLBACK");
+                    message = $"保底至少保留 {Koi3DBreedingMinFish} 条鱼";
+                    return false;
+                }
+                if (index < 0 || index >= state.FishDays.Count)
+                {
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                string removedName = FormatKoiDisplayName(state.FishVariants[index], index < state.FishNames.Count ? state.FishNames[index] : "");
+                state.FishDays.RemoveAt(index);
+                if (index < state.FishVariants.Count) state.FishVariants.RemoveAt(index);
+                if (index < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(index);
+                if (index < state.FishNames.Count) state.FishNames.RemoveAt(index);
+                state.LastEvent = $"已移除 #{index + 1} {removedName}（可重新接生）";
+                message = state.LastEvent;
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+            return true;
+        }
+
+        internal Koi3DBirthOutcome AdminForceKoi3DBirth(bool forceRare, out string eventMessage, out int highlightVariant)
+        {
+            eventMessage = "";
+            highlightVariant = 0;
+            if (!Koi3DAdminUnlockAllRare || !Koi3DBreedingEnabled) return Koi3DBirthOutcome.None;
+
+            if (!forceRare)
+                return ConfirmKoi3DBirth(out eventMessage, out highlightVariant, bypassPendingCheck: true);
+
+            // Force a rare stardust mutation (or full-pond transmutation if already at 6 fish) for admin preview
+            Koi3DBirthOutcome outcome;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                state.PendingBirth = false;
+                state.CycleFeedDays = 0;
+                var missingRare = new List<int>(2);
+                if (!state.FishVariants.Contains(4)) missingRare.Add(4);
+                if (!state.FishVariants.Contains(5)) missingRare.Add(5);
+                int rare = missingRare.Count > 0
+                    ? missingRare[Random.Shared.Next(0, missingRare.Count)]
+                    : (Random.Shared.Next(0, 2) == 0 ? 4 : 5);
+                WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
+                string rName = Koi3DVariantName(rare);
+                highlightVariant = rare;
+
+                if (state.FishDays.Count >= Koi3DBreedingMaxFish)
+                {
+                    int targetIdx = state.FishVariants.FindIndex(v => v < 4);
+                    if (targetIdx < 0) targetIdx = state.FishVariants.Count - 1;
+                    state.FishVariants[targetIdx] = rare;
+                    outcome = Koi3DBirthOutcome.FullPondTransmute;
+                    state.LastEvent = $"祥瑞蜕变！1 条锦鲤化为「{rName}」";
+                }
+                else
+                {
+                    state.FishDays.Add(0);
+                    state.FishVariants.Add(rare);
+                    state.FishAdultDays.Add(Koi3DBreedingAdultDays);
+                    state.FishNames.Add("");
+                    outcome = Koi3DBirthOutcome.RareMutation;
+                    state.LastEvent = $"稀有变异！孵出「{rName}」";
+                }
+                state.BirthCyclesCompleted++;
+                eventMessage = state.LastEvent;
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+            }
+            catch { Execute("ROLLBACK"); throw; }
+            EffectParametersChanged?.Invoke();
+            return outcome;
+        }
+
         void RefundRetiredEffects()
         {
             Execute("BEGIN IMMEDIATE");

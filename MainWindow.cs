@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
@@ -161,7 +161,7 @@ public sealed partial class MainWindow : Window
     readonly System.Collections.Generic.HashSet<Storyboard> coinStories = new();
     Border? activeCoinUpgrade;
     readonly TextBlock caption = new TextBlock { FontSize = 14, CharacterSpacing = 15, FontFamily = AppTypography.Ui, FontWeight = Microsoft.UI.Text.FontWeights.Normal };
-    readonly TextBlock countdown = new TextBlock { FontSize = 31, CharacterSpacing = -15, FontWeight = Microsoft.UI.Text.FontWeights.Bold, FontFamily = AppTypography.Numeric, Margin = new Thickness(0, 3, 0, 8) };
+    readonly TextBlock countdown = new TextBlock { FontSize = 31, CharacterSpacing = -15, FontWeight = Microsoft.UI.Text.FontWeights.Medium, FontFamily = AppTypography.Numeric, Margin = new Thickness(0, 3, 0, 8) };
     readonly StreamingText captionStream, countdownStream;
     readonly TextBlock rest = new TextBlock(), pay = new TextBlock(), earned = new TextBlock();
     readonly System.Collections.Generic.List<TextBlock> statTitles = new();
@@ -486,8 +486,9 @@ public sealed partial class MainWindow : Window
         surface.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler(OnSurfaceKeyDown), handledEventsToo: true);
         surface.RightTapped += OnSurfaceRightTapped;
         card.PointerPressed += OnCardPointerPressed;
+        card.PointerEntered += (_, __) => { cardPointerInside = true; UpdateTextIdleOpacity(); };
         card.PointerMoved += OnCardPointerMoved;
-        card.PointerExited += (_, __) => glass.SetInteraction(0, 0, false);
+        card.PointerExited += (_, __) => { glass.SetInteraction(0, 0, false); cardPointerInside = false; UpdateTextIdleOpacity(); };
         card.PointerReleased += OnCardPointerReleased;
         card.PointerCaptureLost += OnCardPointerCaptureLost;
         card.PointerCanceled += OnCardPointerCaptureLost;
@@ -671,9 +672,20 @@ public sealed partial class MainWindow : Window
         body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(132) });
         body.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         body.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        var text = new StackPanel { Spacing = 0, VerticalAlignment = VerticalAlignment.Center };
+        var text = new StackPanel
+        {
+            Spacing = 0,
+            VerticalAlignment = VerticalAlignment.Center,
+            ScaleTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(420) }
+        };
+        captionStream.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
+        countdownStream.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(420) };
+        stats.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
+        text.SizeChanged += (_, __) => text.CenterPoint = new System.Numerics.Vector3((float)(text.ActualWidth * 0.5), (float)(text.ActualHeight * 0.5), 0f);
+        textLayer = text;
+        countdownBreathHost = new Border { Child = countdownStream };
         caption.Foreground = headingForeground; countdown.Foreground = headingForeground;
-        text.Children.Add(captionStream); text.Children.Add(countdownStream);
+        text.Children.Add(captionStream); text.Children.Add(countdownBreathHost);
         var restPage = Stat("距休息", rest); var payPage = Stat("距发薪", pay);
         restPage.IsHitTestVisible = false;
         payPage.IsHitTestVisible = false;
@@ -686,10 +698,10 @@ public sealed partial class MainWindow : Window
         earningsEye.Foreground = statsForeground;
         earningsEye.Background = eyeGlass;
         earningsEye.CornerRadius = new CornerRadius(100);
-        earningsEye.Resources["ButtonBackgroundPointerOver"] = eyeHoverGlass;
-        earningsEye.Resources["ButtonBackgroundPressed"] = eyePressedGlass;
-        earningsEye.Resources["ButtonForegroundPointerOver"] = statsForeground;
-        earningsEye.Resources["ButtonForegroundPressed"] = statsForeground;
+        earningsEye.Resources.SetResource("ButtonBackgroundPointerOver", eyeHoverGlass);
+        earningsEye.Resources.SetResource("ButtonBackgroundPressed", eyePressedGlass);
+        earningsEye.Resources.SetResource("ButtonForegroundPointerOver", statsForeground);
+        earningsEye.Resources.SetResource("ButtonForegroundPressed", statsForeground);
         earningsEye.Click += async (_, __) =>
         {
             PopEyeButton();
@@ -828,23 +840,28 @@ public sealed partial class MainWindow : Window
         });
         jarHost.Children.Add(jarFloat);
 
-        coinBankButton.Content = new Viewbox { Width = 19, Height = 21, Stretch = Stretch.Uniform, Child = jarHost };
+        coinJarVisualHost = new Viewbox { Width = 19, Height = 21, Stretch = Stretch.Uniform, Child = jarHost, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) } };
+        coinBankButton.Content = coinJarVisualHost;
         coinBankButton.Padding = new Thickness(0); coinBankButton.MinWidth = coinBankButton.MinHeight = 0;
         coinBankButton.BorderThickness = new Thickness(0); coinBankButton.Background = new SolidColorBrush(Colors.Transparent);
         coinBankButton.IsTabStop = false;
         coinBankButton.UseSystemFocusVisuals = false;
         coinBankButton.FocusVisualPrimaryThickness = new Thickness(0);
         coinBankButton.FocusVisualSecondaryThickness = new Thickness(0);
-        coinBankButton.Resources["ButtonBackgroundPointerOver"] = new SolidColorBrush(Colors.Transparent);
-        coinBankButton.Resources["ButtonBackgroundPressed"] = new SolidColorBrush(Colors.Transparent);
+        coinBankButton.Resources.SetResource("ButtonBackgroundPointerOver", new SolidColorBrush(Colors.Transparent));
+        coinBankButton.Resources.SetResource("ButtonBackgroundPressed", new SolidColorBrush(Colors.Transparent));
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(coinBankButton, "查看可用金币");
         coinBankButton.DoubleTapped += (_, e) => e.Handled = true;
         coinBankButton.RenderTransform = coinJarPosition;
+        coinBankBalance.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) };
+        coinBankBalance.Opacity = 0;
+        coinBankButton.PointerEntered += (_, __) => { coinJarHovered = true; ShowCoinBankBalance(fromHover: true); };
+        coinBankButton.PointerExited += (_, __) => { coinJarHovered = false; if (!coinJarClickPinned) HideCoinBankBalance(); };
         coinBankButton.AddHandler(UIElement.PointerPressedEvent, new PointerEventHandler(CoinJarPointerPressed), true);
         coinBankButton.AddHandler(UIElement.PointerMovedEvent, new PointerEventHandler(CoinJarPointerMoved), true);
         coinBankButton.AddHandler(UIElement.PointerReleasedEvent, new PointerEventHandler(CoinJarPointerReleased), true);
         coinBankButton.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(CoinJarPointerCaptureLost), true);
-        coinBankButton.Click += (_, __) => { if (!coinJarPointerDown && !suppressCoinJarClick) ShowCoinBankBalance(); };
+        coinBankButton.Click += (_, __) => { if (!coinJarMoved && !suppressCoinJarClick) ShowCoinBankBalance(fromHover: false); };
         surface.SizeChanged += (_, __) => ApplyCoinJarPosition();
         coinBankButton.Loaded += (_, __) =>
         {
@@ -884,7 +901,7 @@ public sealed partial class MainWindow : Window
     void CoinJarPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         if (!e.GetCurrentPoint(coinBankButton).Properties.IsLeftButtonPressed) return;
-        coinJarPointerDown = true; coinJarMoved = false; suppressCoinJarClick = true;
+        coinJarPointerDown = true; coinJarMoved = false; suppressCoinJarClick = false;
         coinJarPressPoint = e.GetCurrentPoint(surface).Position;
         coinJarPressPosition = new Point(coinJarPosition.X, coinJarPosition.Y);
         coinBankButton.CapturePointer(e.Pointer);
@@ -898,6 +915,7 @@ public sealed partial class MainWindow : Window
         double dx = point.X - coinJarPressPoint.X, dy = point.Y - coinJarPressPoint.Y;
         if (!coinJarMoved && dx * dx + dy * dy < 16 * PhysicalScale * PhysicalScale) { e.Handled = true; return; }
         coinJarMoved = true;
+        suppressCoinJarClick = true;
         double inset = 12 * PhysicalScale;
         double maxX = Math.Max(inset, surface.ActualWidth - coinBankButton.Width - inset);
         double maxY = Math.Max(inset, surface.ActualHeight - coinBankButton.Height - inset);
@@ -917,7 +935,12 @@ public sealed partial class MainWindow : Window
         bool moved = coinJarMoved;
         coinJarPointerDown = false;
         coinBankButton.ReleasePointerCapture(e.Pointer);
-        if (moved) Save(); else ShowCoinBankBalance();
+        if (moved) Save();
+        else
+        {
+            suppressCoinJarClick = true;
+            ShowCoinBankBalance(fromHover: false);
+        }
         DispatcherQueue.TryEnqueue(() => suppressCoinJarClick = false);
         e.Handled = true;
     }
@@ -925,8 +948,9 @@ public sealed partial class MainWindow : Window
     void CoinJarPointerCaptureLost(object sender, PointerRoutedEventArgs e)
     {
         if (!coinJarPointerDown) return;
+        bool moved = coinJarMoved;
         coinJarPointerDown = false;
-        if (coinJarMoved) Save();
+        if (moved) Save();
         DispatcherQueue.TryEnqueue(() => suppressCoinJarClick = false);
     }
 
@@ -984,12 +1008,29 @@ public sealed partial class MainWindow : Window
     }
 
 
-    void ShowCoinBankBalance()
+    UIElement? coinJarVisualHost;
+    bool coinJarHovered, coinJarClickPinned;
+
+    void HideCoinBankBalance(bool immediate = false)
     {
-        if (coinBankBalance.Visibility == Visibility.Visible)
+        coinJarClickPinned = false;
+        coinBankTimer?.Stop();
+        if (immediate)
         {
-            coinBankTimer?.Stop();
+            coinBankBalance.Opacity = 0;
             coinBankBalance.Visibility = Visibility.Collapsed;
+        }
+        else if (coinBankBalance.Visibility == Visibility.Visible)
+        {
+            coinBankBalance.Opacity = 0;
+        }
+    }
+
+    void ShowCoinBankBalance(bool fromHover = false)
+    {
+        if (!fromHover && coinJarClickPinned && coinBankBalance.Visibility == Visibility.Visible && coinBankBalance.Opacity > 0.5)
+        {
+            HideCoinBankBalance();
             return;
         }
         try { coinBankBalanceText.Text = "可用金币  " + privacy.CoinBalance.ToString("N0", CultureInfo.InvariantCulture); }
@@ -997,12 +1038,23 @@ public sealed partial class MainWindow : Window
         UpdateCoinJarFill();
         coinBankBalance.Visibility = Visibility.Visible;
         PositionCoinBankBalance();
+        coinBankBalance.Opacity = 1;
+        if (fromHover)
+        {
+            coinBankTimer?.Stop();
+            return;
+        }
+        coinJarClickPinned = true;
         if (coinBankTimer == null)
         {
             coinBankTimer = DispatcherQueue.CreateTimer();
             coinBankTimer.Interval = TimeSpan.FromSeconds(4);
             coinBankTimer.IsRepeating = false;
-            coinBankTimer.Tick += (_, __) => coinBankBalance.Visibility = Visibility.Collapsed;
+            coinBankTimer.Tick += (_, __) =>
+            {
+                coinJarClickPinned = false;
+                if (!coinJarHovered) coinBankBalance.Opacity = 0;
+            };
         }
         coinBankTimer.Stop(); coinBankTimer.Start();
     }
@@ -1044,7 +1096,7 @@ public sealed partial class MainWindow : Window
     {
         if (statsCorePages.Count == 0) return;
         var allWishes = ValidWishes();
-        decimal wishPool = Logic.WishPool(DateTime.Now, settings);
+        decimal wishPool = allWishes.Count == 0 ? 0 : Logic.WishPool(DateTime.Now, settings);
         var wishProgress = Logic.AllocateWishProgress(allWishes, settings.WishAllocation, wishPool);
         UpdateWishCompletion(allWishes, wishProgress);
         // Fully funded wishes leave the card; their target stays consumed so the
@@ -1136,7 +1188,7 @@ public sealed partial class MainWindow : Window
             int percent = target > 0 ? (int)Math.Floor(progress / target * 100) : 0;
             decimal dailyWage = settings.WorkDays > 0 ? settings.Salary / settings.WorkDays : 0;
             decimal remain = Math.Max(0, target - progress);
-            string eta = dailyWage > 0 && remain > 0 ? $"\n预计还需约 {Math.Ceiling(remain / dailyWage):0} 个工作日" : "";
+            string eta = dailyWage > 0 && remain > 0 ? $"\n预计还需约 {Logic.RemainingWorkdays(remain, dailyWage):0} 个工作日" : "";
             string richTip = $"{fullName}\n已累计：¥{progress:N0} / ¥{target:N0}（{percent}%）{eta}";
             if (!Equals(ToolTipService.GetToolTip(wishPagePanels[i]), richTip)) ToolTipService.SetToolTip(wishPagePanels[i], richTip);
             string text = percent.ToString(CultureInfo.InvariantCulture) + "%";
@@ -1516,9 +1568,14 @@ public sealed partial class MainWindow : Window
         id == "none" || id == "cow-cat" || id == "panda" || id == "polar-bear" ? id : "polar-bear";
 
     static bool IsRichPet(string id) => id == "polar-bear";
+    CancellationTokenSource petAnimationLoads = new();
 
     void LoadPet()
     {
+        if (disposed || exiting) return;
+        petAnimationLoads.Cancel();
+        petAnimationLoads.Dispose();
+        petAnimationLoads = new CancellationTokenSource();
         int revision = ++petAnimationRevision;
         CancelSlack(false); slackAnimation?.Dispose(); slackAnimation = null; slackLoading = false; slackMouseBlocked = false;
         ScheduleSlack();
@@ -1556,7 +1613,7 @@ public sealed partial class MainWindow : Window
     {
         try
         {
-            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", petId == "polar-bear" ? "polar-bear-idle.frames.br" : petId == "panda" ? "panda-doze.frames.br" : "tabby-office.frames.br")).ConfigureAwait(false);
+            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", petId == "polar-bear" ? "polar-bear-idle.frames.br" : petId == "panda" ? "panda-doze.frames.br" : "tabby-office.frames.br"), petAnimationLoads.Token).ConfigureAwait(false);
             if (!DispatcherQueue.TryEnqueue(() =>
             {
                 if (exiting || disposed || revision != petAnimationRevision || EffectivePetId != petId)
@@ -1568,7 +1625,8 @@ public sealed partial class MainWindow : Window
                 if (IsRichPet(petId) && elapsed.ElapsedMilliseconds - coinPetRequestedAt < PetAnimationPlayer.TriggerQuietMilliseconds) PlayPolarCoinAction();
             })) animation.Dispose();
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
         { Debug.WriteLine("宠物动画无法载入：" + ex.Message); GlassProfile.Event("pet-animation-error " + ex.GetType().Name); }
     }
 
@@ -1577,7 +1635,7 @@ public sealed partial class MainWindow : Window
         try
         {
             string file = "polar-bear-coins.frames.br";
-            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", file)).ConfigureAwait(false);
+            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", file), petAnimationLoads.Token).ConfigureAwait(false);
             if (!DispatcherQueue.TryEnqueue(() =>
             {
                 if (exiting || disposed || revision != petAnimationRevision || EffectivePetId != petId)
@@ -1587,7 +1645,8 @@ public sealed partial class MainWindow : Window
                 if (elapsed.ElapsedMilliseconds - coinPetRequestedAt < PetAnimationPlayer.TriggerQuietMilliseconds) PlayPolarCoinAction();
             })) animation.Dispose();
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
         { Debug.WriteLine("北极熊金币动画无法载入：" + ex.Message); GlassProfile.Event("pet-coin-animation-error " + ex.GetType().Name); }
     }
 
@@ -1720,7 +1779,7 @@ public sealed partial class MainWindow : Window
         {
             string slackPet = EffectivePetId;
             string slackFile = "polar-bear-slack.frames.br";
-            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", slackFile)).ConfigureAwait(false);
+            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", slackFile), petAnimationLoads.Token).ConfigureAwait(false);
             if (!DispatcherQueue.TryEnqueue(() =>
             {
                 if (exiting || disposed || revision != petAnimationRevision || EffectivePetId != slackPet)
@@ -1729,10 +1788,11 @@ public sealed partial class MainWindow : Window
                 slackAnimation = animation;
             })) animation.Dispose();
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
         {
             Debug.WriteLine("北极熊摸鱼动画无法载入：" + ex.Message);
-            DispatcherQueue.TryEnqueue(() => { if (revision == petAnimationRevision) { slackLoading = false; ScheduleSlack(); } });
+            DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting && revision == petAnimationRevision) { slackLoading = false; ScheduleSlack(); } });
         }
     }
 
@@ -1762,23 +1822,180 @@ public sealed partial class MainWindow : Window
     bool? previewCompactCardWithoutPet;
     bool? previewShowStatsCard;
     bool EffectiveShowStatsCard => previewShowStatsCard ?? settings.ShowStatsCard;
+    StackPanel? textLayer;
+    Border? countdownBreathHost;
+    bool idleBreathRunning;
+    bool cardPointerInside;
+    int? previewIdleTextOpacity;
+    bool appearancePreviewWakeActive;
+    DispatcherTimer? appearancePreviewWakeTimer;
+
+    bool EffectiveHideAllText => previewIdleTextOpacity.HasValue
+        ? previewIdleTextOpacity.Value < 0
+        : (settings.IdleTextDimEnabled && settings.HideAllText);
+
+    int EffectiveIdleTextOpacity => Math.Clamp(
+        (previewIdleTextOpacity.HasValue && previewIdleTextOpacity.Value >= 0)
+            ? previewIdleTextOpacity.Value
+            : (settings.IdleTextDimEnabled ? settings.IdleTextOpacity : 100),
+        0, 100);
+
+    bool IsTextAlwaysHidden => EffectiveHideAllText && !appearancePreviewWakeActive;
+
+    bool IsTextAwake =>
+        appearancePreviewWakeActive || (!EffectiveHideAllText && (cardPointerInside || EffectiveIdleTextOpacity >= 100));
+
+    bool IsIdleSlimCountdown => !IsTextAlwaysHidden && !IsTextAwake;
+
+    Windows.UI.Text.FontWeight ResolveCountdownWeight() =>
+        IsIdleSlimCountdown ? Microsoft.UI.Text.FontWeights.Light : Microsoft.UI.Text.FontWeights.Medium;
+
+    void TriggerAppearancePreviewWake(int durationMs = 2400)
+    {
+        if (disposed || exiting) return;
+        appearancePreviewWakeActive = true;
+        if (appearancePreviewWakeTimer == null)
+        {
+            appearancePreviewWakeTimer = new DispatcherTimer();
+            appearancePreviewWakeTimer.Tick += (_, __) =>
+            {
+                appearancePreviewWakeTimer.Stop();
+                if (!appearancePreviewWakeActive) return;
+                appearancePreviewWakeActive = false;
+                UpdateTextIdleOpacity();
+            };
+        }
+        appearancePreviewWakeTimer.Stop();
+        appearancePreviewWakeTimer.Interval = TimeSpan.FromMilliseconds(durationMs);
+        appearancePreviewWakeTimer.Start();
+        UpdateTextIdleOpacity();
+    }
+
+    void ClearAppearancePreviewWake()
+    {
+        appearancePreviewWakeTimer?.Stop();
+        appearancePreviewWakeActive = false;
+    }
+
+    void SetIdleBreathActive(bool active)
+    {
+        if (countdownBreathHost == null || idleBreathRunning == active) return;
+        idleBreathRunning = active;
+        try
+        {
+            var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(countdownBreathHost);
+            if (!active)
+            {
+                visual.StopAnimation("Opacity");
+                visual.Opacity = 1f;
+                return;
+            }
+            var compositor = visual.Compositor;
+            var ease = compositor.CreateCubicBezierEasingFunction(
+                new System.Numerics.Vector2(0.45f, 0f),
+                new System.Numerics.Vector2(0.55f, 1f));
+            var anim = compositor.CreateScalarKeyFrameAnimation();
+            anim.InsertKeyFrame(0f, 1f);
+            anim.InsertKeyFrame(0.5f, 0.78f, ease);
+            anim.InsertKeyFrame(1f, 1f, ease);
+            anim.Duration = TimeSpan.FromMilliseconds(4500);
+            anim.IterationBehavior = Microsoft.UI.Composition.AnimationIterationBehavior.Forever;
+            visual.StartAnimation("Opacity", anim);
+        }
+        catch { idleBreathRunning = false; }
+    }
+
+    void UpdateTextIdleOpacity()
+    {
+        if (textLayer == null) return;
+        bool alwaysHide = IsTextAlwaysHidden;
+        textLayer.IsHitTestVisible = !alwaysHide;
+        if (alwaysHide)
+        {
+            SetIdleBreathActive(false);
+            if (countdownStream.Opacity > 0.001) countdownStream.Opacity = 0;
+            if (captionStream.Opacity > 0.001) captionStream.Opacity = 0;
+            if (stats.Opacity > 0.001) stats.Opacity = 0;
+            if (EffectiveShowCoinJar)
+            {
+                if (coinJarVisualHost != null) coinJarVisualHost.Opacity = 0;
+                coinBankButton.IsHitTestVisible = false;
+                HideCoinBankBalance();
+            }
+            return;
+        }
+        int idlePct = EffectiveIdleTextOpacity;
+        bool awake = IsTextAwake;
+        // Plan B (AOD Slim): in idle dim mode, completely hide top/bottom secondary text (0%)
+        // and switch main countdown to airy Light variable weight with gentle GPU ambient breathing.
+        double mainOp = awake ? 1.0 : idlePct / 100.0;
+        double subOp = awake ? 1.0 : 0.0;
+        if (Math.Abs(countdownStream.Opacity - mainOp) > 0.001) countdownStream.Opacity = mainOp;
+        if (Math.Abs(captionStream.Opacity - subOp) > 0.001) captionStream.Opacity = subOp;
+        if (Math.Abs(stats.Opacity - subOp) > 0.001) stats.Opacity = subOp;
+        UiTypography.SetWeight(countdown, ResolveCountdownWeight(), surface.RequestedTheme == ElementTheme.Dark);
+        textLayer.CenterPoint = new System.Numerics.Vector3((float)(textLayer.ActualWidth * 0.5), (float)(textLayer.ActualHeight * 0.5), 0f);
+        float targetScale = awake ? 1.0f : 0.94f;
+        if (MathF.Abs(textLayer.Scale.X - targetScale) > 0.001f)
+            textLayer.Scale = new System.Numerics.Vector3(targetScale, targetScale, 1f);
+        SetIdleBreathActive(!awake && idlePct > 0 && uiSettings.AnimationsEnabled);
+        if (EffectiveShowCoinJar)
+        {
+            if (coinJarVisualHost != null) coinJarVisualHost.Opacity = awake ? 1 : 0;
+            coinBankButton.IsHitTestVisible = awake;
+            if (!awake) HideCoinBankBalance();
+        }
+    }
+
+    void PreviewIdleTextOpacity(int? opacity)
+    {
+        if (disposed || exiting) return;
+        ClearAppearancePreviewWake();
+        previewIdleTextOpacity = opacity.HasValue ? (opacity.Value < 0 ? -1 : Math.Clamp(opacity.Value, 0, 100)) : null;
+        UpdateTextIdleOpacity();
+    }
     bool UseCompactPetlessCard => PetHidden && (previewCompactCardWithoutPet ?? settings.CompactCardWithoutPet);
     double WidgetLogicalWidth => UseCompactPetlessCard
         ? ((!settings.ShowSalaryLayout || EffectiveStealthMode) ? 236 : Math.Clamp(shownWidgetWidth - 108, 260, 288))
         : ((!settings.ShowSalaryLayout || EffectiveStealthMode) ? 336 : shownWidgetWidth);
     double WidgetLogicalHeight => 190;
 
-    void UpdateCoinJarVisibility()
+    bool? previewShowCoinJar;
+    bool EffectiveShowCoinJar => (previewShowCoinJar ?? settings.ShowCoinJar) && !EffectiveStealthMode;
+
+    void PreviewShowCoinJar(bool? show)
     {
-        bool showJar = settings.ShowCoinJar && !EffectiveStealthMode;
-        coinBankButton.Visibility = showJar ? Visibility.Visible : Visibility.Collapsed;
-        if (!showJar) { coinBankBalance.Visibility = Visibility.Collapsed; coinBankTimer?.Stop(); }
+        if (disposed || exiting) return;
+        previewShowCoinJar = show;
+        if (show == true) TriggerAppearancePreviewWake();
+        else if (!show.HasValue) ClearAppearancePreviewWake();
+        UpdateCoinJarVisibility();
+        UpdateTextIdleOpacity();
     }
 
-    void ApplySettings()
+    void UpdateCoinJarVisibility()
+    {
+        bool showJar = EffectiveShowCoinJar;
+        coinBankButton.Visibility = showJar ? Visibility.Visible : Visibility.Collapsed;
+        if (!showJar)
+        {
+            if (coinJarVisualHost != null) coinJarVisualHost.Opacity = 0;
+            coinBankButton.IsHitTestVisible = false;
+            HideCoinBankBalance(immediate: true);
+            return;
+        }
+        bool jarVisible = IsTextAwake;
+        if (coinJarVisualHost != null) coinJarVisualHost.Opacity = jarVisible ? 1 : 0;
+        coinBankButton.IsHitTestVisible = jarVisible;
+        if (!jarVisible) HideCoinBankBalance();
+    }
+
+    void ApplySettings(bool reloadPet = true)
     {
         settings.Calendar = calendar;
         settings.PetId = NormalizePet(settings.PetId);
+        settings.IdleTextOpacity = Math.Clamp(settings.IdleTextOpacity, 0, 100);
+        UpdateTextIdleOpacity();
         UpdateCoinJarVisibility();
         if (!settings.MouseClickThrough) hoverDragArmed = false;
         ApplyWidgetSize();
@@ -1789,7 +2006,8 @@ public sealed partial class MainWindow : Window
         pendingReminders = reminderDue = 0;
         reminderUntil = DateTime.MinValue;
         walkTimer?.Stop();
-        LoadPet(); reminders.Reset(); Refresh();
+        if (reloadPet) LoadPet();
+        reminders.Reset(); Refresh();
     }
 
     void PreviewScale(double value)
@@ -1954,26 +2172,14 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    void PlayStealthContentFade()
-    {
-        if (!uiSettings.AnimationsEnabled) return;
-        var sb = new Storyboard();
-        var ease = new CubicEase { EasingMode = EasingMode.EaseOut };
-        var dur = TimeSpan.FromMilliseconds(220);
-        // Only fade stats; captionStream and countdownStream already run their own StreamingText transitions.
-        var fade = new DoubleAnimation { From = 0.28, To = 1.0, Duration = dur, EasingFunction = ease };
-        Storyboard.SetTarget(fade, stats);
-        Storyboard.SetTargetProperty(fade, "Opacity");
-        sb.Children.Add(fade);
-        sb.Begin();
-    }
-
-    void RunStealthTransition(double prevW)
+    void RunStealthTransition(double prevW, bool wakeForSwitch = true)
     {
         if (layoutTransitionActive) CompleteLayoutTransition();
         StopPetTransition();
         StopStealthTransition();
         if (EffectiveStealthMode) { if (statsPageIndex != 0) statsPageIndex = 0; CloseReminderPopup(); }
+        if (wakeForSwitch) TriggerAppearancePreviewWake(3000);
+        else { ClearAppearancePreviewWake(); UpdateTextIdleOpacity(); }
         UpdateCoinJarVisibility();
         UpdateStatsPager();
         Refresh();
@@ -2007,7 +2213,6 @@ public sealed partial class MainWindow : Window
             ApplyWidgetSize();
             Refresh();
         }
-        PlayStealthContentFade();
     }
 
     void PreviewStealthMode(bool? enabled)
@@ -2018,7 +2223,7 @@ public sealed partial class MainWindow : Window
         previewStealthMode = enabled;
         bool next = EffectiveStealthMode;
         if (prev == next) return;
-        RunStealthTransition(prevW);
+        RunStealthTransition(prevW, wakeForSwitch: enabled.HasValue);
     }
 
     void PreviewCompactCardWithoutPet(bool? compact)
@@ -2027,6 +2232,8 @@ public sealed partial class MainWindow : Window
         bool previous = UseCompactPetlessCard;
         double prevW = petTransitionActive ? card.Width / Math.Max(0.01, PhysicalScale) : WidgetLogicalWidth;
         previewCompactCardWithoutPet = compact;
+        if (compact.HasValue) TriggerAppearancePreviewWake();
+        else { ClearAppearancePreviewWake(); UpdateTextIdleOpacity(); }
         if (previous == UseCompactPetlessCard) return;
 
         double targetW = WidgetLogicalWidth;
@@ -2082,9 +2289,10 @@ public sealed partial class MainWindow : Window
         if (disposed || exiting) return;
         bool previous = EffectiveShowStatsCard;
         previewShowStatsCard = show;
+        if (show.HasValue) TriggerAppearancePreviewWake();
+        else { ClearAppearancePreviewWake(); UpdateTextIdleOpacity(); }
         if (previous == EffectiveShowStatsCard) return;
         UpdateAppearance();
-        Refresh();
     }
 
     void PreviewPet(string? id)
@@ -2308,7 +2516,7 @@ public sealed partial class MainWindow : Window
             UpdatePetHoverMonitor();
             nextAmbientEffectAt = 0;
             ShowAmbientShopEffect();
-            if (!uiSettings.AnimationsEnabled) { hostSurface.Opacity = 1; ApplyMouseClickThrough(); UpdateHoverDragMonitor(); return; }
+            if (!uiSettings.AnimationsEnabled) { hostSurface.Opacity = 1; ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); return; }
             var fade = new DoubleAnimation
             {
                 From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(420)),
@@ -2316,10 +2524,63 @@ public sealed partial class MainWindow : Window
             };
             Storyboard.SetTarget(fade, hostSurface); Storyboard.SetTargetProperty(fade, "Opacity");
             var reveal = new Storyboard(); reveal.Children.Add(fade);
-            reveal.Completed += (_, __) => { hostSurface.Opacity = 1; reveal.Stop(); ApplyMouseClickThrough(); UpdateHoverDragMonitor(); };
+            reveal.Completed += (_, __) => { hostSurface.Opacity = 1; reveal.Stop(); ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); };
             reveal.Begin();
         };
         startupRevealTimer.Start();
+    }
+
+    void CheckShowJustUpdatedToast()
+    {
+        if (disposed || exiting) return;
+        string? ver = updateService?.ConsumeJustUpdatedVersion();
+        if (string.IsNullOrEmpty(ver)) return;
+        bool dark = surface.RequestedTheme == ElementTheme.Dark;
+        var pillStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        pillStack.Children.Add(new FontIcon
+        {
+            Glyph = "\uE73E", FontSize = 10.5,
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(255, 74, 222, 128) : Windows.UI.Color.FromArgb(255, 22, 138, 68)),
+            VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+        });
+        pillStack.Children.Add(new TextBlock
+        {
+            Text = $"已更新至 v{ver}", FontFamily = AppTypography.Ui, FontSize = 11.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(240, 244, 245, 248) : Windows.UI.Color.FromArgb(235, 28, 30, 36)),
+            VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+        });
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(10, 4, 11, 4),
+            Margin = new Thickness(0, 10, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(215, 32, 34, 40) : Windows.UI.Color.FromArgb(228, 250, 251, 253)),
+            BorderBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(42, 255, 255, 255) : Windows.UI.Color.FromArgb(28, 0, 0, 0)),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
+            Opacity = 0,
+            OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(260) },
+            Child = pillStack
+        };
+        surface.Children.Add(pill);
+        DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) pill.Opacity = 1; });
+        var hideTimer = DispatcherQueue.CreateTimer();
+        hideTimer.Interval = TimeSpan.FromMilliseconds(3800);
+        hideTimer.IsRepeating = false;
+        hideTimer.Tick += (_, __) =>
+        {
+            pill.Opacity = 0;
+            var rmTimer = DispatcherQueue.CreateTimer();
+            rmTimer.Interval = TimeSpan.FromMilliseconds(320);
+            rmTimer.IsRepeating = false;
+            rmTimer.Tick += (_, __) => { try { surface.Children.Remove(pill); } catch { } };
+            rmTimer.Start();
+        };
+        hideTimer.Start();
     }
 
     void RememberWindowPosition()
@@ -2440,7 +2701,7 @@ public sealed partial class MainWindow : Window
         coinBankBalanceText.FontSize = Size(13);
         var statAlign = HorizontalAlignment.Center;
         caption.FontSize = Size(15); caption.CharacterSpacing = 0;
-        countdown.FontSize = Size(31); countdown.CharacterSpacing = -15; UiTypography.SetWeight(countdown, countdownIsStatus ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Bold, surface.RequestedTheme == ElementTheme.Dark); Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(countdown, FontNumeralAlignment.Tabular); countdown.Margin = new Thickness(0, Size(3), 0, Size(8));
+        countdown.FontSize = Size(31); countdown.CharacterSpacing = -15; UiTypography.SetWeight(countdown, ResolveCountdownWeight(), surface.RequestedTheme == ElementTheme.Dark); Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(countdown, FontNumeralAlignment.Tabular); countdown.Margin = new Thickness(0, Size(3), 0, Size(8));
         if (salaryHeader != null)
         {
             salaryHeader.HorizontalAlignment = statAlign;
@@ -2796,7 +3057,7 @@ public sealed partial class MainWindow : Window
             {
                 countdownIsStatus = false;
                 countdown.FontFamily = AppTypography.Ui;
-                UiTypography.SetWeight(countdown, Microsoft.UI.Text.FontWeights.Bold, surface.RequestedTheme == ElementTheme.Dark);
+                UiTypography.SetWeight(countdown, ResolveCountdownWeight(), surface.RequestedTheme == ElementTheme.Dark);
             }
             countdownStream.Show(now.ToString("HH : mm : ss", CultureInfo.InvariantCulture), animate: false);
             statTitles[0].Text = "今日专注";
@@ -2865,7 +3126,7 @@ public sealed partial class MainWindow : Window
             {
                 countdownIsStatus = showStatus;
                 countdown.FontFamily = AppTypography.Ui;
-                UiTypography.SetWeight(countdown, countdownIsStatus ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Bold, surface.RequestedTheme == ElementTheme.Dark);
+                UiTypography.SetWeight(countdown, ResolveCountdownWeight(), surface.RequestedTheme == ElementTheme.Dark);
                 FitCountdownToColumn();
             }
             if (left.HasValue) countdownStream.Show(string.Format(CultureInfo.InvariantCulture, "{0:00} : {1:00} : {2:00}", (int)left.Value.TotalHours, left.Value.Minutes, left.Value.Seconds), animate: false);
@@ -2904,7 +3165,7 @@ public sealed partial class MainWindow : Window
             {
                 countdownIsStatus = showStatus;
                 countdown.FontFamily = AppTypography.Ui;
-                UiTypography.SetWeight(countdown, countdownIsStatus ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Bold, surface.RequestedTheme == ElementTheme.Dark);
+                UiTypography.SetWeight(countdown, ResolveCountdownWeight(), surface.RequestedTheme == ElementTheme.Dark);
                 FitCountdownToColumn();
             }
             if (left.HasValue) countdownStream.Show(string.Format(CultureInfo.InvariantCulture, "{0:00} : {1:00} : {2:00}", (int)left.Value.TotalHours, left.Value.Minutes, left.Value.Seconds), animate: false);
@@ -3068,7 +3329,7 @@ public sealed partial class MainWindow : Window
         {
             string napPet = EffectivePetId;
             string napFile = "polar-bear-nap.frames.br";
-            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", napFile)).ConfigureAwait(false);
+            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", napFile), petAnimationLoads.Token).ConfigureAwait(false);
             if (!DispatcherQueue.TryEnqueue(() =>
             {
                 if (exiting || disposed || revision != napRevision || !napActive || EffectivePetId != napPet)
@@ -3078,11 +3339,12 @@ public sealed partial class MainWindow : Window
                 GlassProfile.Event("pet-nap-ready " + (play ? "play" : "last"));
             })) animation.Dispose();
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
         {
             Debug.WriteLine("北极熊午睡动画无法载入：" + ex.Message);
             GlassProfile.Event("pet-nap-error " + ex.GetType().Name);
-            DispatcherQueue.TryEnqueue(() => EndNap());
+            DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting && revision == napRevision) EndNap(); });
         }
     }
 
@@ -3128,7 +3390,7 @@ public sealed partial class MainWindow : Window
         {
             string swkPet = EffectivePetId;
             string swkFile = "polar-bear-start-work.frames.br";
-            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", swkFile)).ConfigureAwait(false);
+            var animation = await PetAnimationPlayer.LoadAsync(pet, Path.Combine(AppContext.BaseDirectory, "assets", swkFile), petAnimationLoads.Token).ConfigureAwait(false);
             var duration = animation.Duration;
             if (!DispatcherQueue.TryEnqueue(() =>
             {
@@ -3144,7 +3406,8 @@ public sealed partial class MainWindow : Window
             await Task.Delay(duration + TimeSpan.FromMilliseconds(120)).ConfigureAwait(false);
             DispatcherQueue.TryEnqueue(() => EndStartWork(revision));
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
+        catch (OperationCanceledException) { }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
         {
             Debug.WriteLine("北极熊上班动画无法载入：" + ex.Message);
             GlassProfile.Event("pet-start-work-error " + ex.GetType().Name);
@@ -3443,7 +3706,7 @@ public sealed partial class MainWindow : Window
         string file = stretch ? "polar-bear-stretch.frames.br" : "polar-bear-cup-walk.frames.br";
         try
         {
-            var animation = await PetAnimationPlayer.LoadAsync(stretch ? pet : waterPetOverlay, Path.Combine(AppContext.BaseDirectory, "assets", file)).ConfigureAwait(false);
+            var animation = await PetAnimationPlayer.LoadAsync(stretch ? pet : waterPetOverlay, Path.Combine(AppContext.BaseDirectory, "assets", file), petAnimationLoads.Token).ConfigureAwait(false);
             var duration = animation.Duration;
             if (!DispatcherQueue.TryEnqueue(() =>
             {
@@ -3458,7 +3721,8 @@ public sealed partial class MainWindow : Window
             })) { animation.Dispose(); return null; }
             return duration;
         }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
+        catch (OperationCanceledException) { return null; }
+        catch (Exception ex) when (ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException || ex is InvalidOperationException || ex is OverflowException || ex is COMException)
         { Debug.WriteLine("北极熊提醒动画无法载入：" + ex.Message); GlassProfile.Event("pet-reminder-error " + ex.GetType().Name); return null; }
     }
 
@@ -3821,7 +4085,7 @@ public sealed partial class MainWindow : Window
     async Task<bool> RevealSalary(XamlRoot root)
     {
         bool unlocked = await PrivacyPrompts.UnlockAsync(root, privacy, settings.AutomaticAppearance ? surface.ActualTheme : settings.NightMode ? ElementTheme.Dark : ElementTheme.Light);
-        if (exiting) return false;
+        if (exiting || disposed) return false;
         decimal storedSalary = privacy.LoadSalary();
         if (settings.Salary != storedSalary) { settings.Salary = storedSalary; HideSalary(); }
         if (!unlocked) return false;
@@ -4181,13 +4445,22 @@ public sealed partial class MainWindow : Window
         GlassProfile.Event("settings-opening");
         settingsOpenRequested = true;
         PrepareSettingsWindow();
+        if (settingsBuildTimer != null) settingsBuildTimer.Interval = TimeSpan.FromMilliseconds(16);
         if (settingsBuild == null) ShowPreparedSettings();
     }
 
     void PrepareSettingsWindow()
     {
         if (settingsWindow != null || exiting || disposed) return;
-        settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => { privacy.SaveSalary(next.Salary); AppUpdateService.CopyUpdateState(settings, next); settings = next; previewScale = null; previewPetId = null; previewCompactCardWithoutPet = null; previewShowStatsCard = null; previewStealthMode = null; ApplySettings(); Save(true); }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => { settings.WelcomeHintDismissed = true; settings.WelcomeHintDismissedVersion = 2; Save(); }, PreviewCompactCardWithoutPet, PreviewShowStatsCard);
+        settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => {
+            if (next.Salary != settings.Salary) privacy.SaveSalary(next.Salary);
+            bool petChanged = NormalizePet(next.PetId) != NormalizePet(settings.PetId) || previewPetId != null;
+            AppUpdateService.CopyUpdateState(settings, next);
+            settings = next;
+            ClearAppearancePreviewWake(); previewScale = null; previewPetId = null; previewCompactCardWithoutPet = null; previewShowStatsCard = null; previewStealthMode = null; previewIdleTextOpacity = null; previewShowCoinJar = null;
+            ApplySettings(reloadPet: petChanged);
+            Save();
+        }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => { settings.WelcomeHintDismissed = true; settings.WelcomeHintDismissedVersion = 2; Save(); }, PreviewCompactCardWithoutPet, PreviewShowStatsCard, TriggerKoi3DBirthCeremony, PingKoi3DFish, PreviewIdleTextOpacity, PreviewShowCoinJar);
         settingsWindow.Closed += (s, e) =>
         {
             settingsBuildTimer?.Stop();
@@ -4206,8 +4479,11 @@ public sealed partial class MainWindow : Window
                 LoadPet();
                 Refresh();
             }
+            ClearAppearancePreviewWake();
             if (previewCompactCardWithoutPet.HasValue) PreviewCompactCardWithoutPet(null);
             if (previewShowStatsCard.HasValue) PreviewShowStatsCard(null);
+            if (previewIdleTextOpacity.HasValue) PreviewIdleTextOpacity(null);
+            if (previewShowCoinJar.HasValue) PreviewShowCoinJar(null);
             if (previewStealthMode.HasValue && !disposed && !exiting) PreviewStealthMode(null);
             if ((previewScale.HasValue || scalePreviewHostActive) && !disposed && !exiting)
             {
@@ -4216,15 +4492,19 @@ public sealed partial class MainWindow : Window
                 ApplyWidgetSize();
                 Refresh();
             }
-            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, PrepareSettingsWindow);
+            _ = Task.Delay(1500).ContinueWith(_ =>
+            {
+                if (!disposed && !exiting)
+                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, PrepareSettingsWindow);
+            }, TaskScheduler.Default);
         };
         settingsBuild = settingsWindow.BuildContent();
         if (settingsBuildTimer == null)
         {
             settingsBuildTimer = DispatcherQueue.CreateTimer();
-            settingsBuildTimer.Interval = TimeSpan.FromMilliseconds(32);
             settingsBuildTimer.Tick += (_, __) => AdvanceSettingsBuild();
         }
+        settingsBuildTimer.Interval = TimeSpan.FromMilliseconds(settingsOpenRequested ? 16 : 55);
         settingsBuildTimer.Start();
     }
 
@@ -5434,6 +5714,7 @@ public sealed partial class MainWindow : Window
     {
         var point = e.GetCurrentPoint(surface).Position;
         glass.SetInteraction(2 * point.X / Math.Max(1, surface.Width) - 1, 2 * point.Y / Math.Max(1, surface.Height) - 1, true);
+        if (!cardPointerInside) { cardPointerInside = true; UpdateTextIdleOpacity(); }
         if (planetSpinDragging)
         {
             if (e.Pointer.PointerId == planetSpinPointerId)
@@ -5939,6 +6220,7 @@ public sealed partial class MainWindow : Window
         }
         if (isDragging) return;
         bool inside = IsCursorOverWidget();
+        if (cardPointerInside != inside) { cardPointerInside = inside; UpdateTextIdleOpacity(); }
         if (!inside)
         {
             hoverDragSinceTick = 0;
@@ -6740,6 +7022,9 @@ public sealed partial class MainWindow : Window
             PetId = s.PetId,
             CompactCardWithoutPet = s.CompactCardWithoutPet,
             ShowStatsCard = s.ShowStatsCard,
+            IdleTextDimEnabled = s.IdleTextDimEnabled,
+            HideAllText = s.HideAllText,
+            IdleTextOpacity = Math.Clamp(s.IdleTextOpacity, 0, 100),
             UseChinaHolidays = s.UseChinaHolidays,
             RestDays = s.RestDays,
             SingleRestDays = s.SingleRestDays,
@@ -6875,10 +7160,13 @@ public sealed partial class MainWindow : Window
         if (disposed) return;
         try { EndDrag(null); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
         disposed = true;
+        petAnimationLoads.Cancel();
+        petAnimationLoads.Dispose();
         activityInput?.Dispose();
         privacy.EffectUnlockedChanged -= RefreshActivityShopState;
         FlushActivityCoins(closing: true);
         coinBankTimer?.Stop();
+        appearancePreviewWakeTimer?.Stop();
         hoverDragArmed = false;
         ResetHoverHold();
         UnregisterStealthHotkey();

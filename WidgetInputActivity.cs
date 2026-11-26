@@ -84,6 +84,7 @@ public sealed partial class MainWindow
 
     void FlushActivityCoins(bool closing = false)
     {
+        if (!closing && (disposed || exiting)) return;
         if (activityBatch != null && (closing || activityBatch.IsCompleted))
         {
             try
@@ -126,7 +127,7 @@ public sealed partial class MainWindow
         activityBatch.ContinueWith(_ =>
         {
             if (!disposed && !exiting)
-                DispatcherQueue.TryEnqueue(() => FlushActivityCoins());
+                DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) FlushActivityCoins(); });
         }, TaskScheduler.Default);
     }
 
