@@ -498,6 +498,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     float breachLaunchNormX = 0.5f;
     float breachLaunchDirX = 1f;
     float breachApproachElapsed;
+    long breachApproachVersion;
     (float NormX, float DirX)? pendingBreachLand;
 
     internal void SetHungryFishAway(bool away) => hungryFishAway = away;
@@ -506,6 +507,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     {
         lock (inputLock)
         {
+            breachApproachVersion++;
             breachLaunchReady = false;
             breachApproachElapsed = 0f;
             breachApproachActive = true;
@@ -516,6 +518,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     {
         lock (inputLock)
         {
+            breachApproachVersion++;
             breachApproachActive = false;
             breachLaunchReady = false;
             pendingBreachLand = null;
@@ -543,6 +546,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     {
         lock (inputLock)
         {
+            breachApproachVersion++;
             breachApproachActive = false;
             breachLaunchReady = false;
             pendingBreachLand = (Math.Clamp(normX, 0.14f, 0.86f), dirX >= 0f ? 1f : -1f);
@@ -1382,6 +1386,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         }
         else if (koiIndex == 0 && breachApproachActive && !hungryFishAway)
         {
+            long approachVersion;
+            lock (inputLock)
+            {
+                if (!breachApproachActive || hungryFishAway) return;
+                approachVersion = breachApproachVersion;
+            }
             breachApproachElapsed += dt;
             koi.EdgePauseTimer = 0f;
             GetSafeTankBounds(koi.Pos.Z, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale,
@@ -1407,12 +1417,14 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                     SpawnBubble(koi.Pos.X + (RandFloat() - 0.5f) * 0.55f, maxY - RandFloat() * 0.25f, koi.Pos.Z, 0.017f + RandFloat() * 0.015f, 0.55f, 1.45f);
                 lock (inputLock)
                 {
+                    // Ignore a frame whose approach was canceled or replaced by the UI.
+                    if (!breachApproachActive || approachVersion != breachApproachVersion) return;
                     breachLaunchNormX = normX;
                     breachLaunchDirX = dirX;
                     breachLaunchReady = true;
                     breachApproachActive = false;
+                    hungryFishAway = true;
                 }
-                hungryFishAway = true;
                 return;
             }
         }

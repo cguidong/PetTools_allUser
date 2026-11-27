@@ -87,7 +87,7 @@ public sealed partial class MainWindow
     {
         bool unlockedLive = privacy.EffectUnlocked(Koi3DShopEffect) && !shopEffectPreview.HasValue;
         if (!unlockedLive) return new[] { (0.50, privacy.Koi3DSingleVariant, 0) };
-        try { privacy.EvaluateKoi3DBreedingHunger(settings); } catch (IOException) { }
+        try { privacy.EvaluateKoi3DHunger(settings); } catch (IOException) { }
         return ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
     }
 
@@ -167,7 +167,7 @@ public sealed partial class MainWindow
         if (!unlockedLive) return;
         try
         {
-            if (privacy.EvaluateKoi3DBreedingHunger(settings))
+            if (privacy.EvaluateKoi3DHunger(settings))
                 koi3DRenderer.UpdateColony(ApplyCompactColonyScale(privacy.GetKoi3DActiveColony()), Koi3DSingleFishFamiliarity);
         }
         catch (IOException) { }
@@ -266,23 +266,24 @@ public sealed partial class MainWindow
             !shopEffectPreview.HasValue && privacy.EffectUnlocked(Koi3DShopEffect);
         Action onFoodDropped = () =>
         {
-            koi3DLastFeedUtcCached = DateTimeOffset.UtcNow;
-            koi3DRenderer?.CancelBreachApproach();
-            koi3DRenderer?.SetHungryFishAway(false);
             DispatcherQueue.TryEnqueue(() =>
             {
+                if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
+                koi3DLastFeedUtcCached = DateTimeOffset.UtcNow;
                 privacy.RecordKoi3DFeedInteraction();
+                renderer.CancelBreachApproach();
+                renderer.SetHungryFishAway(false);
                 koi3DHungryWindow?.Shutdown();
                 koi3DHungryWindow = null;
+                if (needDailyFeed) QueueKoi3DDailyFeed(renderer);
             });
-            if (needDailyFeed) QueueKoi3DDailyFeed(renderer);
         };
         renderer.EnqueueClick(nx, ny, onFoodDropped);
     }
 
     void QueueKoi3DDailyFeed(Koi3DAquariumRenderer renderer)
     {
-        DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+        void Apply()
         {
             if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
             int todayDay = DateTime.Today.DayOfYear;
@@ -300,12 +301,14 @@ public sealed partial class MainWindow
                 }
             }
             catch (IOException) { koi3DFedDayCache = -1; }
-        });
+        }
+        if (DispatcherQueue.HasThreadAccess) Apply();
+        else DispatcherQueue.TryEnqueue(Apply);
     }
 
     void AnimateKoi3DEffect(object? sender, object args)
     {
-        if (windowSleepPaused) { koi3DRenderer?.CancelBreachApproach(); koi3DRenderer?.SetHungryFishAway(false); koi3DHungryWindow?.HideOverlay(); return; }
+        if (windowSleepPaused) { koi3DRenderer?.CancelBreachApproach(); koi3DRenderer?.SetHungryFishAway(false); koi3DHungryWindow?.Suspend(); return; }
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -383,9 +386,9 @@ public sealed partial class MainWindow
 
     void UpdateKoi3DHungryOverlay()
     {
-        // Never trigger hungry-fish easter egg while MouseClickThrough is active (user cannot click widget to feed)
-        // or while locked/disposed/unowned — shut down overlay completely so zero resources linger.
-        if (disposed || exiting || smoke || settings.MouseClickThrough || !privacy.EffectUnlocked(Koi3DShopEffect))
+        // Hungry interaction is independent of widget click-through; the overlay itself remains click-through.
+        // Shut down completely when interaction is disabled or the effect is unavailable.
+        if (disposed || exiting || smoke || !privacy.Koi3DHungryInteractionEnabled || !privacy.EffectUnlocked(Koi3DShopEffect))
         {
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
@@ -401,7 +404,7 @@ public sealed partial class MainWindow
         {
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
-            koi3DHungryWindow?.HideOverlay();
+            koi3DHungryWindow?.Suspend();
             return;
         }
         long nowMs = elapsed.ElapsedMilliseconds;
@@ -411,9 +414,10 @@ public sealed partial class MainWindow
             koi3DLastFeedUtcCached = privacy.Koi3DLastFeedUtc;
         }
         double hungryHours = (DateTimeOffset.UtcNow - koi3DLastFeedUtcCached).TotalHours;
-        var mode = hungryHours >= 4.0
+        double followHours = privacy.Koi3DHungryFollowHours;
+        var mode = hungryHours >= followHours
             ? Koi3DHungryFishWindow.HungryMode.FollowCursor
-            : hungryHours >= 3.0
+            : hungryHours >= followHours - 1.0
                 ? Koi3DHungryFishWindow.HungryMode.BreachJump
                 : Koi3DHungryFishWindow.HungryMode.None;
         if (mode == Koi3DHungryFishWindow.HungryMode.None)

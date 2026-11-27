@@ -11,8 +11,8 @@ namespace OffWorkWidget.WinUI;
 /// that renders the real 3D Koi from Koi3DAquariumRenderer directly onto the desktop with ZERO
 /// background box, ZERO border, ZERO drop shadow, and 100% mouse click-through.
 ///
-/// Created ONLY when the user has not fed the 3D Koi for >= 3 hours, and destroyed completely
-/// (0 HWND, 0 GDI, 0 RAM, 0 CPU) the instant the user clicks the pond to feed or enables MouseClickThrough.
+/// Created when hungry interaction is enabled and the configured hunger threshold is reached.
+/// Destroyed when feeding succeeds or interaction is disabled; widget click-through does not disable it.
 /// </summary>
 internal sealed class Koi3DHungryFishWindow
 {
@@ -133,6 +133,15 @@ internal sealed class Koi3DHungryFishWindow
             oldBmp = SelectObject(memDc, dibBmp);
     }
 
+    internal void Suspend()
+    {
+        // A canceled tank approach cannot produce a launch; request a fresh one after resuming.
+        mode = HungryMode.None;
+        approachRequested = false;
+        jumpStartSec = -1;
+        HideOverlay();
+    }
+
     internal void Update(HungryMode desiredMode, int variant, float fishGrowthScale, RectInt32 widgetRect, bool lightTheme, Koi3DAquariumRenderer? tankRenderer)
     {
         if (shutdown || hwnd == IntPtr.Zero || dibBits == IntPtr.Zero || soloRenderer == null) return;
@@ -142,15 +151,14 @@ internal sealed class Koi3DHungryFishWindow
 
         if (desiredMode == HungryMode.None)
         {
-            mode = HungryMode.None;
-            approachRequested = false;
-            jumpStartSec = -1;
-            HideOverlay();
+            Suspend();
             return;
         }
 
         if (mode != desiredMode)
         {
+            // A longer threshold can return a following fish to the jump stage.
+            if (mode == HungryMode.FollowCursor) tankRenderer?.SetHungryFishAway(false);
             mode = desiredMode;
             approachRequested = false;
             jumpStartSec = -1;

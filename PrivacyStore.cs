@@ -243,6 +243,32 @@ namespace OffWorkWidget
             EffectParametersChanged?.Invoke();
         }
 
+        bool? koi3DHungryInteractionEnabled;
+        double? koi3DHungryFollowHours;
+        internal bool Koi3DHungryInteractionEnabled =>
+            koi3DHungryInteractionEnabled ??= ReadMeta("koi3d_hungry_interaction_enabled") != "0";
+        internal double Koi3DHungryFollowHours => koi3DHungryFollowHours ??=
+            int.TryParse(ReadMeta("koi3d_hungry_follow_half_hours"), NumberStyles.Integer,
+                CultureInfo.InvariantCulture, out int halfHours) ? Math.Clamp(halfHours, 4, 16) / 2.0 : 4.0;
+
+        internal void SetKoi3DHungryInteractionEnabled(bool enabled)
+        {
+            if (Koi3DHungryInteractionEnabled == enabled) return;
+            WriteMeta("koi3d_hungry_interaction_enabled", enabled ? "1" : "0");
+            koi3DHungryInteractionEnabled = enabled;
+            EffectParametersChanged?.Invoke();
+        }
+
+        internal void SetKoi3DHungryFollowHours(double hours)
+        {
+            if (!double.IsFinite(hours)) throw new ArgumentOutOfRangeException(nameof(hours));
+            int halfHours = (int)Math.Round(Math.Clamp(hours, 2, 8) * 2, MidpointRounding.AwayFromZero);
+            if (Koi3DHungryFollowHours == halfHours / 2.0) return;
+            WriteMetaInt("koi3d_hungry_follow_half_hours", halfHours);
+            koi3DHungryFollowHours = halfHours / 2.0;
+            EffectParametersChanged?.Invoke();
+        }
+
         internal bool StatsDotBreathingHintShown => ReadMetaInt("stats_dot_breathing_hint_v3") == 1;
         internal void MarkStatsDotBreathingHintShown()
         {
@@ -441,6 +467,23 @@ namespace OffWorkWidget
             Execute("BEGIN IMMEDIATE");
             try
             {
+                if (Koi3DBreedingEnabled != enabled)
+                {
+                    string lastEval = ReadMeta("koi3d_single_hunger_eval_date") ?? "";
+                    string lastFeed = ReadMeta("koi3d_last_feed_date") ?? "";
+                    if (!enabled && lastFeed.Length > 0 && string.CompareOrdinal(lastFeed, lastEval) >= 0)
+                        WriteMetaInt("koi3d_single_missed_workdays", 0);
+                    // Inactive single-fish days are managed automatically, just like inactive effects.
+                    WriteMeta("koi3d_single_hunger_eval_date", (enabled ? DateTime.Today : DateTime.Today.AddDays(-1)).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                    if (!string.IsNullOrEmpty(ReadMeta("koi3d_breeding_state")))
+                    {
+                        var state = LoadKoi3DBreedingState();
+                        bool active = enabled && SelectedEffect == 23;
+                        state.PausedSinceDate = active ? "" : DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                        state.LastEvalDate = (active ? DateTime.Today.AddDays(-1) : DateTime.Today).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                        SaveKoi3DBreedingState(state);
+                    }
+                }
                 WriteMetaInt("koi3d_breeding_enabled", enabled ? 1 : 0);
                 if (enabled && string.IsNullOrEmpty(ReadMeta("koi3d_breeding_state")))
                     SaveKoi3DBreedingState(LoadKoi3DBreedingState());
@@ -480,6 +523,54 @@ namespace OffWorkWidget
             sb.Append("\n繁殖有概率孵出隐藏星尘鱼");
             int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
             return (state.FishDays.Count, state.CycleFeedDays, cycleTarget, state.LastFeedDate == today, state.PendingBirth, primaryScale, state.LastEvent ?? "", sb.ToString());
+        }
+
+        internal bool EvaluateKoi3DHunger(Settings? settings = null) => Koi3DBreedingEnabled
+            ? EvaluateKoi3DBreedingHunger(settings) : EvaluateKoi3DSingleHunger(settings);
+
+        internal bool EvaluateKoi3DSingleHunger(Settings? settings = null)
+        {
+            if (Koi3DBreedingEnabled || SelectedEffect != 23) return false;
+            DateTime today = DateTime.Today, yesterday = today.AddDays(-1);
+            string rawEval = ReadMeta("koi3d_single_hunger_eval_date") ?? "";
+            bool hasEval = DateTime.TryParseExact(rawEval, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime lastEval);
+            if (hasEval && lastEval >= yesterday) return false;
+            bool changed = false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                // New/old saves start counting now; never charge days before this rule existed.
+                if (!hasEval)
+                {
+                    WriteMeta("koi3d_single_hunger_eval_date", yesterday.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                    WriteMetaInt("koi3d_single_missed_workdays", 0);
+                }
+                else
+                {
+                    DateTime.TryParseExact(ReadMeta("koi3d_last_feed_date"), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime lastFeed);
+                    DateTime start = (lastEval > lastFeed ? lastEval : lastFeed).AddDays(1);
+                    int missed = ReadMetaInt("koi3d_single_missed_workdays");
+                    int days = Koi3DGrowthDays, previousDays = days;
+                    for (DateTime d = start; d <= yesterday; d = d.AddDays(1))
+                    {
+                        if (settings != null && !Logic.WorkingDay(d, settings)) continue;
+                        if (missed < int.MaxValue) missed++;
+                        if (missed > 2 && days > 0) days--;
+                    }
+                    if (days != previousDays)
+                    {
+                        WriteMetaInt("koi3d_single_companion_days", Koi3DSingleCompanionDays);
+                        WriteMetaInt("koi3d_growth_days", days);
+                        changed = true;
+                    }
+                    WriteMetaInt("koi3d_single_missed_workdays", missed);
+                    WriteMeta("koi3d_single_hunger_eval_date", yesterday.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+                }
+                Execute("COMMIT");
+            }
+            catch { TryRollback(); throw; }
+            if (changed) EffectParametersChanged?.Invoke();
+            return changed;
         }
 
         internal bool EvaluateKoi3DBreedingHunger(Settings? settings = null)
@@ -624,13 +715,14 @@ namespace OffWorkWidget
                 return true;
             }
 
+            EvaluateKoi3DSingleHunger(settings);
             int days = Koi3DGrowthDays;
-            if (days >= Koi3DMaxGrowthDays || ReadMeta("koi3d_last_feed_date") == today) return false;
+            if (ReadMeta("koi3d_last_feed_date") == today) return false;
             Execute("BEGIN IMMEDIATE");
             try
             {
                 days = Koi3DGrowthDays;
-                if (days >= Koi3DMaxGrowthDays || ReadMeta("koi3d_last_feed_date") == today)
+                if (ReadMeta("koi3d_last_feed_date") == today)
                 {
                     Execute("ROLLBACK");
                     return false;
@@ -640,6 +732,8 @@ namespace OffWorkWidget
                 WriteMetaInt("koi3d_growth_days", nextDays);
                 WriteMetaInt("koi3d_single_companion_days", compDays);
                 WriteMeta("koi3d_last_feed_date", today);
+                WriteMetaInt("koi3d_single_missed_workdays", 0);
+                WriteMeta("koi3d_single_hunger_eval_date", today);
                 Execute("COMMIT");
             }
             catch { TryRollback(); throw; }
@@ -996,6 +1090,8 @@ namespace OffWorkWidget
             {
                 WriteMetaInt("koi3d_growth_days", 0);
                 WriteMetaInt("koi3d_single_companion_days", 0);
+                WriteMetaInt("koi3d_single_missed_workdays", 0);
+                WriteMeta("koi3d_single_hunger_eval_date", DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                 WriteMeta("koi3d_last_feed_date", "");
                 WriteMeta("koi3d_single_name", "");
                 WriteMeta("koi3d_last_feed_utc", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
@@ -1218,6 +1314,8 @@ namespace OffWorkWidget
             try
             {
                 WriteMetaInt("effect_selected", effect);
+                if (!Koi3DBreedingEnabled && previous != effect && (previous == 23 || effect == 23))
+                    WriteMeta("koi3d_single_hunger_eval_date", (effect == 23 ? DateTime.Today.AddDays(-1) : DateTime.Today).ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
                 if (Koi3DBreedingEnabled && previous != effect)
                 {
                     string today = DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);

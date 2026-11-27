@@ -1704,6 +1704,84 @@ namespace OffWorkWidget.WinUI
                     paramStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
                     paramStack.Children.Add(pondEntryBtn);
                     paramStack.Children.Add(pondInlineReveal.Host);
+
+                    var hungryRow = new Grid { Height = 36 };
+                    hungryRow.ColumnDefinitions.Add(new ColumnDefinition());
+                    hungryRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                    hungryRow.Children.Add(new TextBlock
+                    {
+                        Text = "锦鲤讨食", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var hungrySwitch = CreateGreenSwitch(privacy.Koi3DHungryInteractionEnabled);
+                    // The pressed knob grows beyond its track; keep it inside the parameter panel's clip.
+                    hungrySwitch.Margin = new Thickness(0, 0, 10, 0);
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(hungrySwitch, "锦鲤讨食");
+                    Grid.SetColumn(hungrySwitch, 1);
+                    hungryRow.Children.Add(hungrySwitch);
+                    paramStack.Children.Add(hungryRow);
+                    var hungryOptions = new StackPanel { Spacing = 2 };
+                    var hungryTimeRow = new Grid { Height = 36 };
+                    hungryTimeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(72) });
+                    hungryTimeRow.ColumnDefinitions.Add(new ColumnDefinition());
+                    hungryTimeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+                    hungryTimeRow.Children.Add(new TextBlock
+                    {
+                        Text = "追鼠标时间", Foreground = subInkBrush, FontSize = 12,
+                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+                    });
+                    var hungryTime = new Slider
+                    {
+                        Minimum = 2, Maximum = 8, StepFrequency = .5, SmallChange = .5,
+                        Value = privacy.Koi3DHungryFollowHours, IsThumbToolTipEnabled = false,
+                        VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0)
+                    };
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(hungryTime, "追鼠标时间（小时）");
+                    hungryTime.Resources.SetResource("SliderTrackValueFill", accentBlue);
+                    hungryTime.Resources.SetResource("SliderTrackFill", trackInactive);
+                    hungryTime.Resources.SetResource("SliderThumbBackground", thumbWhite);
+                    Grid.SetColumn(hungryTime, 1);
+                    hungryTimeRow.Children.Add(hungryTime);
+                    var hungryTimeValue = new TextBlock
+                    {
+                        Foreground = inkBrush, FontSize = 12, FontFamily = AppTypography.Numeric,
+                        HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
+                        IsTextScaleFactorEnabled = false
+                    };
+                    Grid.SetColumn(hungryTimeValue, 2);
+                    hungryTimeRow.Children.Add(hungryTimeValue);
+                    var hungryHint = new TextBlock
+                    {
+                        Foreground = subInkBrush, FontSize = 11, TextWrapping = TextWrapping.Wrap,
+                        IsTextScaleFactorEnabled = false
+                    };
+                    void SyncHungryTime()
+                    {
+                        double hours = privacy.Koi3DHungryFollowHours;
+                        hungryTimeValue.Text = hours.ToString("0.#", CultureInfo.InvariantCulture) + " 小时";
+                        hungryHint.Text = $"未投喂 {hours - 1:0.#} 小时跃水提醒，{hours:0.#} 小时跟随鼠标。";
+                    }
+                    hungryOptions.Children.Add(hungryTimeRow);
+                    hungryOptions.Children.Add(hungryHint);
+                    var hungryReveal = CreateKoiRowReveal(hungryOptions, privacy.Koi3DHungryInteractionEnabled);
+                    paramStack.Children.Add(hungryReveal.Host);
+                    SyncHungryTime();
+                    hungrySwitch.Toggled += (_, __) =>
+                    {
+                        if (windowClosed) return;
+                        try { privacy.SetKoi3DHungryInteractionEnabled(hungrySwitch.IsOn); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                        hungrySwitch.IsOn = privacy.Koi3DHungryInteractionEnabled;
+                        hungryReveal.SetShown(hungrySwitch.IsOn, true);
+                    };
+                    hungryTime.ValueChanged += (_, __) =>
+                    {
+                        if (windowClosed) return;
+                        try { privacy.SetKoi3DHungryFollowHours(hungryTime.Value); }
+                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                        hungryTime.Value = privacy.Koi3DHungryFollowHours;
+                        SyncHungryTime();
+                    };
                     if (adminKoiRow != null)
                     {
                         paramStack.Children.Add(adminKoiRow);
@@ -1800,7 +1878,7 @@ namespace OffWorkWidget.WinUI
                     try
                     {
                         privacy.SetEffectParameters(effect, OffWorkWidget.EffectParameters.GetDefaults(effect));
-                        if (effect == 23) { privacy.SetKoi3DWaterStyle(0); }
+                        if (effect == 23) { privacy.SetKoi3DWaterStyle(0); privacy.SetKoi3DHungryInteractionEnabled(true); privacy.SetKoi3DHungryFollowHours(4); }
                         if (effect == 25) { privacy.SetEarthTextureQuality(0); privacy.SetEarthRealSolarSync(false); }
                         displayedEffect = -1;
                         RefreshParameters(effect);
@@ -2075,7 +2153,9 @@ namespace OffWorkWidget.WinUI
             void OnKoiGrowthUpdated()
             {
                 if (windowClosed || displayedEffect != 23 || syncKoiGrowthRow == null) return;
-                DispatcherQueue.TryEnqueue(() => { if (!windowClosed && displayedEffect == 23) syncKoiGrowthRow?.Invoke(); });
+                void Apply() { if (!windowClosed && displayedEffect == 23) syncKoiGrowthRow?.Invoke(); }
+                if (DispatcherQueue.HasThreadAccess) Apply();
+                else DispatcherQueue.TryEnqueue(Apply);
             }
             privacy.BalanceChanged += RefreshBalance;
             privacy.EffectParametersChanged += OnKoiGrowthUpdated;
