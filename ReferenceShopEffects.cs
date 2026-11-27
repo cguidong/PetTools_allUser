@@ -134,6 +134,7 @@ public sealed partial class MainWindow
 
     void RenderReferenceEffect(object? sender, object args)
     {
+        if (windowSleepPaused) return;
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -147,7 +148,7 @@ public sealed partial class MainWindow
         }
         double now = elapsed.Elapsed.TotalSeconds;
         double dt = now - referenceFrame;
-        if (dt < ((isDragging && dragMoved) ? 1d / 60 : batterySaverLowFps ? 1d / 30 : 1d / 200)) return;
+        if (dt < (batterySaverLowFps ? 1d / 30 : 1d / 60)) return;
         dt = Math.Min(.045, dt);
         referenceFrame = now;
 
@@ -524,7 +525,7 @@ public sealed partial class MainWindow
                 }
             }
         }
-        if ((!interacted && now - groundFrame < 1d / 30) || groundShape == null) return;
+        if ((now - groundFrame < (interacted ? 1d / 45 : 1d / 30)) || groundShape == null) return;
         groundFrame = now;
         if (groundOutline == null) return;
         groundOutline.StartPoint = new Point(0, height);

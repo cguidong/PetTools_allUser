@@ -223,9 +223,12 @@ internal sealed class PetAnimationPlayer : IDisposable
         GlassProfile.Event(hover ? "pet-animation-start" : "pet-reminder-animation-start");
     }
 
+    long lastBlendTick;
+    internal bool DragPaused { get; set; }
+
     void Render(object? sender, object args)
     {
-        if (disposed || !playing) return;
+        if (disposed || !playing || DragPaused) return;
         if (triggeredLoop) { RenderTriggeredLoop(); return; }
         if (fadeFrom != null)
         {
@@ -289,11 +292,15 @@ internal sealed class PetAnimationPlayer : IDisposable
 
     void ShowBlend(byte[] from, int fromOffset, byte[] to, int toOffset, double progress)
     {
+        long nowMs = clock.ElapsedMilliseconds;
+        if (blended && progress > 0.01 && progress < 0.99 && nowMs - lastBlendTick < 16) return;
+        lastBlendTick = nowMs;
         blendBuffer ??= new byte[frameBytes];
         progress = Math.Clamp(progress, 0, 1);
-        int weight = (int)Math.Round(progress * progress * (3 - 2 * progress) * 255);
+        int weight = (int)Math.Round(progress * progress * (3 - 2 * progress) * 256);
+        int inv = 256 - weight;
         for (int i = 0; i < frameBytes; i++)
-            blendBuffer[i] = (byte)((from[fromOffset + i] * (255 - weight) + to[toOffset + i] * weight + 127) / 255);
+            blendBuffer[i] = (byte)((from[fromOffset + i] * inv + to[toOffset + i] * weight + 128) >> 8);
         blended = true;
         pixels.Position = 0; pixels.Write(blendBuffer, 0, frameBytes); bitmap.Invalidate();
     }

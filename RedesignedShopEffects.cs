@@ -401,6 +401,7 @@ public sealed partial class MainWindow
 
     void AnimateRedesignedEffect(object? sender, object args)
     {
+        if (windowSleepPaused) return;
         if (disposed || exiting || redesignedEffect == 0 || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -413,12 +414,7 @@ public sealed partial class MainWindow
         }
 
         double now = elapsed.Elapsed.TotalSeconds;
-        bool cpuRasterEffect = redesignedEffect is 13 or 25 or 26;
-        double targetInterval = batterySaverLowFps
-            ? (1d / 30)
-            : (isDragging && dragMoved)
-                ? (cpuRasterEffect ? (1d / 30) : (1d / 60))
-                : (1d / 60);
+        double targetInterval = batterySaverLowFps ? (1d / 30) : (1d / 60);
         if (now < redesignedNextFrame) return;
         double dt = Math.Clamp(now - redesignedLastFrame, 0.001, 0.05);
         redesignedLastFrame = now;

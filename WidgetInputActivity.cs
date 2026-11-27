@@ -89,9 +89,13 @@ public sealed partial class MainWindow
         {
             try
             {
-                emittedCoins = Math.Max(emittedCoins, activityBatch.GetAwaiter().GetResult());
-                if (!closing) privacy.NotifyBalanceChanged();
+                if (!closing || activityBatch.Wait(400))
+                {
+                    emittedCoins = Math.Max(emittedCoins, activityBatch.GetAwaiter().GetResult());
+                    if (!closing) privacy.NotifyBalanceChanged();
+                }
             }
+            catch (ObjectDisposedException) { }
             catch (Exception error)
             {
                 pendingActivityCoins = (int)Math.Min(int.MaxValue, (long)pendingActivityCoins + activityBatchCount);

@@ -201,14 +201,15 @@ internal sealed class MagmaRingRenderer : IDisposable
                 if (dSq < touchRSq)
                 {
                     double f = 1.0 - Math.Sqrt(dSq) / touchR;
-                    rk.Boost = Math.Min(3.6, rk.Boost + f * 9.5 * dt + 0.35 * f);
-                    rk.Glow = Math.Min(1.0, rk.Glow + f * 0.68);
+                    double dt60 = Math.Min(2.0, dt * 60.0);
+                    rk.Boost = Math.Min(3.6, rk.Boost + f * 9.5 * dt + 0.35 * f * dt60);
+                    rk.Glow = Math.Min(1.0, rk.Glow + f * 0.68 * dt60);
                     touchedSum += f;
                     if (f > 0.28)
                     {
-                        rk.RadVel += f * 92.0 * dt + (rng.NextDouble() - 0.28) * 11.0;
-                        rk.YVel += (rng.NextDouble() - 0.5) * 60.0 * f;
-                        if (rng.NextDouble() < 0.34) SpawnSpark(sx, sy);
+                        rk.RadVel += f * 92.0 * dt + (rng.NextDouble() - 0.28) * 11.0 * dt60;
+                        rk.YVel += (rng.NextDouble() - 0.5) * 60.0 * f * dt60;
+                        if (rng.NextDouble() < Math.Min(0.85, 0.34 * dt60)) SpawnSpark(sx, sy);
                     }
                 }
             }
@@ -427,15 +428,15 @@ internal sealed class MagmaRingRenderer : IDisposable
         }
     }
 
-    static float DistToSegment(float px, float py, float ax, float ay, float bx, float by)
+    static float DistToSegmentSq(float px, float py, float ax, float ay, float bx, float by)
     {
         float dx = bx - ax, dy = by - ay;
         float lenSq = dx * dx + dy * dy;
-        if (lenSq < 1e-4f) return MathF.Sqrt((px - ax) * (px - ax) + (py - ay) * (py - ay));
+        if (lenSq < 1e-4f) { float ox = px - ax, oy = py - ay; return ox * ox + oy * oy; }
         float t = Math.Clamp(((px - ax) * dx + (py - ay) * dy) * (1f / lenSq), 0f, 1f);
         float rx = px - (ax + dx * t);
         float ry = py - (ay + dy * t);
-        return MathF.Sqrt(rx * rx + ry * ry);
+        return rx * rx + ry * ry;
     }
 
     void DrawVolcanicRock(
@@ -479,16 +480,17 @@ internal sealed class MagmaRingRenderer : IDisposable
                 float px = x + 0.5f;
                 // Point-in-convex-ish-polygon + signed edge distance for crisp anti-aliasing
                 bool inside = false;
-                float minEdgeDist = 999f;
+                float minEdgeDistSq = 1e9f;
                 for (int i = 0, j = n - 1; i < n; j = i++)
                 {
                     float xi = vx[i], yi = vy[i], xj = vx[j], yj = vy[j];
                     if (((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi + 1e-6f) + xi))
                         inside = !inside;
-                    float ed = DistToSegment(px, py, xi, yi, xj, yj);
-                    if (ed < minEdgeDist) minEdgeDist = ed;
+                    float edSq = DistToSegmentSq(px, py, xi, yi, xj, yj);
+                    if (edSq < minEdgeDistSq) minEdgeDistSq = edSq;
                 }
-
+                if (!inside && minEdgeDistSq >= 0.25f) continue;
+                float minEdgeDist = MathF.Sqrt(minEdgeDistSq);
                 float cov = inside ? Math.Clamp(0.5f + minEdgeDist, 0f, 1f) : Math.Clamp(0.5f - minEdgeDist, 0f, 1f);
                 if (cov <= 0.01f) continue;
 
@@ -501,11 +503,12 @@ internal sealed class MagmaRingRenderer : IDisposable
                 // Internal volcanic magma fissure + soft inner glow (strictly clipped inside rock!)
                 if (drawCrack)
                 {
-                    float cd = Math.Min(
-                        DistToSegment(px, py, c0x, c0y, cmx, cmy),
-                        DistToSegment(px, py, cmx, cmy, c1x, c1y));
-                    if (cd < glowW)
+                    float cdSq = Math.Min(
+                        DistToSegmentSq(px, py, c0x, c0y, cmx, cmy),
+                        DistToSegmentSq(px, py, cmx, cmy, c1x, c1y));
+                    if (cdSq < glowW * glowW)
                     {
+                        float cd = MathF.Sqrt(cdSq);
                         float gAmt = Math.Clamp(1f - cd / glowW, 0f, 1f) * crackPulse * 0.65f;
                         cr = cr + (234f - cr) * gAmt;
                         cg = cg + (88f - cg) * gAmt;

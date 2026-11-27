@@ -58,7 +58,7 @@ public sealed class AppUpdateService : IDisposable
     public static readonly TimeSpan DefaultCheckInterval = TimeSpan.FromHours(12);
 
     readonly string dataFolder;
-    readonly OffWorkWidget.Settings settings;
+    OffWorkWidget.Settings settings;
     readonly Action persistSettings;
     readonly Action prepareAndExitForInstall;
     readonly Func<DateTimeOffset> utcNow;
@@ -83,6 +83,12 @@ public sealed class AppUpdateService : IDisposable
     volatile bool disposed;
 
     public event Action<UpdateUiSnapshot>? StateChanged;
+
+    public void UpdateSettingsReference(OffWorkWidget.Settings next)
+    {
+        if (next == null) return;
+        lock (stateLock) settings = next;
+    }
 
     public AppUpdateService(
         string dataFolder,
@@ -309,8 +315,15 @@ public sealed class AppUpdateService : IDisposable
         string partPath = installerPath + ".part";
         string shaPath = Path.Combine(versionDir, Path.GetFileName(target.Sha256Name));
 
-        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeCts.Token);
-        downloadCts = linkedCts;
+        CancellationTokenSource? linkedCts = null;
+        lock (stateLock)
+        {
+            if (disposed) return;
+            try { linkedCts = CancellationTokenSource.CreateLinkedTokenSource(lifetimeCts.Token); }
+            catch (ObjectDisposedException) { return; }
+            downloadCts = linkedCts;
+        }
+        using var ownedLinkedCts = linkedCts;
         CancellationToken dlToken = linkedCts.Token;
         try
         {

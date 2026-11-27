@@ -26,7 +26,8 @@ namespace OffWorkWidget.WinUI;
 public sealed partial class MainWindow : Window
 {
     Settings settings = new Settings();
-    double? previewScale;
+    readonly WidgetPresentationState presentation = new();
+    double? previewScale { get => presentation.PreviewScale; set => presentation.PreviewScale = value; }
     bool scalePreviewHostActive, preparingScalePreviewHost, scalePreviewSettled, scalePreviewRevealPending;
     bool IsScalePreviewAnimating => scalePreviewHostActive && !scalePreviewSettled;
     DispatcherQueueTimer? scalePreviewSettleTimer;
@@ -46,9 +47,9 @@ public sealed partial class MainWindow : Window
     (int Left, int Top, int Right, int Bottom, int Diameter)? surfaceClipBounds;
     int scalePreviewWidth, scalePreviewHeight, scalePreviewRevealFrames;
     int scalePreviewInsetX, scalePreviewInsetY, scalePreviewInsetWidth, scalePreviewInsetHeight;
-    const double ScaleReference = .75;
-    double EffectiveScale => previewScale ?? settings.Scale;
-    double PhysicalScale => Math.Clamp(EffectiveScale, .5, 1.5) * ScaleReference;
+    const double ScaleReference = WidgetPresentationState.ScaleReference;
+    double EffectiveScale => presentation.GetEffectiveScale(settings);
+    double PhysicalScale => presentation.GetPhysicalScale(settings);
     readonly string dataFolder;
     readonly bool smoke;
     bool smokeLayoutCycle, smokeScaleCycle, smokeScaleFast;
@@ -260,6 +261,7 @@ public sealed partial class MainWindow : Window
     bool sessionNotificationRegistered;
     double nextSessionRegistrationAttempt;
     SettingsWindow? settingsWindow;
+    WelcomeGuideWindow? welcomeGuideWindow;
     System.Collections.Generic.IEnumerator<object?>? settingsBuild;
     DispatcherQueueTimer? settingsBuildTimer;
     bool settingsOpenRequested, settingsShown;
@@ -363,7 +365,7 @@ public sealed partial class MainWindow : Window
         updateService = new AppUpdateService(
             dataFolder,
             settings,
-            () => Save(true),
+            () => DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Save(true); }),
             () => DispatcherQueue.TryEnqueue(() => { exitReason = "in-app-update"; Exit(); }));
         if (!smoke) updateService.StartBackgroundSchedule();
         settings.Salary = privacy.LoadSalary(); settings.HideAmount = true;
@@ -784,7 +786,11 @@ public sealed partial class MainWindow : Window
         statsPages.SizeChanged += (_, __) => UpdateStatsPageClip();
         stats.SizeChanged += (_, __) => { SynchronizeStatsGeometry(); UpdateStatsPageClip(); };
         stats.PointerWheelChanged += OnStatsPointerWheelChanged;
-        stats.PointerEntered += (_, __) => { statsHovered = true; UpdateStatsDotState(); };
+        stats.PointerEntered += (_, __) =>
+        {
+            statsHovered = true;
+            if (!TryPlayFirstStatsDotBreathingHint()) UpdateStatsDotState();
+        };
         stats.PointerExited += (_, __) => { statsHovered = false; UpdateStatsDotState(); };
         text.Children.Add(stats);
         body.Children.Add(text);
@@ -1246,6 +1252,71 @@ public sealed partial class MainWindow : Window
         foreach (var dot in statsDotShapes) { dot.Width = dot.Height = Size(size); dot.HorizontalAlignment = HorizontalAlignment.Center; }
     }
 
+    bool statsDotBreathingHintPlayed;
+
+    bool TryPlayFirstStatsDotBreathingHint()
+    {
+        if (statsDotBreathingHintPlayed || statsAvailablePages <= 1 || statsDotShapes.Count == 0 || !uiSettings.AnimationsEnabled)
+            return false;
+        if (privacy.StatsDotBreathingHintShown)
+        {
+            statsDotBreathingHintPlayed = true;
+            return false;
+        }
+        statsDotBreathingHintPlayed = true;
+        privacy.MarkStatsDotBreathingHintShown();
+
+        statsDotHoverStory?.Stop();
+        var story = new Storyboard();
+        var halfDur = new Duration(TimeSpan.FromMilliseconds(460));
+        var ease = new SineEase { EasingMode = EasingMode.EaseInOut };
+        for (int i = 0; i < statsDotShapes.Count; i++)
+        {
+            var dot = statsDotShapes[i];
+            double baseOp = i == statsPageIndex ? 0.88 : 0.36;
+            double peakOp = 1.0;
+            var opAnim = new DoubleAnimation
+            {
+                From = baseOp, To = peakOp, Duration = halfDur,
+                AutoReverse = true, RepeatBehavior = new RepeatBehavior(2),
+                EasingFunction = ease
+            };
+            Storyboard.SetTarget(opAnim, dot);
+            Storyboard.SetTargetProperty(opAnim, "Opacity");
+            story.Children.Add(opAnim);
+            if (dot.RenderTransform is CompositeTransform dt)
+            {
+                var sx = new DoubleAnimation
+                {
+                    From = 1.0, To = 1.42, Duration = halfDur,
+                    AutoReverse = true, RepeatBehavior = new RepeatBehavior(2),
+                    EasingFunction = ease
+                };
+                var sy = new DoubleAnimation
+                {
+                    From = 1.0, To = 1.42, Duration = halfDur,
+                    AutoReverse = true, RepeatBehavior = new RepeatBehavior(2),
+                    EasingFunction = ease
+                };
+                Storyboard.SetTarget(sx, dt); Storyboard.SetTargetProperty(sx, "ScaleX");
+                Storyboard.SetTarget(sy, dt); Storyboard.SetTargetProperty(sy, "ScaleY");
+                story.Children.Add(sx); story.Children.Add(sy);
+            }
+        }
+        story.Completed += (_, __) =>
+        {
+            if (statsDotHoverStory == story)
+            {
+                story.Stop();
+                statsDotHoverStory = null;
+                UpdateStatsDotState();
+            }
+        };
+        statsDotHoverStory = story;
+        story.Begin();
+        return true;
+    }
+
     void UpdateStatsDotState()
     {
         statsDotHoverStory?.Stop();
@@ -1257,13 +1328,13 @@ public sealed partial class MainWindow : Window
             for (int i = 0; i < statsDotShapes.Count; i++)
             {
                 var dot = statsDotShapes[i];
-                double targetOpacity = i == statsPageIndex ? (statsHovered ? 1.0 : .95) : (statsHovered ? .55 : .3);
+                double targetOpacity = i == statsPageIndex ? 1.0 : (statsHovered ? .76 : .34);
                 var opAnim = new DoubleAnimation { To = targetOpacity, Duration = dur, EasingFunction = ease };
                 Storyboard.SetTarget(opAnim, dot); Storyboard.SetTargetProperty(opAnim, "Opacity");
                 story.Children.Add(opAnim);
                 if (dot.RenderTransform is CompositeTransform dt && i != statsPageIndex)
                 {
-                    double targetScale = statsHovered ? 1.15 : 1.0;
+                    double targetScale = statsHovered ? 1.24 : 1.0;
                     var sx = new DoubleAnimation { To = targetScale, Duration = dur, EasingFunction = ease };
                     var sy = new DoubleAnimation { To = targetScale, Duration = dur, EasingFunction = ease };
                     Storyboard.SetTarget(sx, dt); Storyboard.SetTargetProperty(sx, "ScaleX");
@@ -1806,11 +1877,11 @@ public sealed partial class MainWindow : Window
     double layoutProgress, layoutStartProgress;
     int layoutStartWidth, layoutTargetWidth, layoutTargetHeight, layoutStartX, layoutTargetX;
     double shownWidgetWidth = 368;
-    string? previewPetId;
-    string EffectivePetId => previewPetId ?? settings.PetId;
-    bool PetHidden => EffectivePetId == "none";
-    bool? previewStealthMode;
-    bool EffectiveStealthMode => previewStealthMode ?? settings.StealthClockMode;
+    string? previewPetId { get => presentation.PreviewPetId; set => presentation.PreviewPetId = value; }
+    string EffectivePetId => presentation.GetEffectivePetId(settings);
+    bool PetHidden => presentation.IsPetHidden(settings);
+    bool? previewStealthMode { get => presentation.PreviewStealthMode; set => presentation.PreviewStealthMode = value; }
+    bool EffectiveStealthMode => presentation.GetEffectiveStealthMode(settings);
     bool petTransitionActive, petTransUseShift;
     int petTransStartX, petTransTargetX;
     double petTransStartW, petTransTargetW, petTransStartCol, petTransTargetCol, petTransStartOpacity, petTransTargetOpacity;
@@ -1819,33 +1890,22 @@ public sealed partial class MainWindow : Window
     bool stealthTransitionActive, stealthTransWaitingBackdrop;
     double stealthTransStartW, stealthTransTargetW;
     readonly Stopwatch stealthTransClock = new Stopwatch();
-    bool? previewCompactCardWithoutPet;
-    bool? previewShowStatsCard;
-    bool EffectiveShowStatsCard => previewShowStatsCard ?? settings.ShowStatsCard;
+    bool? previewCompactCardWithoutPet { get => presentation.PreviewCompactCardWithoutPet; set => presentation.PreviewCompactCardWithoutPet = value; }
+    bool? previewShowStatsCard { get => presentation.PreviewShowStatsCard; set => presentation.PreviewShowStatsCard = value; }
+    bool EffectiveShowStatsCard => presentation.GetEffectiveShowStatsCard(settings);
     StackPanel? textLayer;
     Border? countdownBreathHost;
     bool idleBreathRunning;
     bool cardPointerInside;
-    int? previewIdleTextOpacity;
-    bool appearancePreviewWakeActive;
+    int? previewIdleTextOpacity => presentation.PreviewIdleTextOpacity;
+    bool appearancePreviewWakeActive { get => presentation.AppearancePreviewWakeActive; set => presentation.AppearancePreviewWakeActive = value; }
     DispatcherTimer? appearancePreviewWakeTimer;
 
-    bool EffectiveHideAllText => previewIdleTextOpacity.HasValue
-        ? previewIdleTextOpacity.Value < 0
-        : (settings.IdleTextDimEnabled && settings.HideAllText);
-
-    int EffectiveIdleTextOpacity => Math.Clamp(
-        (previewIdleTextOpacity.HasValue && previewIdleTextOpacity.Value >= 0)
-            ? previewIdleTextOpacity.Value
-            : (settings.IdleTextDimEnabled ? settings.IdleTextOpacity : 100),
-        0, 100);
-
-    bool IsTextAlwaysHidden => EffectiveHideAllText && !appearancePreviewWakeActive;
-
-    bool IsTextAwake =>
-        appearancePreviewWakeActive || (!EffectiveHideAllText && (cardPointerInside || EffectiveIdleTextOpacity >= 100));
-
-    bool IsIdleSlimCountdown => !IsTextAlwaysHidden && !IsTextAwake;
+    bool EffectiveHideAllText => presentation.GetEffectiveHideAllText(settings);
+    int EffectiveIdleTextOpacity => presentation.GetEffectiveIdleTextOpacity(settings);
+    bool IsTextAlwaysHidden => presentation.IsTextAlwaysHidden(settings);
+    bool IsTextAwake => presentation.IsTextAwake(settings, cardPointerInside);
+    bool IsIdleSlimCountdown => presentation.IsIdleSlimCountdown(settings, cardPointerInside);
 
     Windows.UI.Text.FontWeight ResolveCountdownWeight() =>
         IsIdleSlimCountdown ? Microsoft.UI.Text.FontWeights.Light : Microsoft.UI.Text.FontWeights.Medium;
@@ -1951,17 +2011,15 @@ public sealed partial class MainWindow : Window
     {
         if (disposed || exiting) return;
         ClearAppearancePreviewWake();
-        previewIdleTextOpacity = opacity.HasValue ? (opacity.Value < 0 ? -1 : Math.Clamp(opacity.Value, 0, 100)) : null;
+        presentation.SetPreviewIdleTextOpacity(opacity);
         UpdateTextIdleOpacity();
     }
-    bool UseCompactPetlessCard => PetHidden && (previewCompactCardWithoutPet ?? settings.CompactCardWithoutPet);
-    double WidgetLogicalWidth => UseCompactPetlessCard
-        ? ((!settings.ShowSalaryLayout || EffectiveStealthMode) ? 236 : Math.Clamp(shownWidgetWidth - 108, 260, 288))
-        : ((!settings.ShowSalaryLayout || EffectiveStealthMode) ? 336 : shownWidgetWidth);
+    bool UseCompactPetlessCard => presentation.UseCompactPetlessCard(settings);
+    double WidgetLogicalWidth => presentation.GetWidgetLogicalWidth(settings, shownWidgetWidth);
     double WidgetLogicalHeight => 190;
 
-    bool? previewShowCoinJar;
-    bool EffectiveShowCoinJar => (previewShowCoinJar ?? settings.ShowCoinJar) && !EffectiveStealthMode;
+    bool? previewShowCoinJar { get => presentation.PreviewShowCoinJar; set => presentation.PreviewShowCoinJar = value; }
+    bool EffectiveShowCoinJar => presentation.GetEffectiveShowCoinJar(settings);
 
     void PreviewShowCoinJar(bool? show)
     {
@@ -2107,7 +2165,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                surface.Width = WidgetLogicalWidth;
+                surface.Width = WidgetLogicalWidth * scale;
                 card.Width = WidgetLogicalWidth * scale;
                 ApplyTypography();
             }
@@ -2516,7 +2574,7 @@ public sealed partial class MainWindow : Window
             UpdatePetHoverMonitor();
             nextAmbientEffectAt = 0;
             ShowAmbientShopEffect();
-            if (!uiSettings.AnimationsEnabled) { hostSurface.Opacity = 1; ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); return; }
+            if (!uiSettings.AnimationsEnabled) { hostSurface.Opacity = 1; ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); CheckShowFirstLaunchGuide(); return; }
             var fade = new DoubleAnimation
             {
                 From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(420)),
@@ -2524,10 +2582,36 @@ public sealed partial class MainWindow : Window
             };
             Storyboard.SetTarget(fade, hostSurface); Storyboard.SetTargetProperty(fade, "Opacity");
             var reveal = new Storyboard(); reveal.Children.Add(fade);
-            reveal.Completed += (_, __) => { hostSurface.Opacity = 1; reveal.Stop(); ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); };
+            reveal.Completed += (_, __) => { hostSurface.Opacity = 1; reveal.Stop(); ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); CheckShowFirstLaunchGuide(); };
             reveal.Begin();
         };
         startupRevealTimer.Start();
+    }
+
+    void CheckShowFirstLaunchGuide()
+    {
+        if (smoke || disposed || exiting) return;
+        if (settings.WelcomeHintDismissedVersion >= 4) return;
+        ShowWelcomeGuide(markDismissedOnClose: true);
+    }
+
+    internal void ShowWelcomeGuide(bool markDismissedOnClose = false)
+    {
+        if (disposed || exiting) return;
+        if (welcomeGuideWindow != null) { try { welcomeGuideWindow.Activate(); } catch { } return; }
+        var theme = settings.AutomaticAppearance ? ElementTheme.Default : (settings.NightMode ? ElementTheme.Dark : ElementTheme.Light);
+        var guide = new WelcomeGuideWindow(theme, () =>
+        {
+            welcomeGuideWindow = null;
+            if (markDismissedOnClose && !disposed && !exiting)
+            {
+                settings.WelcomeHintDismissed = true;
+                settings.WelcomeHintDismissedVersion = 4;
+                Save(true);
+            }
+        });
+        welcomeGuideWindow = guide;
+        guide.Activate();
     }
 
     void CheckShowJustUpdatedToast()
@@ -4000,10 +4084,18 @@ public sealed partial class MainWindow : Window
         bool celestialWhite = UsesCelestialLightHeading();
         var headingColor = celestialWhite ? Colors.White : color;
         if (headingForeground.Color != headingColor) headingForeground.Color = headingColor;
+        bool rich3DEffect = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
         if (celestialWhite)
         {
             captionStream.SetSoftShadow(0.75f, 5.5f, 1.0f);
             countdownStream.SetSoftShadow(0.82f, 7.5f, 1.2f);
+        }
+        else if (rich3DEffect)
+        {
+            // Subtle glass-surface text separation so countdown stays razor-sharp when bright 3D koi swim behind digits
+            float lift = lightness >= 0.45 ? 1.0f : 0.48f;
+            captionStream.SetSoftShadow(0.32f * lift, 4.5f, 0.8f);
+            countdownStream.SetSoftShadow(0.46f * lift, 6.0f, 1.0f);
         }
         else
         {
@@ -4029,8 +4121,10 @@ public sealed partial class MainWindow : Window
         byte inkTone = (byte)Math.Round(20 + 235 * statsInkLevel);
         var ink = Windows.UI.Color.FromArgb(255, inkTone, inkTone, inkTone);
         if (statsForeground.Color != ink) statsForeground.Color = ink;
+        bool rich3DStats = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
+        float stats3DAlpha = rich3DStats ? (lightness >= 0.45 ? 0.40f : 0.18f) : 0f;
         foreach (var (host, isValue) in statShadowHosts)
-            host.SetSoftShadow(celestialWhite ? (isValue ? 0.80f : 0.72f) : 0f, isValue ? 6.5f : 5.0f, 1.0f);
+            host.SetSoftShadow(celestialWhite ? (isValue ? 0.80f : 0.72f) : (isValue ? stats3DAlpha : stats3DAlpha * 0.82f), isValue ? 6.5f : 5.0f, 1.0f);
         // The eye sits on the stats card, so derive its chip tone from the card
         // (light card -> dark chip, black card -> light chip), not the outer ink.
         byte eyeTone = (byte)Math.Round(20 + 235 * (showStatsCard ? statsTone : (celestialWhite ? 1.0 : lightness)));
@@ -4409,9 +4503,10 @@ public sealed partial class MainWindow : Window
 
     void OnSessionChanged(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
-        if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */)
+        if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ || args.Message.MessageId == 0x02E0 /* WM_DPICHANGED */)
         {
-            DispatcherQueue.TryEnqueue(EnsureWidgetOnScreen);
+            desktopSource.NotifyDpiChanged();
+            if (args.Message.MessageId == 0x007E) DispatcherQueue.TryEnqueue(EnsureWidgetOnScreen);
             return;
         }
         if (args.Message.MessageId != 0x02B1) return;
@@ -4457,10 +4552,11 @@ public sealed partial class MainWindow : Window
             bool petChanged = NormalizePet(next.PetId) != NormalizePet(settings.PetId) || previewPetId != null;
             AppUpdateService.CopyUpdateState(settings, next);
             settings = next;
-            ClearAppearancePreviewWake(); previewScale = null; previewPetId = null; previewCompactCardWithoutPet = null; previewShowStatsCard = null; previewStealthMode = null; previewIdleTextOpacity = null; previewShowCoinJar = null;
+            updateService.UpdateSettingsReference(settings);
+            ClearAppearancePreviewWake(); presentation.ClearAllPreviews();
             ApplySettings(reloadPet: petChanged);
             Save();
-        }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => { settings.WelcomeHintDismissed = true; settings.WelcomeHintDismissedVersion = 2; Save(); }, PreviewCompactCardWithoutPet, PreviewShowStatsCard, TriggerKoi3DBirthCeremony, PingKoi3DFish, PreviewIdleTextOpacity, PreviewShowCoinJar);
+        }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => ShowWelcomeGuide(markDismissedOnClose: false), PreviewCompactCardWithoutPet, PreviewShowStatsCard, TriggerKoi3DBirthCeremony, PingKoi3DFish, PreviewIdleTextOpacity, PreviewShowCoinJar);
         settingsWindow.Closed += (s, e) =>
         {
             settingsBuildTimer?.Stop();
@@ -4485,7 +4581,7 @@ public sealed partial class MainWindow : Window
             if (previewIdleTextOpacity.HasValue) PreviewIdleTextOpacity(null);
             if (previewShowCoinJar.HasValue) PreviewShowCoinJar(null);
             if (previewStealthMode.HasValue && !disposed && !exiting) PreviewStealthMode(null);
-            if ((previewScale.HasValue || scalePreviewHostActive) && !disposed && !exiting)
+            if ((previewScale.HasValue || (scalePreviewHostActive && !petTransitionActive && !stealthTransitionActive)) && !disposed && !exiting)
             {
                 previewScale = null;
                 EndScalePreviewHost();
@@ -4597,2560 +4693,6 @@ public sealed partial class MainWindow : Window
 
     SUBCLASSPROC? popupSubclass;
 
-    void CloseCoinLayer()
-    {
-        CompositionTarget.Rendering -= TrackCoinLayer;
-        trackingCoins = false;
-        coinPopup.IsOpen = false;
-        coinPopupWindow = IntPtr.Zero;
-        foreach (var story in coinStories.ToArray()) story.Stop();
-        coinStories.Clear();
-        activeCoinUpgrade = null;
-        coins.Children.Clear();
-        if (popupSettleTimer == null)
-        {
-            popupSettleTimer = DispatcherQueue.CreateTimer();
-            popupSettleTimer.Interval = TimeSpan.FromMilliseconds(150);
-            popupSettleTimer.IsRepeating = false;
-            popupSettleTimer.Tick += (_, __) => NudgeForCursor();
-        }
-        popupSettleTimer.Start();
-    }
-
-    DispatcherQueueTimer? popupSettleTimer, nudgeReturnTimer;
-    int nudgeX, nudgeY;
-
-    void NudgeForCursor()
-    {
-        if (disposed || exiting || !IsWindowVisible(hwnd)) return;
-        if (!IsCursorOverWidget() || !TryGetHoverPoint(out Point point) || !IsCursorOverHandArea(point)) return;
-        if (!GetCursorPos(out Win32Point cursor)) return;
-        nudgeX = cursor.X; nudgeY = cursor.Y;
-        MoveCursorAbsolute(nudgeX + 1, nudgeY);
-        if (nudgeReturnTimer == null)
-        {
-            nudgeReturnTimer = DispatcherQueue.CreateTimer();
-            nudgeReturnTimer.Interval = TimeSpan.FromMilliseconds(60);
-            nudgeReturnTimer.IsRepeating = false;
-            nudgeReturnTimer.Tick += (_, __) => MoveCursorAbsolute(nudgeX, nudgeY);
-        }
-        nudgeReturnTimer.Start();
-    }
-
-    static void MoveCursorAbsolute(int x, int y)
-    {
-        int width = Math.Max(1, GetSystemMetrics(0)), height = Math.Max(1, GetSystemMetrics(1));
-        mouse_event(0x8001 /* MOVE | ABSOLUTE */,
-            (int)Math.Round(x * 65535.0 / Math.Max(1, width - 1)),
-            (int)Math.Round(y * 65535.0 / Math.Max(1, height - 1)), 0, IntPtr.Zero);
-    }
-
-    void ClearAmbientShopEffects()
-    {
-        StopKoi3DEffect();
-        StopMusicNoteEffect();
-        StopRedesignedEffect();
-        StopFishEffect();
-        StopReferenceEffect();
-        foreach (var story in ambientEffectStories) story.Stop();
-        ambientEffectStories.Clear();
-        ambientEffects.Children.Clear();
-        ambientClick = null;
-        ambientParticlesActive = 0;
-    }
-
-    void SetShopEffectPreview(int? effect)
-    {
-        if (shopEffectPreview == effect || disposed || exiting) return;
-        shopEffectPreview = effect;
-        UpdateActivityRegistration();
-        nextAmbientEffectAt = elapsed.ElapsedMilliseconds;
-    }
-
-    void QueueAmbientPreview()
-    {
-        UpdateActivityRegistration();
-        if (!ambientPreviewPending) nextAmbientEffectAt = elapsed.ElapsedMilliseconds + 150;
-        ambientPreviewPending = true;
-    }
-
-    bool UsesDayEffectPalette()
-    {
-        if (!settings.AutomaticAppearance) return !settings.NightMode;
-        return glassAppearanceInitialized ? glassTargetTone < .5 :
-            uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background).R >= 128;
-    }
-
-
-    bool windowSleepPaused;
-    bool batterySaverLowFps;
-    long nextFullscreenCheckAt;
-
-    void UpdateWindowSleepState(bool force = false)
-    {
-        if (disposed || exiting) return;
-        long now = elapsed.ElapsedMilliseconds;
-        if (!force && now < nextFullscreenCheckAt) return;
-        nextFullscreenCheckAt = now + 1500;
-        bool fullscreenBusy = false;
-        if (!activitySessionLocked)
-        {
-            try
-            {
-                if (SHQueryUserNotificationState(out int state) == 0 && (state == 2 || state == 3 || state == 4))
-                {
-                    IntPtr fg = GetForegroundWindow();
-                    if (fg != IntPtr.Zero && fg != hwnd &&
-                        MonitorFromWindow(fg, 2 /* MONITOR_DEFAULTTONEAREST */) == MonitorFromWindow(hwnd, 2))
-                        fullscreenBusy = true;
-                }
-            }
-            catch { }
-        }
-        bool onBatterySaver = false;
-        try
-        {
-            onBatterySaver = GetSystemPowerStatus(out SystemPowerStatus power)
-                && power.ACLineStatus == 0 && (power.SystemStatusFlag & 1) != 0;
-        }
-        catch { }
-        // Battery saver or same-monitor fullscreen apps throttle effects smoothly to 30fps without freezing;
-        // only true session lock pauses rendering completely.
-        batterySaverLowFps = onBatterySaver || fullscreenBusy;
-        bool shouldSleep = activitySessionLocked;
-        if (shouldSleep == windowSleepPaused) return;
-        windowSleepPaused = shouldSleep;
-        PauseAmbientStoriesForDrag(shouldSleep);
-        if (shouldSleep)
-        {
-            desktopSource.Pause();
-        }
-        else if (!koi3DPausedGlass)
-        {
-            desktopSource.Resume();
-        }
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    struct SystemPowerStatus
-    {
-        public byte ACLineStatus;
-        public byte BatteryFlag;
-        public byte BatteryLifePercent;
-        public byte SystemStatusFlag;
-        public int BatteryLifeTime;
-        public int BatteryFullLifeTime;
-    }
-
-    [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
-    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
-    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
-
-    void PauseAmbientStoriesForDrag(bool pause)
-    {
-        foreach (var story in ambientEffectStories)
-        {
-            try { if (pause) story.Pause(); else story.Resume(); } catch { }
-        }
-    }
-
-    void ShowAmbientShopEffect(bool celebration = false)
-    {
-        if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
-        if (!celebration && (isDragging || layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)) return;
-        int selectedEffect = celebration ? 17 : shopEffectPreview ?? privacy.SelectedEffect;
-        bool selectionChanged = ambientEffectKind != selectedEffect;
-        bool preview = !celebration && ambientPreviewPending && ambientEffectKind == selectedEffect;
-        if (!celebration)
-        {
-            ambientPreviewPending = false;
-            if (selectionChanged || (preview && selectedEffect is not (Koi3DShopEffect or MusicNoteShopEffect or 13 or 25 or 26)))
-            {
-                ClearAmbientShopEffects();
-                ambientEffectKind = selectedEffect;
-                if (GlassProfile.Enabled) GlassProfile.Event((shopEffectPreview.HasValue ? "shop-preview=" : "shop-active=") + selectedEffect);
-            }
-            if (selectedEffect == 0 || (!shopEffectPreview.HasValue && !privacy.EffectUnlocked(selectedEffect))) return;
-        }
-        var parameters = celebration ? new EffectParameters(18, 1, 1.15, 92, 0) : privacy.GetEffectParameters(selectedEffect);
-        int limit = parameters.Count;
-        int cadence = selectedEffect == 1 ? 320 : selectedEffect is 10 or 11 ? 420 : 850;
-        if (!celebration) nextAmbientEffectAt = elapsed.ElapsedMilliseconds + (long)(cadence / parameters.Speed);
-        double cardWidth = surface.Width / PhysicalScale;
-        double cardHeight = surface.Height / PhysicalScale;
-        if (cardWidth < 32 || cardHeight < 32 || surface.XamlRoot == null) return;
-        if (selectedEffect == Koi3DShopEffect)
-        {
-            // The aquarium schedules its own frames. Preview and parameter changes wake this timer.
-            nextAmbientEffectAt = long.MaxValue;
-            StartKoi3DEffect(parameters, cardWidth, cardHeight);
-            return;
-        }
-        if (selectedEffect == MusicNoteShopEffect)
-        {
-            StartMusicNoteEffect(parameters, cardWidth, cardHeight);
-            return;
-        }
-        if (!celebration && UsesRedesignedRenderer(selectedEffect))
-        {
-            StartRedesignedEffect(selectedEffect, parameters, cardWidth, cardHeight);
-            return;
-        }
-        if (selectedEffect == FishShopEffect)
-        {
-            StartFishEffect(parameters, cardWidth, cardHeight);
-            return;
-        }
-        if (!celebration && UsesReferenceRenderer(selectedEffect))
-        {
-            StartReferenceEffect(selectedEffect, parameters, cardWidth, cardHeight);
-            return;
-        }
-        int batchTarget = (limit + 2) / 3;
-        int particleCount = celebration ? limit : Math.Min(batchTarget, Math.Max(0, limit - ambientParticlesActive));
-        if (particleCount == 0) return;
-        var storyboard = new Storyboard();
-        void Motion(DependencyObject target, string property, params (int At, double Value, EasingMode? Ease)[] keys)
-        {
-            var motion = new DoubleAnimationUsingKeyFrames();
-            foreach (var key in keys)
-            {
-                var frame = new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(key.At / parameters.Speed)), Value = key.Value };
-                if (key.Ease is EasingMode ease) frame.EasingFunction = new QuadraticEase { EasingMode = ease };
-                motion.KeyFrames.Add(frame);
-            }
-            Storyboard.SetTarget(motion, target); Storyboard.SetTargetProperty(motion, property);
-            storyboard.Children.Add(motion);
-        }
-        var effectVisuals = new System.Collections.Generic.List<UIElement>(particleCount);
-        bool lightEffectBackground = UsesDayEffectPalette();
-        double peakOpacity = (lightEffectBackground ? .95 : .68) * parameters.Opacity / 100;
-        double holdOpacity = (lightEffectBackground ? .86 : .62) * parameters.Opacity / 100;
-        if (SupportsTypingBreath(selectedEffect) && elapsed.ElapsedMilliseconds - lastActivityBreath < 280)
-            peakOpacity = Math.Min(1, peakOpacity * 1.18);
-        string daySuffix = lightEffectBackground ? "-day" : "";
-        double wind = parameters.Wind * 18;
-        Image Sprite(string name, double width, double height, double x, double y, out CompositeTransform transform)
-        {
-            if (!ambientSprites.TryGetValue(name, out var source))
-                ambientSprites[name] = source = new BitmapImage(new Uri("ms-appx:///assets/shop-effects/" + name + ".png"));
-            transform = new CompositeTransform();
-            var image = new Image { Width = width, Height = height, Stretch = Stretch.Fill, Source = source,
-                IsHitTestVisible = false, Opacity = 0, RenderTransformOrigin = new Point(.5, .5), RenderTransform = transform };
-            Canvas.SetLeft(image, x); Canvas.SetTop(image, y);
-            ambientEffects.Children.Add(image); effectVisuals.Add(image);
-            return image;
-        }
-        int Delay(int index) => index * Math.Min(150, cadence / Math.Max(1, particleCount)) + Random.Shared.Next(15, 70);
-        if (selectedEffect == 17)
-        {
-            Point? click = celebration ? new Point(cardWidth * .47, cardHeight * .46) : ambientClick;
-            if (!celebration) ambientClick = null;
-            double centerX = click?.X ?? cardWidth * (.22 + Random.Shared.NextDouble() * .56);
-            double centerY = click?.Y ?? cardHeight * (.25 + Random.Shared.NextDouble() * .36);
-
-            for (int i = 0; i < particleCount; i++)
-            {
-                int delay = Delay(i);
-                double random = Random.Shared.NextDouble();
-                double size = (4 + random * 5) * parameters.Size;
-                double angle = (i + random * .4) * Math.Tau / Math.Max(1, particleCount);
-                double radius = (26 + random * 40) * parameters.Size;
-                string sprite = celebration && i % 3 == 0 ? "gold-flake" : "gold-glint";
-                var particle = Sprite(sprite + daySuffix, size, size, centerX - size / 2, centerY - size / 2, out var movement);
-                const int duration = 1100;
-                Motion(movement, "TranslateX", (delay, 0, null), (delay + duration, Math.Cos(angle) * radius + wind, EasingMode.EaseOut));
-                Motion(movement, "TranslateY", (delay, 0, null), (delay + duration / 2, Math.Sin(angle) * radius * .8, EasingMode.EaseOut),
-                    (delay + duration, Math.Sin(angle) * radius + 14, EasingMode.EaseIn));
-                Motion(particle, "Opacity", (delay, 0, null), (delay + 130, peakOpacity, null),
-                    (delay + duration * 2 / 3, holdOpacity, null), (delay + duration, 0, EasingMode.EaseInOut));
-            }
-        }
-        else
-        {
-            for (int i = 0; i < particleCount; i++)
-            {
-                double kind = Random.Shared.NextDouble();
-                if (selectedEffect == 15)
-                {
-                    const string glyphs = "01アイウエオカキクケコサシスセソ∑∆Ω79";
-                    double fontSize = (8 + kind * 3) * parameters.Size;
-                    int chars = Random.Shared.Next(4, 8);
-                    var flow = new TranslateTransform();
-                    var stream = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = fontSize,
-                        IsTextScaleFactorEnabled = false, LineHeight = fontSize * 1.15, Opacity = 0, IsHitTestVisible = false,
-                        TextAlignment = TextAlignment.Center, RenderTransform = flow };
-                    var green = lightEffectBackground ? Windows.UI.Color.FromArgb(255, 6, 101, 80) : Windows.UI.Color.FromArgb(255, 52, 211, 153);
-                    int appear = Delay(i), finish = appear + Random.Shared.Next(1800, 2701);
-                    for (int k = 0; k < chars; k++)
-                    {
-                        if (k > 0) stream.Inlines.Add(new Microsoft.UI.Xaml.Documents.LineBreak());
-                        bool head = k == chars - 1;
-                        var tint = head ? (lightEffectBackground ? Windows.UI.Color.FromArgb(255, 0, 105, 75) : Windows.UI.Color.FromArgb(255, 236, 253, 245)) :
-                            Windows.UI.Color.FromArgb((byte)(190 * (k + 1) / chars), green.R, green.G, green.B);
-                        var rune = new Microsoft.UI.Xaml.Documents.Run { Text = glyphs[Random.Shared.Next(glyphs.Length)].ToString(), Foreground = new SolidColorBrush(tint) };
-                        stream.Inlines.Add(rune);
-                        if (head)
-                        {
-                            var swap = new ObjectAnimationUsingKeyFrames();
-                            for (int tick = appear + 260; tick < finish; tick += 280)
-                                swap.KeyFrames.Add(new DiscreteObjectKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(tick / parameters.Speed)),
-                                    Value = glyphs[Random.Shared.Next(glyphs.Length)].ToString() });
-                            Storyboard.SetTarget(swap, rune); Storyboard.SetTargetProperty(swap, "Text"); storyboard.Children.Add(swap);
-                        }
-                    }
-                    double x = 4 + Random.Shared.NextDouble() * (cardWidth - fontSize - 6);
-                    double y = Random.Shared.NextDouble() * cardHeight * .5 - chars * stream.LineHeight;
-                    Canvas.SetLeft(stream, x); Canvas.SetTop(stream, y);
-                    ambientEffects.Children.Add(stream); effectVisuals.Add(stream);
-                    Motion(flow, "X", (appear, 0, null), (finish, wind * .45, null));
-                    Motion(flow, "Y", (appear, 0, null), (finish, cardHeight - y, null));
-                    Motion(stream, "Opacity", (appear, 0, null), (appear + 200, peakOpacity, null),
-                        (finish - 240, holdOpacity, null), (finish, 0, null));
-                    continue;
-                }
-                // #8 萤火微光
-                string sprite = (kind < .65 ? "firefly-lime" : "firefly-amber") + daySuffix;
-                double size = (14 + Random.Shared.NextDouble() * 6) * parameters.Size;
-                double travel = Math.Min(Math.Max(0, cardHeight - size - 12), 38 + Random.Shared.NextDouble() * 16);
-                double startX = 12 + Random.Shared.NextDouble() * Math.Max(0, cardWidth - size - 24);
-                double startY = 6 + Random.Shared.NextDouble() * Math.Max(0, cardHeight - size - travel - 12);
-                int delay = Delay(i);
-                int duration = Random.Shared.Next(3200, 4601), end = delay + duration, mid = delay + duration / 2;
-                var particle = Sprite(sprite, size, size, startX, startY, out var particleTransform);
-                double drift = (Random.Shared.Next(2) == 0 ? -1 : 1) * (5 + Random.Shared.NextDouble() * 6);
-                Motion(particleTransform, "TranslateX", (delay, 0, null), (mid, drift + wind * .5, EasingMode.EaseInOut), (end, -drift * .45 + wind, EasingMode.EaseInOut));
-                Motion(particleTransform, "TranslateY", (delay, 0, null), (mid, drift, EasingMode.EaseInOut), (end, -drift * .7, EasingMode.EaseInOut));
-                Motion(particle, "Opacity", (0, 0, null), (delay, 0, null), (delay + 440, peakOpacity, null),
-                    (mid, holdOpacity * .12, EasingMode.EaseInOut),
-                    (end - 620, holdOpacity, EasingMode.EaseInOut), (end, 0, EasingMode.EaseInOut));
-            }
-        }
-        if (!celebration) ambientParticlesActive += particleCount;
-        storyboard.Completed += (_, __) =>
-        {
-            if (!ambientEffectStories.Remove(storyboard)) return;
-            foreach (var visual in effectVisuals) ambientEffects.Children.Remove(visual);
-            if (!celebration) ambientParticlesActive -= particleCount;
-        };
-        ambientEffectStories.Add(storyboard);
-        storyboard.Begin();
-        if (celebration) GlassProfile.Event("off-work-celebration");
-        if (preview || (selectionChanged && shopEffectPreview.HasValue))
-            storyboard.Seek(TimeSpan.FromMilliseconds(380 / parameters.Speed));
-    }
-
-    void EmitCoin(Point origin, int amount)
-    {
-        if (EffectiveStealthMode || emittedCoins == int.MaxValue) return;
-        try { emittedCoins = privacy.AddCoins(amount); }
-        catch (IOException ex) { App.RecordEvent("coin save failed: " + ex.Message); return; }
-        GlassProfile.Event("coin-emit");
-        if (!uiSettings.AnimationsEnabled) return;
-        if (EffectivePetId == "polar-bear")
-        {
-            coinPetRequestedAt = elapsed.ElapsedMilliseconds;
-            PlayPolarCoinAction();
-        }
-        if (!trackingCoins)
-        {
-            coinPopup.XamlRoot = surface.XamlRoot;
-            PositionCoinLayer();
-            coinPopup.IsOpen = true;
-            trackingCoins = true;
-            CompositionTarget.Rendering += TrackCoinLayer;
-        }
-        int tier = CoinTier(emittedCoins);
-        double coinSize = 27 + tier * .35, halfCoin = coinSize / 2;
-        var face = CreateCoinFace(tier, coinSize, out Border? sheen);
-        var coin = new Border
-        {
-            Width = coinSize, Height = coinSize, Child = face, RenderTransformOrigin = new Point(.5, .5)
-        };
-        // The popup has a different visual root: map via the main surface, then
-        // convert the click to the logical coordinates of the scaled coin canvas.
-        double left = origin.X / PhysicalScale - halfCoin;
-        double top = CoinHeadroom + origin.Y / PhysicalScale - coinSize;
-        double landing = CoinHeadroom - coinSize - top;
-        double glassWidth = surface.Width / PhysicalScale;
-        double startX = left + halfCoin;
-        // A balanced fan of short arcs, with small variations instead of unrelated random parameters.
-        int lane = (emittedCoins - 1) % 5;
-        double offset = lane switch { 0 => -36, 1 => -12, 2 => 22, 3 => -24, _ => 10 };
-        double hitX = Math.Clamp(startX + offset + Random.Shared.NextDouble() * 6 - 3, 40, glassWidth - 40);
-        double drift = Math.Sign(hitX - startX) * (7 + Random.Shared.NextDouble() * 3);
-        double secondX = Math.Clamp(hitX + drift * .7, 40, glassWidth - 40);
-        double finalX = Math.Clamp(hitX + drift, 40, glassWidth - 40);
-        int apexAt = Random.Shared.Next(240, 257), hitAt = Random.Shared.Next(515, 542);
-        int secondAt = hitAt + 245, thirdAt = secondAt + 165;
-        double jump = (lane == 0 ? 44 : lane == 2 ? 42 : 38) + Random.Shared.NextDouble() * 4 - 2 + tier * .5;
-        double bounce = 10.5 + Random.Shared.NextDouble() * 3;
-        bool rollBorder = uiSettings.AnimationsEnabled && Random.Shared.NextDouble() < .15;
-        Canvas.SetLeft(coin, left); Canvas.SetTop(coin, top);
-        var transform = new CompositeTransform(); coin.RenderTransform = transform;
-        coins.Children.Add(coin);
-        var storyboard = new Storyboard();
-        void Motion(DependencyObject target, string property, params (int At, double Value, EasingMode? Ease)[] keys)
-        {
-            var motion = new DoubleAnimationUsingKeyFrames();
-            foreach (var key in keys)
-            {
-                var frame = new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(key.At)), Value = key.Value };
-                if (key.Ease is EasingMode ease) frame.EasingFunction = new QuadraticEase { EasingMode = ease };
-                motion.KeyFrames.Add(frame);
-            }
-            Storyboard.SetTarget(motion, target); Storyboard.SetTargetProperty(motion, property);
-            storyboard.Children.Add(motion);
-        }
-        var burstBits = new System.Collections.Generic.List<UIElement>();
-        for (int i = 0; i < 5; i++)
-        {
-            double angle = (i - 2) * .58;
-            double distance = 15 + Random.Shared.NextDouble() * 12;
-            var sparkle = CreateShopStar(4 + Random.Shared.NextDouble() * 3, UsesDayEffectPalette());
-            var sparkleMotion = new TranslateTransform();
-            sparkle.RenderTransform = sparkleMotion;
-            sparkle.Opacity = 0;
-            Canvas.SetLeft(sparkle, left + halfCoin);
-            Canvas.SetTop(sparkle, top + coinSize);
-            coins.Children.Add(sparkle);
-            burstBits.Add(sparkle);
-            Motion(sparkleMotion, "X", (0, 0, null), (490, Math.Sin(angle) * distance, EasingMode.EaseOut));
-            Motion(sparkleMotion, "Y", (0, 0, null), (340, -Math.Cos(angle) * distance, EasingMode.EaseOut), (490, -distance * .62, null));
-            Motion(sparkle, "Opacity", (0, 0, null), (110, .8, null), (490, 0, null));
-        }
-
-        if (sheen?.RenderTransform is CompositeTransform shimmer)
-        {
-            Motion(shimmer, "TranslateX", (0, -6, null), (280, 5, EasingMode.EaseOut), (530, 5, null));
-            Motion(sheen, "Opacity", (0, 0, null), (160, .2 + tier * .035, null), (380, 0, null));
-        }
-        var xKeys = new System.Collections.Generic.List<(int At, double Value, EasingMode? Ease)>
-        {
-            (0, 0, null), (apexAt, (hitX - startX) * apexAt / hitAt, null),
-            (hitAt, hitX - startX, null), (secondAt, secondX - startX, null), (thirdAt, finalX - startX, null)
-        };
-        var yKeys = new System.Collections.Generic.List<(int At, double Value, EasingMode? Ease)>
-        {
-            (0, 0, null), (apexAt, landing - jump, EasingMode.EaseOut), (hitAt, landing, EasingMode.EaseIn),
-            (hitAt + (secondAt - hitAt) / 2, landing - bounce, EasingMode.EaseOut), (secondAt, landing, EasingMode.EaseIn),
-            (secondAt + (thirdAt - secondAt) / 2, landing - bounce * .35, EasingMode.EaseOut), (thirdAt, landing, EasingMode.EaseIn)
-        };
-        int endAt = thirdAt + 330;
-        double tilt = Math.Sign(hitX - startX) * (12 + Random.Shared.NextDouble() * 6);
-        var rotationKeys = new System.Collections.Generic.List<(int At, double Value, EasingMode? Ease)>
-        { (0, 0, null), (thirdAt, tilt, null) };
-        if (rollBorder)
-        {
-            // Stay on the straight top edge and fade during the latter half of the short roll.
-            double topLength = glassWidth - 80;
-            int direction = Random.Shared.Next(2) == 0 ? -1 : 1;
-            double available = direction > 0 ? glassWidth - 40 - finalX : finalX - 40;
-            if (available < Math.Min(70, topLength * .3))
-            {
-                direction = -direction;
-                available = direction > 0 ? glassWidth - 40 - finalX : finalX - 40;
-            }
-            double distance = Math.Min(available, topLength * (.32 + Random.Shared.NextDouble() * .18));
-            int rollDuration = Random.Shared.Next(900, 1401);
-            endAt = thirdAt + rollDuration;
-            xKeys.Add((endAt, finalX - startX + direction * distance, EasingMode.EaseOut));
-            rotationKeys.Add((endAt, tilt + direction * distance / halfCoin * 180 / Math.PI, EasingMode.EaseOut));
-        }
-        Motion(transform, "TranslateX", xKeys.ToArray());
-        Motion(transform, "TranslateY", yKeys.ToArray());
-        Motion(transform, "Rotation", rotationKeys.ToArray());
-        long goal = NextCoinGoal(emittedCoins);
-        coinScore.Text = emittedCoins.ToString("N0", CultureInfo.InvariantCulture);
-        coinScoreTarget.Text = goal.ToString("N0", CultureInfo.InvariantCulture);
-        double scoreProgress = Math.Clamp(emittedCoins / (double)goal, 0, 1);
-        double scoreAngle = -Math.PI / 2 + scoreProgress * Math.PI * 2;
-        coinScoreRingSegment.Point = new Point(13 + Math.Cos(scoreAngle) * 10, 13 + Math.Sin(scoreAngle) * 10);
-        coinScoreRingSegment.IsLargeArc = scoreProgress > .5;
-        coinScoreLastAt = elapsed.ElapsedMilliseconds;
-        coinScoreHasEvent = true;
-        coinScoreBadge.Visibility = Visibility.Visible;
-        Motion(transform, "ScaleX", (0, 1, null), (apexAt / 2, .3 + Random.Shared.NextDouble() * .06, null),
-            (apexAt, 1, null), ((apexAt + hitAt) / 2, .25, null), (hitAt, 1, null),
-            (hitAt + 30, 1.1, null), (hitAt + 80, 1, null));
-        Motion(transform, "ScaleY", (0, 1, null), (hitAt - 10, 1, null), (hitAt + 20, .8, null),
-            (hitAt + 80, 1, null), (secondAt - 10, 1, null), (secondAt + 15, .92, null), (secondAt + 65, 1, null));
-        int fadeAt = rollBorder ? thirdAt + (int)((endAt - thirdAt) * .4) : endAt - 250;
-        Motion(coin, "Opacity", (0, 1, null), (fadeAt, 1, null), (endAt, 0, null));
-
-        var impacts = new System.Collections.Generic.List<Canvas>();
-        if (uiSettings.AnimationsEnabled)
-        {
-            foreach (var hit in new[] { (At: hitAt, X: hitX, Strength: 1d), (At: secondAt, X: secondX, Strength: .36),
-                (At: thirdAt, X: finalX, Strength: .15) })
-            {
-                var impact = CreateCoinImpact(tier, hit.X, hit.At, hit.Strength, storyboard);
-                Canvas.SetTop(impact, CoinHeadroom - 16);
-                coins.Children.Insert(0, impact); impacts.Add(impact);
-            }
-        }
-        storyboard.Completed += (_, __) =>
-        {
-            coinStories.Remove(storyboard);
-            coins.Children.Remove(coin);
-            foreach (var visual in burstBits) coins.Children.Remove(visual);
-            foreach (var impact in impacts) coins.Children.Remove(impact);
-            if (coins.Children.Count == 0) CloseCoinLayer();
-        };
-        coinStories.Add(storyboard);
-        storyboard.Begin();
-        if (IsCoinMilestone(emittedCoins)) CelebrateCoins(emittedCoins, left + halfCoin, top + halfCoin);
-
-        // A separate transform keeps click feedback independent of breathing/hover.
-        petClickAnimation?.Stop();
-        var lift = new DoubleAnimation
-        {
-            From = 0, To = -2, AutoReverse = true, Duration = new Duration(TimeSpan.FromMilliseconds(100)),
-            EasingFunction = new SineEase { EasingMode = EasingMode.EaseOut }
-        };
-        Storyboard.SetTarget(lift, petClickLift); Storyboard.SetTargetProperty(lift, "Y");
-        petClickAnimation = new Storyboard(); petClickAnimation.Children.Add(lift); petClickAnimation.Begin();
-    }
-
-    static FrameworkElement CreateShopStar(double size, bool lightBackground)
-    {
-        var canvas = new Canvas { Width = 20, Height = 20, IsHitTestVisible = false };
-        var tint = lightBackground ? Windows.UI.Color.FromArgb(255, 171, 105, 28) : Windows.UI.Color.FromArgb(255, 255, 224, 157);
-        var glow = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.5, .5), RadiusX = .5, RadiusY = .5 };
-        glow.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(85, tint.R, tint.G, tint.B), Offset = 0 });
-        glow.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(0, tint.R, tint.G, tint.B), Offset = 1 });
-        canvas.Children.Add(new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 20, Height = 20, Fill = glow });
-        var star = new Microsoft.UI.Xaml.Shapes.Polygon { Points = new PointCollection(), Fill = new SolidColorBrush(tint), Stroke = new SolidColorBrush(lightBackground ? Windows.UI.Color.FromArgb(230, 111, 63, 12) : Windows.UI.Color.FromArgb(190, 128, 82, 30)), StrokeThickness = .8 };
-        foreach (var point in new[] { new Point(10, 2.7), new Point(11.6, 8.2), new Point(17.3, 10), new Point(11.6, 11.8), new Point(10, 17.3), new Point(8.4, 11.8), new Point(2.7, 10), new Point(8.4, 8.2) }) star.Points.Add(point);
-        canvas.Children.Add(star);
-        return new Viewbox { Width = size, Height = size, Stretch = Stretch.Uniform, Child = canvas, IsHitTestVisible = false, Opacity = 0 };
-    }
-
-    Canvas CreateCoinImpact(int tier, double x, int hitAt, double strength, Storyboard story)
-    {
-        int duration = 420 + tier * 65;
-        double reach = 8 + tier * 3;
-        var layer = new Canvas
-        {
-            Width = coins.Width, Height = 32, Opacity = strength, IsHitTestVisible = false,
-            Clip = new RectangleGeometry { Rect = new Rect(20, 0, Math.Max(1, coins.Width - 40), 32) }
-        };
-        var gold = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 255, 227, 162));
-        var reflection = new LinearGradientBrush { StartPoint = new Point(0, .5), EndPoint = new Point(1, .5) };
-        reflection.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(0, 255, 233, 179), Offset = 0 });
-        reflection.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(220, 255, 233, 179), Offset = .5 });
-        reflection.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(0, 255, 233, 179), Offset = 1 });
-        void Add(FrameworkElement element, double left, double top)
-        { element.Opacity = 0; Canvas.SetLeft(element, left); Canvas.SetTop(element, top); layer.Children.Add(element); }
-        void Fade(UIElement target, double peak, int delay = 0)
-        {
-            var fade = new DoubleAnimationUsingKeyFrames { BeginTime = TimeSpan.FromMilliseconds(hitAt + delay) };
-            fade.KeyFrames.Add(new LinearDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.Zero), Value = 0 });
-            fade.KeyFrames.Add(new LinearDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(24)), Value = peak });
-            fade.KeyFrames.Add(new EasingDoubleKeyFrame
-            {
-                KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(Math.Max(25, duration - delay))), Value = 0,
-                EasingFunction = new QuadraticEase { EasingMode = EasingMode.EaseOut }
-            });
-            Storyboard.SetTarget(fade, target); Storyboard.SetTargetProperty(fade, "Opacity"); story.Children.Add(fade);
-        }
-        void Move(DependencyObject target, string property, double from, double to, int delay = 0)
-        {
-            var animation = new DoubleAnimation
-            {
-                From = from, To = to, BeginTime = TimeSpan.FromMilliseconds(hitAt + delay),
-                Duration = new Duration(TimeSpan.FromMilliseconds(Math.Max(1, duration - delay))),
-                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
-            };
-            Storyboard.SetTarget(animation, target); Storyboard.SetTargetProperty(animation, property); story.Children.Add(animation);
-        }
-        var contact = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 10 + tier, Height = 4, Fill = reflection };
-        Add(contact, x - contact.Width / 2, 14); Fade(contact, .65);
-        if (tier >= 1)
-        {
-            int count = tier >= 2 ? 2 : 1;
-            for (int i = 0; i < count; i++)
-            {
-                double radius = (4 + reach) * (i == 0 ? 1 : .72);
-                var wave = new Microsoft.UI.Xaml.Shapes.Ellipse
-                {
-                    Width = radius * 2, Height = 2.2 + tier * .24, Stroke = gold, StrokeThickness = .7,
-                    RenderTransformOrigin = new Point(.5, .5), RenderTransform = new ScaleTransform()
-                };
-                Add(wave, x - radius, 16 - wave.Height / 2 + i * .8);
-                Fade(wave, i == 0 ? .4 : .23, i * 80);
-                Move(wave.RenderTransform, "ScaleX", .25, 1, i * 80);
-                Move(wave.RenderTransform, "ScaleY", 1, 1.6, i * 80);
-            }
-        }
-        if (tier >= 3)
-        {
-            var edgeLight = new Border { Width = reach * 2.8, Height = .8, Background = reflection, RenderTransformOrigin = new Point(.5, .5), RenderTransform = new ScaleTransform() };
-            Add(edgeLight, x - edgeLight.Width / 2, 15.6); Fade(edgeLight, .5);
-            Move(edgeLight.RenderTransform, "ScaleX", .35, 1);
-        }
-        if (tier >= 4)
-        {
-            int count = tier >= 6 ? 3 : 2;
-            for (int i = 0; i < count; i++)
-            {
-                double side = i - (count - 1) / 2d;
-                var spark = new Microsoft.UI.Xaml.Shapes.Ellipse
-                {
-                    Width = i == 1 ? 1.8 : 1.3, Height = i == 1 ? 1.8 : 1.3, Fill = gold,
-                    RenderTransform = new TranslateTransform()
-                };
-                Add(spark, x + side * 5 - spark.Width / 2, 13); Fade(spark, .6);
-                Move(spark.RenderTransform, "X", 0, side * 8);
-                Move(spark.RenderTransform, "Y", 0, -3 - (i % 2) * 3);
-            }
-        }
-        if (tier >= 5)
-        {
-            var innerReflection = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = reach * 2, Height = 4.5, Fill = reflection };
-            Add(innerReflection, x - reach, 17); Fade(innerReflection, .22);
-        }
-        GlassProfile.Event("coin-impact " + tier + " " + hitAt);
-        return layer;
-    }
-
-    static readonly uint[,] CoinMetals =
-    {
-        { 0xD9AD69, 0xC38B3D, 0x9C6327 }, { 0xFFE49A, 0xEDB94D, 0xCA8C26 },
-        { 0xFFEDAE, 0xF2BF4B, 0xCB8D25 }, { 0xFFF1C7, 0xEFD38B, 0xB99036 },
-        { 0xFFF1C3, 0xF1CC70, 0xC79531 }, { 0xFFF2BE, 0xF4D078, 0xC79531 },
-        { 0xFFF7DC, 0xECDBA4, 0xAE893A }, { 0xFFFCE9, 0xF7E5B2, 0xB6994A }
-    };
-
-    static Canvas CreateCoinFace(int tier, double size, out Border? sheen)
-    {
-        double r = size / 2;
-        Windows.UI.Color Tint(uint rgb) => Windows.UI.Color.FromArgb(255, (byte)(rgb >> 16), (byte)(rgb >> 8), (byte)rgb);
-        var top = new SolidColorBrush(Tint(CoinMetals[tier, 0]));
-        var middle = Tint(CoinMetals[tier, 1]);
-        var edge = new SolidColorBrush(Tint(CoinMetals[tier, 2]));
-        var face = new Canvas { Width = size, Height = size, IsHitTestVisible = false };
-        void Add(UIElement visual, double x, double y)
-        { Canvas.SetLeft(visual, x); Canvas.SetTop(visual, y); face.Children.Add(visual); }
-        void Outline(double radius, Brush? fill, Brush stroke, double thickness, bool faceted)
-        {
-            Microsoft.UI.Xaml.Shapes.Shape shape;
-            if (faceted)
-            {
-                var polygon = new Microsoft.UI.Xaml.Shapes.Polygon();
-                for (int i = 0; i < 12; i++)
-                {
-                    double angle = -Math.PI / 2 + i * Math.PI / 6;
-                    polygon.Points.Add(new Point(radius + Math.Cos(angle) * radius, radius + Math.Sin(angle) * radius));
-                }
-                shape = polygon;
-            }
-            else shape = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = radius * 2, Height = radius * 2 };
-            shape.Fill = fill; shape.Stroke = stroke; shape.StrokeThickness = thickness;
-            Add(shape, r - radius, r - radius);
-        }
-        var metal = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
-        metal.GradientStops.Add(new GradientStop { Color = top.Color, Offset = 0 });
-        metal.GradientStops.Add(new GradientStop { Color = middle, Offset = .4 });
-        metal.GradientStops.Add(new GradientStop { Color = edge.Color, Offset = .7 });
-        metal.GradientStops.Add(new GradientStop { Color = middle, Offset = 1 });
-        Outline(r - .65, metal, edge, 1.3, tier >= 6);
-        if (tier >= 1) Outline(r - 1.5, null, top, 1.15, tier >= 6);
-        if (tier >= 2)
-        {
-            var grooves = new PathGeometry();
-            for (int i = 0; i < 24; i++)
-            {
-                double angle = i * Math.PI / 12;
-                var line = new PathFigure { StartPoint = new Point(r + Math.Cos(angle) * (r - 1.8), r + Math.Sin(angle) * (r - 1.8)), IsFilled = false };
-                line.Segments.Add(new LineSegment { Point = new Point(r + Math.Cos(angle) * (r - 3.5), r + Math.Sin(angle) * (r - 3.5)) });
-                grooves.Figures.Add(line);
-            }
-            Add(new Microsoft.UI.Xaml.Shapes.Path { Data = grooves, Stroke = edge, StrokeThickness = .65 }, 0, 0);
-        }
-        if (tier >= 3)
-        {
-            var center = new LinearGradientBrush { StartPoint = new Point(.5, 0), EndPoint = new Point(.5, 1) };
-            center.GradientStops.Add(new GradientStop { Color = top.Color, Offset = 0 });
-            center.GradientStops.Add(new GradientStop { Color = middle, Offset = 1 });
-            Outline(r - 4, center, edge, .6, false);
-            Outline(r - 4.8, null, top, .6, false);
-        }
-        if (tier >= 4)
-        {
-            var wreath = new PathGeometry();
-            foreach (int side in new[] { -1, 1 })
-            {
-                var stem = new PathFigure { StartPoint = new Point(r + side * 3, r + 8), IsFilled = false };
-                stem.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(r + side * 11, r + 4), Point2 = new Point(r + side * 7, r - 6) });
-                wreath.Figures.Add(stem);
-                for (int i = 0; i < 4; i++)
-                {
-                    double x = r + side * (6.3 + Math.Sin(i * .7) * 1.8), y = r + 5 - i * 2.6;
-                    var leaf = new PathFigure { StartPoint = new Point(x - .8, y), IsClosed = true };
-                    leaf.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(x - side * 1.2, y - 2), Point2 = new Point(x + .8, y) });
-                    leaf.Segments.Add(new QuadraticBezierSegment { Point1 = new Point(x + side * 1.2, y + 2), Point2 = new Point(x - .8, y) });
-                    wreath.Figures.Add(leaf);
-                }
-            }
-            Add(new Microsoft.UI.Xaml.Shapes.Path { Data = wreath, Stroke = edge, StrokeThickness = .55, Fill = edge }, 0, 0);
-        }
-        Add(new Border
-        {
-            Width = size, Height = size, Padding = new Thickness(0, tier >= 5 ? 3.6 : 1, 0, 0),
-            Child = new TextBlock
-            {
-                Text = "￥", FontSize = tier >= 4 ? 12 : 16, FontFamily = AppTypography.Ui,
-                FontWeight = Microsoft.UI.Text.FontWeights.Bold, IsTextScaleFactorEnabled = false, TextLineBounds = TextLineBounds.Tight,
-                Foreground = tier == 0 ? new SolidColorBrush(Tint(0x754817)) : edge,
-                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
-            }
-        }, 0, 0);
-        if (tier >= 5)
-            Add(new TextBlock { Text = "✦", FontSize = 7, IsTextScaleFactorEnabled = false, Foreground = edge, TextLineBounds = TextLineBounds.Tight, Width = 8, TextAlignment = TextAlignment.Center }, r - 4, r - 10);
-        sheen = null;
-        if (tier >= 1)
-        {
-            sheen = new Border
-            {
-                Width = 2, Height = size * .48, Opacity = 0, CornerRadius = new CornerRadius(1),
-                Background = new SolidColorBrush(Windows.UI.Color.FromArgb(160, 255, 254, 240)),
-                RenderTransformOrigin = new Point(.5, .5), RenderTransform = new CompositeTransform { Rotation = -25 }
-            };
-            Add(sheen, r - 1, r - size * .24);
-        }
-        if (tier == 7)
-        {
-            var glint = new PathFigure { StartPoint = new Point(r - r * .7, r - r * .35), IsFilled = false };
-            glint.Segments.Add(new LineSegment { Point = new Point(r - r * .5, r - r * .65) });
-            glint.Segments.Add(new LineSegment { Point = new Point(r - r * .15, r - r * .81) });
-            var geometry = new PathGeometry(); geometry.Figures.Add(glint);
-            Add(new Microsoft.UI.Xaml.Shapes.Path { Data = geometry, Stroke = new SolidColorBrush(Tint(0xFFFDF1)), StrokeThickness = .7 }, 0, 0);
-        }
-        return face;
-    }
-
-    static int CoinTier(int count) => count < 10 ? 0 : count < 50 ? 1 : count < 100 ? 2 : count < 200 ? 3 :
-        count < 300 ? 4 : count < 500 ? 5 : count < 1000 ? 6 : 7;
-
-    static long NextCoinGoal(int count) => count < 10 ? 10 : count < 50 ? 50 : count < 100 ? 100 :
-        count < 200 ? 200 : count < 300 ? 300 : count < 500 ? 500 : count < 1000 ? 1000 : ((long)count / 1000 + 1) * 1000;
-
-    static bool IsCoinMilestone(int count) => count == 1 || count == 10 || count == 50 || count == 100 ||
-        count == 200 || count == 300 || count == 500 || (count >= 1000 && count % 1000 == 0);
-
-    void CelebrateCoins(int count, double x, double y)
-    {
-        int level = CoinTier(count);
-        string[] titles = { "第一枚金币", "小有收获", "渐入佳境", "百枚达成", "金币高手", "财运亨通", "闪耀时刻", "千金成就" };
-        var palette = new[] { Windows.UI.Color.FromArgb(255, 255, 230, 172), Windows.UI.Color.FromArgb(255, 245, 204, 120),
-            Windows.UI.Color.FromArgb(255, 255, 241, 204) };
-        var story = new Storyboard();
-        var visuals = new System.Collections.Generic.List<UIElement>();
-        void Add(UIElement visual, double left, double top)
-        {
-            Canvas.SetLeft(visual, left); Canvas.SetTop(visual, top);
-            visuals.Add(visual); coins.Children.Add(visual);
-        }
-        void Animate(DependencyObject target, string property, double from, double to, int start, int duration, bool ease = true)
-        {
-            var animation = new DoubleAnimation
-            {
-                From = from, To = to, BeginTime = TimeSpan.FromMilliseconds(start),
-                Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
-                EasingFunction = ease ? new CubicEase { EasingMode = EasingMode.EaseOut } : null
-            };
-            Storyboard.SetTarget(animation, target); Storyboard.SetTargetProperty(animation, property);
-            story.Children.Add(animation);
-        }
-        bool paleBackground = textAppearanceInitialized && lightness < .5;
-        var gold = new SolidColorBrush(paleBackground ? Windows.UI.Color.FromArgb(255, 111, 79, 30) : Windows.UI.Color.FromArgb(255, 255, 232, 174));
-        bool upgraded = CoinTier(count) > CoinTier(Math.Max(0, count - 1));
-        double width = Math.Min(upgraded ? 216 : 204, coins.Width - 32);
-        var label = new Border
-        {
-            Width = width, Padding = new Thickness(0), BorderThickness = new Thickness(0),
-            IsHitTestVisible = false,
-        };
-        if (upgraded)
-        {
-            if (activeCoinUpgrade != null) coins.Children.Remove(activeCoinUpgrade);
-            activeCoinUpgrade = label;
-            var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, HorizontalAlignment = HorizontalAlignment.Center };
-            var rotation = new PlaneProjection();
-            var upgradedCoin = new Viewbox
-            {
-                Width = 34, Height = 34, Child = CreateCoinFace(level, 34, out _), Projection = rotation
-            };
-            row.Children.Add(upgradedCoin);
-            var wording = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Spacing = 2 };
-            wording.Children.Add(new TextBlock
-            {
-                Text = titles[level], FontSize = 17, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                IsTextScaleFactorEnabled = false, Foreground = gold
-            });
-            wording.Children.Add(new TextBlock
-            {
-                Text = "金币升级 · " + count.ToString("N0", CultureInfo.InvariantCulture) + " 枚", FontSize = 12,
-                IsTextScaleFactorEnabled = false, Foreground = new SolidColorBrush(paleBackground ? Windows.UI.Color.FromArgb(255, 76, 76, 84) : Windows.UI.Color.FromArgb(255, 196, 198, 208))
-            });
-            row.Children.Add(wording); label.Child = row;
-            if (uiSettings.AnimationsEnabled)
-            {
-                var spin = new DoubleAnimation
-                {
-                    From = 0, To = 720, Duration = new Duration(TimeSpan.FromMilliseconds(1800)),
-                    EasingFunction = new SineEase { EasingMode = EasingMode.EaseInOut }
-                };
-                Storyboard.SetTarget(spin, rotation); Storyboard.SetTargetProperty(spin, "RotationY"); story.Children.Add(spin);
-            }
-        }
-        else label.Child = new TextBlock
-        {
-            Text = titles[level] + " · " + count.ToString("N0", CultureInfo.InvariantCulture), FontSize = 15,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, IsTextScaleFactorEnabled = false,
-            Foreground = gold, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.NoWrap,
-            TextTrimming = TextTrimming.CharacterEllipsis
-        };
-        Add(label, upgraded ? Math.Max(16, (coins.Width - width) / 2) : Math.Clamp(x - width / 2, 8, Math.Max(8, coins.Width - width - 8)), 10);
-        var labelMove = new TranslateTransform { Y = 8 }; label.RenderTransform = labelMove;
-        Animate(labelMove, "Y", 8, 0, 0, 260);
-        Animate(label, "Opacity", 1, 0, upgraded ? 2200 : 1300, 400, false);
-        if (uiSettings.AnimationsEnabled)
-        {
-            int particles = 4 + level * 2;
-            for (int i = 0; i < particles; i++)
-            {
-                double angle = -Math.PI + Math.PI * 2 * i / particles;
-                double distance = 20 + level * 3 + (i % 3) * 5;
-                var spark = new TextBlock
-                {
-                    Text = i % 3 == 0 ? "✦" : "•", FontSize = i % 3 == 0 ? 13 : 10,
-                    Foreground = new SolidColorBrush(palette[i % palette.Length]),
-                    IsTextScaleFactorEnabled = false, RenderTransformOrigin = new Point(.5, .5)
-                };
-                Add(spark, x - 7, y - 7);
-                var movement = new CompositeTransform(); spark.RenderTransform = movement;
-                double endX = Math.Clamp(x + Math.Cos(angle) * distance, 10, coins.Width - 18) - x;
-                double endY = Math.Clamp(y + Math.Sin(angle) * distance, 48, coins.Height - 18) - y;
-                int duration = 950 + (i % 4) * 100;
-                Animate(movement, "TranslateX", 0, endX, 0, duration);
-                Animate(movement, "TranslateY", 0, endY, 0, duration);
-                Animate(spark, "Opacity", 1, 0, 200, duration, false);
-            }
-            if (level >= 3)
-            {
-                int rings = level >= 5 ? 2 : 1;
-                for (int i = 0; i < rings; i++)
-                {
-                    var halo = new Microsoft.UI.Xaml.Shapes.Ellipse
-                    {
-                        Width = 40, Height = 40, StrokeThickness = 1,
-                        Stroke = new SolidColorBrush(palette[i]), RenderTransformOrigin = new Point(.5, .5)
-                    };
-                    Add(halo, x - 20, y - 20);
-                    var expansion = new ScaleTransform(); halo.RenderTransform = expansion;
-                    double radius = Math.Min(34 + level * 2, Math.Max(20, Math.Min(Math.Min(x - 2, coins.Width - x - 2), Math.Min(y - 2, coins.Height - y - 2))));
-                    int delay = i * 120;
-                    halo.Opacity = 0;
-                    Animate(expansion, "ScaleX", .7, radius / 20, delay, 1000);
-                    Animate(expansion, "ScaleY", level >= 5 ? .46 : .7, radius / 20 * (level >= 5 ? .66 : 1), delay, 1000);
-                    Animate(halo, "Opacity", .32, 0, delay, 1200, false);
-                }
-            }
-            if (level >= 5)
-            {
-                double radius = Math.Min(31 + level, Math.Max(10, Math.Min(x - 10, coins.Width - x - 10)));
-                for (int i = 0; i < 2; i++)
-                {
-                    var spark = new TextBlock
-                    {
-                        Text = "✦", FontSize = 12, IsTextScaleFactorEnabled = false,
-                        Foreground = new SolidColorBrush(palette[i]), Opacity = .65
-                    };
-                    Add(spark, x - 6, y - 6);
-                    var orbit = new TranslateTransform(); spark.RenderTransform = orbit;
-                    foreach (bool horizontal in new[] { true, false })
-                    {
-                        var motion = new DoubleAnimationUsingKeyFrames();
-                        for (int k = 0; k <= 18; k++)
-                        {
-                            double angle = i * Math.PI + k / 18d * Math.PI;
-                            motion.KeyFrames.Add(new LinearDoubleKeyFrame
-                            {
-                                KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(k * 100)),
-                                Value = horizontal ? Math.Cos(angle) * radius : Math.Sin(angle) * radius * .65
-                            });
-                        }
-                        Storyboard.SetTarget(motion, orbit); Storyboard.SetTargetProperty(motion, horizontal ? "X" : "Y");
-                        story.Children.Add(motion);
-                    }
-                    Animate(spark, "Opacity", .65, 0, 800, 1000, false);
-                }
-            }
-        }
-        story.Completed += (_, __) =>
-        {
-            coinStories.Remove(story);
-            if (ReferenceEquals(activeCoinUpgrade, label)) activeCoinUpgrade = null;
-            foreach (var visual in visuals) coins.Children.Remove(visual);
-            if (coins.Children.Count == 0) CloseCoinLayer();
-        };
-        coinStories.Add(story); story.Begin();
-        GlassProfile.Event("coin-milestone " + count);
-    }
-
-    void CelebrateWishCompleted(string name)
-    {
-        if (!uiSettings.AnimationsEnabled) return;
-        if (!trackingCoins)
-        {
-            coinPopup.XamlRoot = surface.XamlRoot;
-            PositionCoinLayer();
-            coinPopup.IsOpen = true;
-            trackingCoins = true;
-            CompositionTarget.Rendering += TrackCoinLayer;
-        }
-        var story = new Storyboard();
-        var visuals = new System.Collections.Generic.List<UIElement>();
-        void Add(UIElement visual, double left, double top)
-        {
-            Canvas.SetLeft(visual, left); Canvas.SetTop(visual, top);
-            visuals.Add(visual); coins.Children.Add(visual);
-        }
-        void Animate(DependencyObject target, string property, double from, double to, int start, int duration, bool ease = true)
-        {
-            var animation = new DoubleAnimation
-            {
-                From = from, To = to, BeginTime = TimeSpan.FromMilliseconds(start),
-                Duration = new Duration(TimeSpan.FromMilliseconds(duration)),
-                EasingFunction = ease ? new CubicEase { EasingMode = EasingMode.EaseOut } : null
-            };
-            Storyboard.SetTarget(animation, target); Storyboard.SetTargetProperty(animation, property);
-            story.Children.Add(animation);
-        }
-        bool paleBackground = textAppearanceInitialized && lightness < .5;
-        var gold = new SolidColorBrush(paleBackground ? Windows.UI.Color.FromArgb(255, 111, 79, 30) : Windows.UI.Color.FromArgb(255, 255, 232, 174));
-        var palette = new[] { Windows.UI.Color.FromArgb(255, 255, 214, 120), Windows.UI.Color.FromArgb(255, 255, 170, 200), Windows.UI.Color.FromArgb(255, 150, 200, 255) };
-        string display = string.IsNullOrWhiteSpace(name) ? "小心愿" : name.Trim();
-        double width = Math.Min(212, Math.Max(120, coins.Width - 32));
-        var label = new Border
-        {
-            Width = width, IsHitTestVisible = false,
-            Child = new TextBlock
-            {
-                Text = "心愿达成 · " + display, FontSize = 15, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = gold, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.NoWrap,
-                TextTrimming = TextTrimming.CharacterEllipsis, IsTextScaleFactorEnabled = false
-            }
-        };
-        double centerX = coins.Width / 2;
-        double centerY = CoinHeadroom + Math.Max(24, (coins.Height - CoinHeadroom) * .6);
-        Add(label, centerX - width / 2, centerY - 14);
-        var labelMove = new TranslateTransform { Y = 8 }; label.RenderTransform = labelMove;
-        Animate(labelMove, "Y", 8, 0, 0, 260);
-        Animate(label, "Opacity", 1, 0, 2600, 400, false);
-        int sparks = 12;
-        for (int i = 0; i < sparks; i++)
-        {
-            double angle = Math.PI * 2 * i / sparks;
-            double distance = 26 + (i % 4) * 6;
-            var spark = new TextBlock
-            {
-                Text = i % 3 == 0 ? "✦" : "•", FontSize = i % 3 == 0 ? 13 : 10,
-                Foreground = new SolidColorBrush(palette[i % palette.Length]),
-                IsTextScaleFactorEnabled = false, RenderTransformOrigin = new Point(.5, .5)
-            };
-            Add(spark, centerX - 6, centerY - 6);
-            var movement = new CompositeTransform(); spark.RenderTransform = movement;
-            double endX = Math.Clamp(centerX + Math.Cos(angle) * distance, 8, coins.Width - 16) - centerX;
-            double endY = Math.Clamp(centerY + Math.Sin(angle) * distance * .7, CoinHeadroom + 8, coins.Height - 16) - centerY;
-            int duration = 900 + (i % 4) * 90;
-            Animate(movement, "TranslateX", 0, endX, 0, duration);
-            Animate(movement, "TranslateY", 0, endY, 0, duration);
-            Animate(spark, "Opacity", 1, 0, 180, duration, false);
-        }
-        story.Completed += (_, __) =>
-        {
-            coinStories.Remove(story);
-            foreach (var visual in visuals) coins.Children.Remove(visual);
-            if (coins.Children.Count == 0) CloseCoinLayer();
-        };
-        coinStories.Add(story); story.Begin();
-        GlassProfile.Event("wish-completed");
-    }
-
-    bool isDragging, endingDrag, dragMoved, dragUsesMouse, dragReleasePending, pausedDragRendering;
-    long lastRequestedThemeSwitchAt = -10000, lastPriorityCheckAt = -60000;
-    bool planetSpinDragging;
-    uint planetSpinPointerId;
-    Point planetSpinLastPoint;
-    double dragVelX, dragVelY, dragAnchorX, dragAnchorY, dragGatherBlend;
-    long lastDragVelSampleAt;
-
-    (double Vx, double Vy, double AnchorX, double AnchorY, double Gather) SampleDragFollow(double dt, double width, double height)
-    {
-        bool moving = isDragging && dragMoved && elapsed.ElapsedMilliseconds - lastDragVelSampleAt <= 140;
-        if (moving)
-        {
-            if (TryGetHoverPoint(out Point liveCursor))
-            {
-                double lx = liveCursor.X / PhysicalScale;
-                double ly = liveCursor.Y / PhysicalScale;
-                if (lx >= 0 && lx <= width && ly >= 0 && ly <= height)
-                {
-                    dragAnchorX += (lx - dragAnchorX) * Math.Min(1, dt * 10);
-                    dragAnchorY += (ly - dragAnchorY) * Math.Min(1, dt * 10);
-                }
-            }
-            dragGatherBlend = Math.Min(1, dragGatherBlend + dt * 0.72);
-        }
-        else
-        {
-            double decay = Math.Exp(-dt * 3.8);
-            dragVelX *= decay;
-            dragVelY *= decay;
-            if (Math.Abs(dragVelX) < 2) dragVelX = 0;
-            if (Math.Abs(dragVelY) < 2) dragVelY = 0;
-            dragGatherBlend = Math.Max(0, dragGatherBlend - dt * 1.25);
-        }
-        double ax = Math.Clamp(dragAnchorX, 16, Math.Max(16, width - 16));
-        double ay = Math.Clamp(dragAnchorY, 16, Math.Max(16, height - 16));
-        return (dragVelX, dragVelY, ax, ay, dragGatherBlend);
-    }
-    Win32Point initialCursor;
-    PointInt32 initialWindowPos;
-    PointInt32 lastDragPosition;
-    Win32Point previousTapCursor;
-    PointInt32 doubleTapStartWindow;
-    long previousTapAt = -10000;
-    bool restoreDoubleTapPosition;
-
-    void OnCardPointerPressed(object sender, PointerRoutedEventArgs e)
-    {
-        var point = e.GetCurrentPoint(surface);
-        bool altDown = (GetAsyncKeyState(0x12) & 0x8000) != 0;
-        if (planetRenderer != null && (point.Properties.IsMiddleButtonPressed || (point.Properties.IsLeftButtonPressed && altDown)))
-        {
-            if (card.CapturePointer(e.Pointer))
-            {
-                planetSpinDragging = true;
-                planetSpinPointerId = e.Pointer.PointerId;
-                planetSpinLastPoint = point.Position;
-                planetRenderer.BeginUserSpin();
-                e.Handled = true;
-            }
-            return;
-        }
-        if (!point.Properties.IsLeftButtonPressed) return;
-        bool overStats = false;
-        dragStartedOnPet = false;
-        for (DependencyObject? source = e.OriginalSource as DependencyObject; source != null && source != card; source = VisualTreeHelper.GetParent(source))
-        {
-            if (source is Microsoft.UI.Xaml.Controls.Primitives.ButtonBase) return;
-            if (source is Image || ReferenceEquals(source, pet.Parent)) dragStartedOnPet = true;
-            if (ReferenceEquals(source, stats)) overStats = true;
-        }
-
-        HideHoverEffect();
-        if (layoutTransitionActive) CompleteLayoutTransition();
-        if (scalePreviewHostActive) { EndScalePreviewHost(); ApplyWidgetSize(); }
-
-        if (overStats && statsWishMode)
-        {
-            if (statsDragSettling) { e.Handled = true; return; }
-            if (card.CapturePointer(e.Pointer))
-            {
-                statsDragging = true;
-                statsDragPointerId = e.Pointer.PointerId; statsDragStartY = point.Position.Y;
-                BeginStatsDrag();
-                e.Handled = true;
-            }
-            return;
-        }
-
-        // Use the same physical coordinate source as the move/release paths.
-        if (!GetCursorPos(out Win32Point pressCursor)) return;
-
-        long tapAt = elapsed.ElapsedMilliseconds;
-        bool sameTapSequence = tapAt - previousTapAt <= GetDoubleClickTime() &&
-            Math.Abs(pressCursor.X - previousTapCursor.X) <= GetSystemMetrics(36) &&
-            Math.Abs(pressCursor.Y - previousTapCursor.Y) <= GetSystemMetrics(37);
-        if (!sameTapSequence) doubleTapStartWindow = native.Position;
-        restoreDoubleTapPosition = sameTapSequence;
-        if (sameTapSequence) CancelPendingKoi3DClick();
-        previousTapCursor = pressCursor; previousTapAt = tapAt;
-
-        dragUsesMouse = e.Pointer.PointerDeviceType == PointerDeviceType.Mouse;
-        dragReleasePending = false;
-        isDragging = true;
-        if (!card.CapturePointer(e.Pointer)) { isDragging = false; dragUsesMouse = false; return; }
-        if (elapsed.ElapsedMilliseconds - lastPriorityCheckAt >= 60000)
-        {
-            lastPriorityCheckAt = elapsed.ElapsedMilliseconds;
-            App.EnsureInteractiveProcessPriority();
-        }
-        StartDragReleaseMonitor();
-        // Only wake the render loop on pointer-down (zero capture cost on pure clicks);
-        // wide-atlas capture starts in BeginWindowMove() once the cursor actually moves past the drag threshold.
-        desktopSource.WakeRendering();
-        if (koi3DPausedGlass && !pausedDragRendering)
-        {
-            pausedDragRendering = true;
-            CompositionTarget.Rendering += OnPausedDragRendering;
-        }
-        dragMoved = false;
-        initialWindowPos = native.Position;
-        dragVelX = dragVelY = 0;
-        dragAnchorX = point.Position.X / PhysicalScale;
-        dragAnchorY = point.Position.Y / PhysicalScale;
-        lastDragVelSampleAt = elapsed.ElapsedMilliseconds;
-        lastDragPosition = initialWindowPos;
-        initialCursor = pressCursor;
-        e.Handled = true;
-    }
-
-    void OnCardPointerMoved(object sender, PointerRoutedEventArgs e)
-    {
-        var point = e.GetCurrentPoint(surface).Position;
-        glass.SetInteraction(2 * point.X / Math.Max(1, surface.Width) - 1, 2 * point.Y / Math.Max(1, surface.Height) - 1, true);
-        if (!cardPointerInside) { cardPointerInside = true; UpdateTextIdleOpacity(); }
-        if (planetSpinDragging)
-        {
-            if (e.Pointer.PointerId == planetSpinPointerId)
-            {
-                double dx = (point.X - planetSpinLastPoint.X) / PhysicalScale;
-                double dy = (point.Y - planetSpinLastPoint.Y) / PhysicalScale;
-                planetSpinLastPoint = point;
-                planetRenderer?.ApplyUserSpinDelta(dx, dy);
-            }
-            e.Handled = true;
-            return;
-        }
-        if (statsDragging)
-        {
-            if (e.Pointer.PointerId == statsDragPointerId) UpdateStatsDrag(point.Y);
-            e.Handled = true;
-            return;
-        }
-        if (isDragging) e.Handled = true;
-    }
-
-    void StartDragReleaseMonitor()
-    {
-        if (dragReleaseTimer == null)
-        {
-            dragReleaseTimer = DispatcherQueue.CreateTimer();
-            dragReleaseTimer.Tick += (_, __) => CheckDragRelease();
-        }
-        // Only a release watchdog. HWND motion and atlas sampling share Rendering.
-        dragReleaseTimer.Interval = TimeSpan.FromMilliseconds(50);
-        dragReleaseTimer.Start();
-    }
-
-    bool CheckDragRelease()
-    {
-        if (!isDragging || disposed || dragReleasePending) return true;
-        // Pointer events can be lost while the HWND moves under the cursor.
-        if (dragUsesMouse && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
-        {
-            dragReleasePending = true;
-            GlassProfile.Event("drag-auto-release");
-            DispatcherQueue.TryEnqueue(() =>
-            {
-                if (!dragReleasePending) return;
-                dragReleasePending = false;
-                if (isDragging && TryGetHoverPoint(out Point point)) FinishCardPress(null, point);
-                else if (isDragging) EndDrag(null, sampleFinalPosition: true);
-            });
-            return true;
-        }
-        return false;
-    }
-
-    void StopPausedDragRendering()
-    {
-        if (!pausedDragRendering) return;
-        pausedDragRendering = false;
-        CompositionTarget.Rendering -= OnPausedDragRendering;
-    }
-
-    void OnPausedDragRendering(object? sender, object args)
-    {
-        if (!isDragging || disposed) { StopPausedDragRendering(); return; }
-        UpdateDragFrame();
-    }
-
-    void UpdateDragFrame()
-    {
-        if (CheckDragRelease()) return;
-        if (!GetCursorPos(out Win32Point currentCursor)) return;
-        int dx = currentCursor.X - initialCursor.X, dy = currentCursor.Y - initialCursor.Y;
-        if (!dragMoved && Math.Abs(dx) < GetSystemMetrics(68) && Math.Abs(dy) < GetSystemMetrics(69)) return;
-        var target = new PointInt32(initialWindowPos.X + dx, initialWindowPos.Y + dy);
-        if (target.X == lastDragPosition.X && target.Y == lastDragPosition.Y) return;
-        var position = ClampDragPosition(target);
-        if (position.X == lastDragPosition.X && position.Y == lastDragPosition.Y) return;
-        // Keep the HWND at normal size. Pure motion reuses one uploaded scene
-        // instead of cropping and uploading the card bitmap at each position.
-        bool firstMove = !dragMoved;
-        long moveStarted = GlassProfile.Timestamp();
-        SetWindowPos(hwnd, IntPtr.Zero, position.X, position.Y, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
-        if (GlassProfile.Enabled)
-        {
-            double moveMs = GlassProfile.Ms(moveStarted);
-            if (moveMs >= 4) GlassProfile.Event($"drag-move {moveMs:F1}ms");
-        }
-        long velNow = elapsed.ElapsedMilliseconds;
-        double velDt = Math.Max(0.004, (velNow - lastDragVelSampleAt) / 1000.0);
-        double velScale = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0 * PhysicalScale;
-        double instVx = Math.Clamp((position.X - lastDragPosition.X) / (velScale * velDt), -1400, 1400);
-        double instVy = Math.Clamp((position.Y - lastDragPosition.Y) / (velScale * velDt), -1400, 1400);
-        dragVelX = dragVelX * 0.5 + instVx * 0.5;
-        dragVelY = dragVelY * 0.5 + instVy * 0.5;
-        lastDragVelSampleAt = velNow;
-        lastDragPosition = position;
-        dragMoved = true;
-        if (firstMove) desktopSource.BeginWindowMove();
-    }
-
-    PointInt32 ClampDragPosition(PointInt32 position)
-    {
-        var size = native.Size;
-        var center = new Win32Point { X = position.X + size.Width / 2, Y = position.Y + size.Height / 2 };
-        int left, top, right, bottom;
-        if (TryGetMonitorBounds(center, out var bounds))
-        {
-            left = bounds.Left; top = bounds.Top; right = bounds.Right; bottom = bounds.Bottom;
-        }
-        else
-        {
-            var area = DisplayArea.GetFromPoint(new PointInt32(center.X, center.Y), DisplayAreaFallback.Nearest).OuterBounds;
-            left = area.X; top = area.Y; right = area.X + area.Width; bottom = area.Y + area.Height;
-        }
-        // Keep the entire glass source on a real display, including the taskbar area.
-        return new PointInt32(
-            Math.Clamp(position.X, left, Math.Max(left, right - size.Width)),
-            Math.Clamp(position.Y, top, Math.Max(top, bottom - size.Height)));
-    }
-
-    bool TryGetMonitorBounds(Win32Point point, out NativeClientRect bounds)
-    {
-        IntPtr monitor = MonitorFromPoint(point, 2 /* MONITOR_DEFAULTTONEAREST */);
-        var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
-        if (monitor != IntPtr.Zero && GetMonitorInfo(monitor, ref info))
-        {
-            bounds = info.MonitorRect;
-            return true;
-        }
-        bounds = default;
-        return false;
-    }
-
-    void EnsureRenderEraseMonitor()
-    {
-        IntPtr render = FindWindowEx(hwnd, IntPtr.Zero, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
-        if (render == IntPtr.Zero || render == eraseRenderHandle) return;
-        renderEraseMonitor?.Dispose();
-        eraseRenderHandle = render;
-        renderEraseMonitor = new WinUIEx.Messaging.WindowMessageMonitor(render);
-        renderEraseMonitor.WindowMessageReceived += OnEraseBackground;
-        renderEraseMonitor.WindowMessageReceived += OnLayoutHitTest;
-        renderEraseMonitor.WindowMessageReceived += OnPetEnterKeyMessage;
-    }
-
-    void OnEraseBackground(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
-    {
-        if (disposed) return;
-        if (args.Message.Hwnd == eraseRenderHandle && args.Message.MessageId == 0x0005 /* WM_SIZE */)
-        {
-            // The XAML child can resize after AppWindow. Clear its final backing (BLACK_BRUSH = transparent),
-            // then align the glass shape and native region to that actual viewport.
-            args.Result = DefSubclassProc(args.Message.Hwnd, args.Message.MessageId, args.Message.WParam, args.Message.LParam);
-            args.Handled = true;
-            ClearTransparentHostBackground();
-            UpdateRenderViewport();
-            return;
-        }
-        if (args.Message.MessageId != 0x0014 /* WM_ERASEBKGND */) return;
-        IntPtr dc = (IntPtr)args.Message.WParam;
-        if (dc == IntPtr.Zero || !GetClientRect(args.Message.Hwnd, out NativeClientRect bounds)) return;
-        // Paint before the default procedure can expose white during a cold resize.
-        // Black is the zero-alpha backing used by TransparentTintBackdrop.
-        if (FillRect(dc, ref bounds, GetStockObject(4 /* BLACK_BRUSH */)) == 0) return;
-        args.Result = (IntPtr)1;
-        args.Handled = true;
-    }
-
-    bool ClearTransparentHostBackground()
-    {
-        EnsureRenderEraseMonitor();
-        bool cleared = ClearTransparentWindowBackground(hwnd);
-        if (eraseRenderHandle != IntPtr.Zero)
-            cleared = ClearTransparentWindowBackground(eraseRenderHandle) && cleared;
-        return cleared;
-    }
-
-    static bool ClearTransparentWindowBackground(IntPtr window)
-    {
-        if (!GetClientRect(window, out NativeClientRect bounds)) return false;
-        IntPtr dc = GetDC(window);
-        if (dc == IntPtr.Zero) return false;
-        try { return FillRect(dc, ref bounds, GetStockObject(4 /* BLACK_BRUSH */)) != 0; }
-        finally { ReleaseDC(window, dc); }
-    }
-
-    void OnCardPointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        if (planetSpinDragging)
-        {
-            planetSpinDragging = false;
-            planetRenderer?.EndUserSpin();
-            try { card.ReleasePointerCapture(e.Pointer); } catch { }
-            e.Handled = true;
-            return;
-        }
-        if (statsDragging)
-        {
-            double clickY = e.GetCurrentPoint(stats).Position.Y;
-            int clickDirection = clickY < stats.ActualHeight / 2 ? 1 : -1;
-            EndStatsDragRelease(e.Pointer, allowClick: true, clickDirection);
-            e.Handled = true;
-            return;
-        }
-        FinishCardPress(e.Pointer, e.GetCurrentPoint(surface).Position);
-        e.Handled = true;
-    }
-
-    void FinishCardPress(Pointer? pointer, Point point)
-    {
-        bool clicked = isDragging && !dragMoved && GetCursorPos(out Win32Point cursor) &&
-            Math.Abs(cursor.X - initialCursor.X) < GetSystemMetrics(68) &&
-            Math.Abs(cursor.Y - initialCursor.Y) < GetSystemMetrics(69);
-        int activeEffect = shopEffectPreview ?? ambientEffectKind;
-        if (clicked && !dragStartedOnPet && activeEffect == Koi3DShopEffect)
-        {
-            if (restoreDoubleTapPosition) CancelPendingKoi3DClick();
-            else ScheduleKoi3DClick(point.X / PhysicalScale, point.Y / PhysicalScale);
-        }
-        else if (clicked && !dragStartedOnPet && activeEffect == 17)
-        {
-            ambientClick = new Point(point.X / PhysicalScale, point.Y / PhysicalScale);
-            nextAmbientEffectAt = elapsed.ElapsedMilliseconds;
-        }
-        else if (clicked && !dragStartedOnPet && (activeEffect == 25 || activeEffect == 26))
-        {
-            planetRenderer?.KickSpin(3.6f, 0.25f);
-        }
-        bool clickedPet = clicked && (dragStartedOnPet || IsPointInside(pet, point));
-        EndDrag(pointer, sampleFinalPosition: true);
-        if (clickedPet) EarnFromWidgetClick(point);
-    }
-
-    void OnCardPointerCaptureLost(object sender, PointerRoutedEventArgs e)
-    {
-        if (planetSpinDragging)
-        {
-            planetSpinDragging = false;
-            planetRenderer?.EndUserSpin();
-            return;
-        }
-        if (statsDragging)
-        {
-            statsDragOffset = 0; statsDragMoved = false;
-            EndStatsDragRelease(e.Pointer, allowClick: false);
-            return;
-        }
-        // During ultra-fast drags, WinUI 3 can drop XAML pointer capture transiently while
-        // the left mouse button is still physically held down. Keep dragging seamlessly via
-        // GetCursorPos in UpdateDragFrame() and let CheckDragRelease() end on actual button-up.
-        if (isDragging && dragUsesMouse && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)
-        {
-            try { card.CapturePointer(e.Pointer); } catch { }
-            return;
-        }
-        EndDrag(e.Pointer);
-    }
-
-    void EndDrag(Pointer? pointer, bool sampleFinalPosition = false)
-    {
-        if (planetSpinDragging) { planetSpinDragging = false; planetRenderer?.EndUserSpin(); }
-        if (!isDragging || endingDrag) return;
-        endingDrag = true;
-        isDragging = false;
-        bool actuallyMoved = dragMoved;
-        try
-        {
-            // Only a normal release can add the final unsampled movement.
-            // Cancellation/activation loss keeps the last position already shown.
-            if (sampleFinalPosition && GetCursorPos(out Win32Point cursor))
-            {
-                int dx = cursor.X - initialCursor.X, dy = cursor.Y - initialCursor.Y;
-                if (dragMoved || Math.Abs(dx) >= GetSystemMetrics(68) || Math.Abs(dy) >= GetSystemMetrics(69))
-                {
-                    lastDragPosition = ClampDragPosition(new PointInt32(initialWindowPos.X + dx, initialWindowPos.Y + dy));
-                    if (native.Position.X != lastDragPosition.X || native.Position.Y != lastDragPosition.Y)
-                    {
-                        native.Move(lastDragPosition);
-                        actuallyMoved = true;
-                    }
-                }
-            }
-            // Pure clicks (e.g. feeding koi, tapping pet, spinning planet) never moved the HWND:
-            // skip synchronous settings.xml Save(), HWND_TOPMOST flush, and backdrop recapture to eliminate click hitches.
-            if (actuallyMoved)
-            {
-                EnsureWidgetOnScreen();
-                if (settings.Topmost)
-                    SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0, 0x0013 /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE */);
-                settings.X = native.Position.X; settings.Y = native.Position.Y;
-                Save(); desktopSource.Capture();
-            }
-        }
-        catch (Exception ex) { Debug.WriteLine(ex.Message); }
-        finally
-        {
-            try { desktopSource.EndWindowMove(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
-            try { card.ReleasePointerCaptures(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
-            StopPausedDragRendering();
-            dragReleaseTimer?.Stop();
-            dragMoved = false;
-            dragUsesMouse = false;
-            dragReleasePending = false;
-            dragStartedOnPet = false;
-            endingDrag = false;
-            if (actuallyMoved)
-            {
-                lastRequestedThemeSwitchAt = -10000;
-                if (!disposed && !exiting) { UpdateAppearance(); Refresh(); }
-            }
-            if (hoverDragArmed && settings.MouseClickThrough)
-                DispatcherQueue.TryEnqueue(() =>
-                {
-                    if (isDragging) return;
-                    DisarmHoverDrag();
-                    // Disarming resets the dwell timer so hovering can start again in place.
-                });
-        }
-    }
-
-    bool TryTriggerPetEnterCoin()
-    {
-        if (disposed || exiting || EffectiveStealthMode || EffectivePetId == "none") return false;
-        if (!TryGetHoverPoint(out Point pt) || !IsPointInside(pet, pt)) return false;
-        EarnFromWidgetClick(pt);
-        return true;
-    }
-
-    void OnSurfaceKeyDown(object sender, KeyRoutedEventArgs e)
-    {
-        if (e.Key == Windows.System.VirtualKey.Enter && TryTriggerPetEnterCoin())
-            e.Handled = true;
-    }
-
-    void OnPetEnterKeyMessage(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
-    {
-        if (args.Message.MessageId == 0x0100 /* WM_KEYDOWN */ && (int)args.Message.WParam == 0x0D /* VK_RETURN */)
-        {
-            if (TryTriggerPetEnterCoin())
-            {
-                args.Result = IntPtr.Zero;
-                args.Handled = true;
-            }
-        }
-    }
-
-    void OnSurfacePointerReleased(object sender, PointerRoutedEventArgs e)
-    {
-        var point = e.GetCurrentPoint(surface);
-        if (point.Properties.PointerUpdateKind != PointerUpdateKind.RightButtonReleased) return;
-        if (e.Pointer.PointerDeviceType != PointerDeviceType.Mouse) return;
-        ShowContextMenu(point.Position, mouse: true);
-        e.Handled = true;
-    }
-
-    void OnSurfaceRightTapped(object sender, RightTappedRoutedEventArgs e)
-    {
-        // Card releases are handled before they bubble, so RightTapped remains
-        // the reliable mouse entry, and it also covers touch long-press.
-        if (e.PointerDeviceType == PointerDeviceType.Mouse &&
-            Environment.TickCount64 - widgetMenuShownAt < 600) { e.Handled = true; return; }
-        ShowContextMenu(e.GetPosition(surface), e.PointerDeviceType == PointerDeviceType.Mouse);
-        e.Handled = true;
-    }
-
-    void ShowContextMenu(Point point, bool mouse)
-    {
-        if (disposed || widgetMenuOpen) return;
-        if (isDragging) EndDrag(null, sampleFinalPosition: true);
-        int screenX, screenY;
-        if (mouse)
-        {
-            if (!GetCursorPos(out Win32Point cursor)) return;
-            screenX = cursor.X; screenY = cursor.Y;
-        }
-        else if (!TrySurfacePointToScreen(point, out screenX, out screenY)) return;
-        WidgetMenuWindow menu;
-        try { menu = EnsureWidgetMenu(); }
-        catch (Exception ex) { Debug.WriteLine("右键菜单无法创建：" + ex.Message); return; }
-        widgetMenuShownAt = Environment.TickCount64;
-        GlassProfile.Event("context-menu-show");
-        widgetMenuOpen = true;
-        try
-        {
-            menu.SetClickThrough(settings.MouseClickThrough);
-            menu.SetStealthClockMode(EffectiveStealthMode);
-            menu.ShowAt(screenX, screenY, SystemTheme.IsDark(), Math.Clamp(EffectiveScale, .85, 1.25));
-        }
-        catch (Exception ex)
-        {
-            widgetMenuOpen = false;
-            Debug.WriteLine("右键菜单无法显示：" + ex.Message);
-        }
-    }
-
-    bool TrySurfacePointToScreen(Point point, out int x, out int y)
-    {
-        x = y = 0;
-        var origin = new Win32Point();
-        if (!ClientToScreen(hwnd, ref origin)) return false;
-        double dpi = Math.Max(96, GetDpiForWindow(hwnd)) / 96.0;
-        var local = surface.TransformToVisual(hostSurface).TransformPoint(point);
-        x = origin.X + (int)Math.Round(local.X * dpi);
-        y = origin.Y + (int)Math.Round(local.Y * dpi);
-        return true;
-    }
-
-    void ApplyMouseClickThrough()
-    {
-        if (!settings.MouseClickThrough) HideHoverEffect();
-        bool clickThrough = settings.MouseClickThrough && !hoverDragArmed;
-        if (clickThrough)
-        {
-            EndDrag(null);
-            glass.SetInteraction(0, 0, false);
-        }
-        int extended = GetWindowLong(hwnd, GWL_EXSTYLE);
-        int next = clickThrough
-            ? extended | WS_EX_LAYERED | WS_EX_TRANSPARENT
-            : extended & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT);
-        if (startupMaskActive) next |= WS_EX_LAYERED;
-        if (next == extended) return;
-        SetWindowLong(hwnd, GWL_EXSTYLE, next);
-        // Keep XAML opaque at the window level; only mouse input passes through.
-        if (clickThrough || startupMaskActive) SetLayeredWindowAttributes(hwnd, 0, startupMaskActive ? (byte)0 : (byte)255, 2 /* LWA_ALPHA */);
-        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0037 /* FRAMECHANGED | NOACTIVATE | NOZORDER | NOMOVE | NOSIZE */);
-    }
-
-    int HoverDragDelaySeconds => Math.Clamp(settings.HoverDragSeconds, 1, 3);
-
-    void ResetHoverHold()
-    {
-        hoverHoldSinceTick = 0;
-        hoverHoldX = hoverHoldY = hoverSampleX = hoverSampleY = 0;
-    }
-
-    void UpdateHoverDragMonitor()
-    {
-        UpdatePetHoverMonitor();
-        bool active = !exiting && !disposed && settings.MouseClickThrough && !startupMaskActive && startupRevealStarted && IsWindowVisible(hwnd);
-        if (hoverMonitorActive != active)
-        {
-            hoverMonitorActive = active;
-            GlassProfile.Event(active ? "hover-monitor-start" : "hover-monitor-stop");
-        }
-        if (!active)
-        {
-            hoverDragTimer?.Stop();
-            hoverDragSinceTick = 0;
-            ResetHoverHold();
-            HideHoverEffect();
-            if (hoverDragArmed) DisarmHoverDrag(false);
-            return;
-        }
-        if (hoverDragTimer == null)
-        {
-            hoverDragTimer = DispatcherQueue.CreateTimer();
-            hoverDragTimer.Interval = TimeSpan.FromMilliseconds(100);
-            hoverDragTimer.Tick += (_, __) => OnHoverDragTick();
-        }
-        hoverDragTimer.Start();
-    }
-
-    bool IsCursorOverWidget()
-    {
-        if (!GetCursorPos(out Win32Point cursor) || !GetClientRect(hwnd, out NativeClientRect client)) return false;
-        var origin = new Win32Point();
-        if (!ClientToScreen(hwnd, ref origin)) return false;
-        const int inset = 2;
-        if (cursor.X < origin.X + inset || cursor.X >= origin.X + client.Right - inset ||
-            cursor.Y < origin.Y + inset || cursor.Y >= origin.Y + client.Bottom - inset) return false;
-        // WindowFromPoint skips this click-through widget. If the window it does
-        // return is above us, the widget is visually covered and must not take input.
-        IntPtr under = WindowFromPoint(cursor);
-        if (under != IntPtr.Zero)
-        {
-            IntPtr cover = GetAncestor(under, GA_ROOT);
-            if (cover == IntPtr.Zero) cover = under;
-            if (cover != hwnd && trackingCoins)
-            {
-                GetWindowThreadProcessId(cover, out uint ownerProcess);
-                var name = new System.Text.StringBuilder(128);
-                GetClassName(cover, name, name.Capacity);
-                if (ownerProcess == (uint)Environment.ProcessId && name.ToString().Contains("PopupWindowSiteBridge", StringComparison.Ordinal)) return true;
-            }
-            if (cover != hwnd)
-            {
-                for (IntPtr window = GetTopWindow(IntPtr.Zero); window != IntPtr.Zero; window = GetWindow(window, GW_HWNDNEXT))
-                {
-                    if (window == hwnd) break;
-                    if (window == cover) return false;
-                }
-            }
-        }
-        return true;
-    }
-
-    void OnHoverDragTick()
-    {
-        if (exiting || disposed || !settings.MouseClickThrough || startupMaskActive || !IsWindowVisible(hwnd))
-        {
-            UpdateHoverDragMonitor();
-            return;
-        }
-        if (isDragging) return;
-        bool inside = IsCursorOverWidget();
-        if (cardPointerInside != inside) { cardPointerInside = inside; UpdateTextIdleOpacity(); }
-        if (!inside)
-        {
-            hoverDragSinceTick = 0;
-            ResetHoverHold();
-            HideHoverEffect();
-            if (hoverDragArmed && !isDragging) DisarmHoverDrag();
-            return;
-        }
-        if (hoverDragArmed)
-        {
-            if (uiSettings.AnimationsEnabled)
-            {
-                if (!hoverEffectVisible)
-                    ShowHoverEffect(HoverEffects.Normalize(settings.HoverEffect), Environment.TickCount64 - HoverDragDelaySeconds * 1000L);
-                SetHoverEffectReady();
-            }
-            return;
-        }
-        long now = Environment.TickCount64;
-        if (!GetCursorPos(out Win32Point cursor))
-        {
-            hoverDragSinceTick = 0;
-            ResetHoverHold();
-            HideHoverEffect();
-            return;
-        }
-        bool moved = hoverHoldSinceTick != 0 &&
-            ((cursor.X - hoverSampleX) * (cursor.X - hoverSampleX) + (cursor.Y - hoverSampleY) * (cursor.Y - hoverSampleY) > HoverMoveSamplePx * HoverMoveSamplePx ||
-             (cursor.X - hoverHoldX) * (cursor.X - hoverHoldX) + (cursor.Y - hoverHoldY) * (cursor.Y - hoverHoldY) > HoverHoldDriftPx * HoverHoldDriftPx);
-        if (hoverHoldSinceTick == 0 || moved)
-        {
-            bool wasCounting = hoverDragSinceTick != 0;
-            hoverHoldSinceTick = now;
-            hoverHoldX = hoverSampleX = cursor.X;
-            hoverHoldY = hoverSampleY = cursor.Y;
-            hoverDragSinceTick = 0;
-            HideHoverEffect();
-            GlassProfile.Event(moved ? "hover-hold-reset" : "hover-hold-start");
-            if (wasCounting) GlassProfile.Event("hover-drag-count-cancel");
-            return;
-        }
-        hoverSampleX = cursor.X;
-        hoverSampleY = cursor.Y;
-        if (now - hoverHoldSinceTick < HoverHoldDelayMs)
-        {
-            hoverDragSinceTick = 0;
-            HideHoverEffect();
-            return;
-        }
-        if (hoverDragSinceTick == 0)
-        {
-            hoverDragSinceTick = now;
-            GlassProfile.Event("hover-drag-count-start");
-        }
-        EnsureHoverEffect(hoverDragSinceTick);
-        if (now - hoverDragSinceTick >= HoverDragDelaySeconds * 1000L) ArmHoverDrag();
-    }
-
-    void ArmHoverDrag()
-    {
-        if (hoverDragArmed || !settings.MouseClickThrough || exiting || disposed) return;
-        hoverDragArmed = true;
-        hoverDragSinceTick = 0;
-        ResetHoverHold();
-        // Drop only the input mask; the click-through setting stays enabled, so
-        // the next leave/drag-end can hand mouse input back to the desktop.
-        ApplyMouseClickThrough();
-        if (uiSettings.AnimationsEnabled)
-        {
-            if (!hoverEffectVisible)
-                ShowHoverEffect(HoverEffects.Normalize(settings.HoverEffect), Environment.TickCount64 - HoverDragDelaySeconds * 1000L);
-            SetHoverEffectReady();
-        }
-        GlassProfile.Event("hover-drag-armed");
-    }
-
-    void DisarmHoverDrag(bool applyStyle = true)
-    {
-        if (!hoverDragArmed) return;
-        hoverDragArmed = false;
-        hoverDragSinceTick = 0;
-        ResetHoverHold();
-        HideHoverEffect();
-        GlassProfile.Event("hover-drag-disarmed");
-        if (applyStyle && settings.MouseClickThrough && !startupMaskActive && !exiting && !disposed)
-            ApplyMouseClickThrough();
-    }
-
-    void HideWidget()
-    {
-        Diag("hide");
-        CancelPolarCoinAction(true);
-        hoverDragArmed = false;
-        hoverDragSinceTick = 0;
-        ResetHoverHold();
-        HideHoverEffect();
-        hoverDragTimer?.Stop();
-        native.Hide();
-        desktopSource.Pause();
-        timer.Interval = TimeSpan.FromSeconds(1);
-    }
-
-    void BuildHoverEffect()
-    {
-        hoverEffectRoot.RenderTransform = hoverEffectTransform;
-        hoverEffectTransform.ScaleX = hoverEffectTransform.ScaleY = (float)PhysicalScale;
-        hoverEffectHalo.Center = new Point(.5, .5);
-        hoverEffectHalo.GradientOrigin = new Point(.5, .5);
-        hoverEffectHalo.RadiusX = hoverEffectHalo.RadiusY = .5;
-        foreach (double offset in new[] { 0d, .35, .62, .84, 1d })
-            hoverEffectHalo.GradientStops.Add(new GradientStop { Offset = offset });
-
-        var transparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-        hoverHaloVisual = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 92, Height = 92, Fill = hoverEffectHalo, Opacity = 0, IsHitTestVisible = false, RenderTransformOrigin = new Point(.5, .5), RenderTransform = hoverHaloScale };
-        Canvas.SetLeft(hoverHaloVisual, 14); Canvas.SetTop(hoverHaloVisual, 14);
-        hoverEffectRoot.Children.Add(hoverHaloVisual);
-
-        hoverReadyRingOuter = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 56, Height = 56, Stroke = hoverEffectCompanion, StrokeThickness = 4.5,
-            Fill = transparent, Opacity = 0, IsHitTestVisible = false,
-            RenderTransformOrigin = new Point(.5, .5), RenderTransform = hoverReadyOuterScale
-        };
-        Canvas.SetLeft(hoverReadyRingOuter, 32); Canvas.SetTop(hoverReadyRingOuter, 32);
-        hoverEffectRoot.Children.Add(hoverReadyRingOuter);
-
-        hoverReadyRing = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 42, Height = 42, Stroke = hoverEffectAccent, StrokeThickness = 1.3,
-            Fill = transparent, Opacity = 0, IsHitTestVisible = false,
-            RenderTransformOrigin = new Point(.5, .5), RenderTransform = hoverReadyScale
-        };
-        Canvas.SetLeft(hoverReadyRing, 39); Canvas.SetTop(hoverReadyRing, 39);
-        hoverEffectRoot.Children.Add(hoverReadyRing);
-
-        hoverRipple1Scale = new ScaleTransform();
-        hoverRipple1 = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 52, Height = 52, Stroke = hoverEffectCompanion, StrokeThickness = 3.4,
-            Fill = transparent, Opacity = 0, IsHitTestVisible = false,
-            RenderTransformOrigin = new Point(.5, .5), RenderTransform = hoverRipple1Scale
-        };
-        Canvas.SetLeft(hoverRipple1, 34); Canvas.SetTop(hoverRipple1, 34);
-        hoverEffectRoot.Children.Add(hoverRipple1);
-
-        hoverRipple2Scale = new ScaleTransform();
-        hoverRipple2 = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 52, Height = 52, Stroke = hoverEffectAccent, StrokeThickness = 1.1,
-            Fill = transparent, Opacity = 0, IsHitTestVisible = false,
-            RenderTransformOrigin = new Point(.5, .5), RenderTransform = hoverRipple2Scale
-        };
-        Canvas.SetLeft(hoverRipple2, 34); Canvas.SetTop(hoverRipple2, 34);
-        hoverEffectRoot.Children.Add(hoverRipple2);
-
-        hoverOrbitTrack = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 46, Height = 46, Stroke = hoverOrbitRingBrush, StrokeThickness = 1,
-            Fill = transparent, Opacity = 0, IsHitTestVisible = false
-        };
-        Canvas.SetLeft(hoverOrbitTrack, 37); Canvas.SetTop(hoverOrbitTrack, 37);
-        hoverEffectRoot.Children.Add(hoverOrbitTrack);
-
-        hoverOrbitProgress = CreateOrbitArc(20, hoverOrbitInk, 2.4, out hoverOrbitProgressFigure, out hoverOrbitProgressSegment);
-        hoverEffectRoot.Children.Add(hoverOrbitProgress);
-
-        hoverOrbitTrailSoft = CreateOrbitTrail(out hoverOrbitTrailSoftFigure, out hoverOrbitTrailSoftSegment);
-        hoverEffectRoot.Children.Add(hoverOrbitTrailSoft);
-
-        hoverOrbitTrail = CreateOrbitTrail(out hoverOrbitTrailFigure, out hoverOrbitTrailSegment);
-        hoverEffectRoot.Children.Add(hoverOrbitTrail);
-
-        hoverOrbitGlowBrush.Center = new Point(.5, .5);
-        hoverOrbitGlowBrush.GradientOrigin = new Point(.5, .5);
-        hoverOrbitGlowBrush.RadiusX = hoverOrbitGlowBrush.RadiusY = .5;
-        hoverOrbitGlowBrush.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(232, 255, 255, 255) });
-        hoverOrbitGlowBrush.GradientStops.Add(new GradientStop { Offset = .34, Color = Windows.UI.Color.FromArgb(110, 255, 255, 255) });
-        hoverOrbitGlowBrush.GradientStops.Add(new GradientStop { Offset = .68, Color = Windows.UI.Color.FromArgb(28, 255, 255, 255) });
-        hoverOrbitGlowBrush.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 255, 255, 255) });
-        hoverOrbitGlow = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 28, Height = 28, Fill = hoverOrbitGlowBrush, Opacity = 0, IsHitTestVisible = false
-        };
-        Canvas.SetLeft(hoverOrbitGlow, 46); Canvas.SetTop(hoverOrbitGlow, 46);
-        hoverEffectRoot.Children.Add(hoverOrbitGlow);
-
-        hoverOrbitHead = new Microsoft.UI.Xaml.Shapes.Ellipse
-        {
-            Width = 5.6, Height = 5.6, Fill = hoverOrbitHeadBrush, Opacity = 0, IsHitTestVisible = false
-        };
-        Canvas.SetLeft(hoverOrbitHead, 57.2); Canvas.SetTop(hoverOrbitHead, 57.2);
-        hoverEffectRoot.Children.Add(hoverOrbitHead);
-
-        var auraA = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.45, .4), RadiusX = .5, RadiusY = .5 };
-        auraA.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(86, 234, 245, 255) });
-        auraA.GradientStops.Add(new GradientStop { Offset = .55, Color = Windows.UI.Color.FromArgb(28, 234, 245, 255) });
-        auraA.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 234, 245, 255) });
-        var auraB = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.5, .5), RadiusX = .5, RadiusY = .5 };
-        auraB.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(92, 159, 212, 255) });
-        auraB.GradientStops.Add(new GradientStop { Offset = .6, Color = Windows.UI.Color.FromArgb(26, 159, 212, 255) });
-        auraB.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 159, 212, 255) });
-        var auraC = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.5, .5), RadiusX = .5, RadiusY = .5 };
-        auraC.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(70, 255, 217, 168) });
-        auraC.GradientStops.Add(new GradientStop { Offset = .6, Color = Windows.UI.Color.FromArgb(20, 255, 217, 168) });
-        auraC.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 255, 217, 168) });
-
-        hoverAuroraA = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 110, Height = 110, Fill = auraA, Opacity = 0, IsHitTestVisible = false };
-        hoverAuroraB = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 96, Height = 96, Fill = auraB, Opacity = 0, IsHitTestVisible = false };
-        hoverAuroraC = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 72, Height = 72, Fill = auraC, Opacity = 0, IsHitTestVisible = false };
-        Canvas.SetLeft(hoverAuroraA, 4); Canvas.SetTop(hoverAuroraA, 4);
-        Canvas.SetLeft(hoverAuroraB, 6); Canvas.SetTop(hoverAuroraB, 6);
-        Canvas.SetLeft(hoverAuroraC, 48); Canvas.SetTop(hoverAuroraC, 46);
-
-        var auraLayer = new Canvas { Width = 120, Height = 120, RenderTransformOrigin = new Point(.5, .5), IsHitTestVisible = false };
-        var auraGroup = new TransformGroup();
-        auraGroup.Children.Add(hoverAuroraScale);
-        auraGroup.Children.Add(hoverAuroraRotate);
-        auraLayer.RenderTransform = auraGroup;
-        auraLayer.Children.Add(hoverAuroraA);
-        auraLayer.Children.Add(hoverAuroraB);
-        auraLayer.Children.Add(hoverAuroraC);
-        hoverAuroraLayer = auraLayer;
-        hoverEffectRoot.Children.Insert(1, auraLayer);
-
-        double auraStart = 200 * Math.PI / 180, auraEnd = 320 * Math.PI / 180, auraRadius = 28;
-        var crescentFigure = new PathFigure
-        {
-            StartPoint = new Point(60 + auraRadius * Math.Cos(auraStart), 60 + auraRadius * Math.Sin(auraStart)),
-            IsClosed = false
-        };
-        crescentFigure.Segments.Add(new ArcSegment
-        {
-            Size = new Size(auraRadius, auraRadius), SweepDirection = SweepDirection.Clockwise,
-            IsLargeArc = false, Point = new Point(60 + auraRadius * Math.Cos(auraEnd), 60 + auraRadius * Math.Sin(auraEnd))
-        });
-        var crescentGeometry = new PathGeometry(); crescentGeometry.Figures.Add(crescentFigure);
-        hoverAuroraCrescent = new Microsoft.UI.Xaml.Shapes.Path
-        {
-            Data = crescentGeometry, Stroke = hoverEffectCompanion, StrokeThickness = 1.5,
-            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
-            Fill = transparent, Opacity = 0, IsHitTestVisible = false
-        };
-        hoverEffectRoot.Children.Add(hoverAuroraCrescent);
-
-        var bloom = new Storyboard();
-        AddHoverWave(bloom, hoverRipple1, hoverRipple1Scale, 0, .16, 1300);
-        AddHoverWave(bloom, hoverRipple2, hoverRipple2Scale, 240, .42, 1300);
-        hoverBloomStoryboard = bloom;
-
-        hoverEffectLayer.Children.Add(hoverEffectRoot);
-        surface.Children.Add(hoverEffectLayer);
-        UpdateHoverEffectTheme();
-    }
-
-    static Microsoft.UI.Xaml.Shapes.Path CreateOrbitArc(double radius, Brush stroke, double thickness, out PathFigure? figure, out ArcSegment? segment)
-    {
-        figure = new PathFigure { StartPoint = new Point(60, 60 - radius), IsClosed = false };
-        segment = new ArcSegment
-        {
-            Size = new Size(radius, radius), SweepDirection = SweepDirection.Clockwise,
-            IsLargeArc = false, Point = new Point(60, 60 - radius)
-        };
-        figure.Segments.Add(segment);
-        var geometry = new PathGeometry();
-        geometry.Figures.Add(figure);
-        return new Microsoft.UI.Xaml.Shapes.Path
-        {
-            Data = geometry, Stroke = stroke, StrokeThickness = thickness,
-            StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
-            Fill = new SolidColorBrush(Microsoft.UI.Colors.Transparent), Opacity = 0, IsHitTestVisible = false
-        };
-    }
-
-    static Microsoft.UI.Xaml.Shapes.Path CreateOrbitTrail(out PathFigure? figure, out PolyLineSegment? segment)
-    {
-        figure = new PathFigure { StartPoint = new Point(60, 40), IsClosed = true, IsFilled = true };
-        segment = new PolyLineSegment();
-        // Reuse the strip's points on each frame instead of allocating geometry.
-        for (int i = 0; i < 65; i++) segment.Points.Add(new Point(60, 40));
-        figure.Segments.Add(segment);
-        var geometry = new PathGeometry();
-        geometry.Figures.Add(figure);
-        var fill = new LinearGradientBrush { MappingMode = BrushMappingMode.Absolute };
-        foreach (double offset in new[] { 0d, .3, .65, 1d })
-            fill.GradientStops.Add(new GradientStop { Offset = offset });
-        return new Microsoft.UI.Xaml.Shapes.Path
-        {
-            Width = 120, Height = 120, Data = geometry, Fill = fill,
-            Opacity = 0, IsHitTestVisible = false
-        };
-    }
-
-    static void AddHoverWave(Storyboard storyboard, Microsoft.UI.Xaml.Shapes.Ellipse ripple, ScaleTransform scale, double delayMs, double peakOpacity, double durationMs)
-    {
-        var begin = TimeSpan.FromMilliseconds(delayMs);
-        var duration = new Duration(TimeSpan.FromMilliseconds(durationMs));
-        var growEase = new CubicEase { EasingMode = EasingMode.EaseOut };
-        foreach (string property in new[] { "ScaleX", "ScaleY" })
-        {
-            var grow = new DoubleAnimationUsingKeyFrames { BeginTime = begin, Duration = duration };
-            grow.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.Zero, Value = .9, EasingFunction = growEase });
-            grow.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(durationMs), Value = 2.3, EasingFunction = growEase });
-            Storyboard.SetTarget(grow, scale); Storyboard.SetTargetProperty(grow, property);
-            storyboard.Children.Add(grow);
-        }
-        var fade = new DoubleAnimationUsingKeyFrames { BeginTime = begin, Duration = duration };
-        fade.KeyFrames.Add(new LinearDoubleKeyFrame { KeyTime = TimeSpan.Zero, Value = 0 });
-        fade.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(90), Value = peakOpacity, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-        fade.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(540), Value = peakOpacity * .45, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-        fade.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = TimeSpan.FromMilliseconds(durationMs), Value = 0, EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut } });
-        Storyboard.SetTarget(fade, ripple); Storyboard.SetTargetProperty(fade, "Opacity");
-        storyboard.Children.Add(fade);
-    }
-
-    void UpdateHoverEffectTheme()
-    {
-        bool dark = surface.ActualTheme == ElementTheme.Dark;
-        if (surface.ActualTheme == ElementTheme.Default) dark = !settings.AutomaticAppearance && settings.NightMode;
-        bool pale = !dark && (desktopSource is null || !desktopSource.IsReady || desktopSource.Luminance > .62);
-        if (hoverEffectDark == dark && hoverEffectPale == pale) return;
-        hoverEffectDark = dark;
-        hoverEffectPale = pale;
-        Windows.UI.Color accent = dark
-            ? Windows.UI.Color.FromArgb(214, 255, 255, 255)
-            : Windows.UI.Color.FromArgb(238, 255, 255, 255);
-        Windows.UI.Color companion;
-        Windows.UI.Color halo;
-        int[] alphas;
-        if (dark)
-        {
-            companion = Windows.UI.Color.FromArgb(140, 220, 235, 250);
-            halo = Windows.UI.Color.FromArgb(255, 255, 255, 255);
-            alphas = new[] { 28, 12, 4, 0, 0 };
-        }
-        else if (pale)
-        {
-            companion = Windows.UI.Color.FromArgb(255, 70, 86, 108);
-            halo = companion;
-            alphas = new[] { 100, 48, 20, 5, 0 };
-        }
-        else
-        {
-            companion = Windows.UI.Color.FromArgb(255, 124, 142, 159);
-            halo = companion;
-            alphas = new[] { 48, 22, 8, 2, 0 };
-        }
-        hoverEffectAccent.Color = accent;
-        hoverEffectCompanion.Color = companion;
-        if (hoverReadyRing != null) hoverReadyRing.Stroke = pale ? hoverEffectCompanion : hoverEffectAccent;
-        var orbitColor = dark ? Windows.UI.Color.FromArgb(255, 222, 241, 255) : Windows.UI.Color.FromArgb(255, 130, 190, 242);
-        hoverOrbitInk.Color = orbitColor;
-        hoverOrbitRingBrush.Color = Windows.UI.Color.FromArgb(dark ? (byte)100 : (byte)135, 174, 213, 246);
-        hoverOrbitHeadBrush.Color = dark ? Microsoft.UI.Colors.White : Windows.UI.Color.FromArgb(255, 210, 236, 255);
-        foreach (var path in new[] { hoverOrbitTrail, hoverOrbitTrailSoft })
-        {
-            if (path?.Fill is not LinearGradientBrush fill) continue;
-            int[] opacity = { 0, 30, 130, 245 };
-            for (int i = 0; i < opacity.Length; i++)
-                fill.GradientStops[i].Color = Windows.UI.Color.FromArgb((byte)opacity[i], orbitColor.R, orbitColor.G, orbitColor.B);
-        }
-        if (hoverEffectStyle == HoverEffects.Orbit)
-        {
-            if (hoverReadyRing != null) hoverReadyRing.Stroke = hoverOrbitRingBrush;
-            if (hoverReadyRingOuter != null) hoverReadyRingOuter.Stroke = hoverOrbitRingBrush;
-        }
-        if (hoverOrbitGlowBrush.GradientStops.Count == 4)
-        {
-            Windows.UI.Color glow = orbitColor;
-            int[] glowAlphas = { 210, 90, 20, 0 };
-            for (int i = 0; i < 4; i++)
-                hoverOrbitGlowBrush.GradientStops[i].Color = Windows.UI.Color.FromArgb((byte)glowAlphas[i], glow.R, glow.G, glow.B);
-        }
-        if (hoverEffectHalo.GradientStops.Count == 5)
-        {
-            for (int i = 0; i < 5; i++)
-                hoverEffectHalo.GradientStops[i].Color = Windows.UI.Color.FromArgb((byte)alphas[i], halo.R, halo.G, halo.B);
-        }
-    }
-
-    void ApplyHoverEffectStyle(bool ready)
-    {
-        string style = hoverEffectStyle;
-        if (hoverReadyRing != null) hoverReadyRing.Stroke = style == HoverEffects.Orbit ? hoverOrbitRingBrush : hoverEffectPale ? hoverEffectCompanion : hoverEffectAccent;
-        if (hoverReadyRingOuter != null) hoverReadyRingOuter.Stroke = style == HoverEffects.Orbit ? hoverOrbitRingBrush : hoverEffectCompanion;
-        if (hoverReadyRing != null) hoverReadyRing.Opacity = 0;
-        if (hoverReadyRingOuter != null) hoverReadyRingOuter.Opacity = 0;
-        hoverReadyScale.ScaleX = hoverReadyScale.ScaleY = 1;
-        hoverReadyOuterScale.ScaleX = hoverReadyOuterScale.ScaleY = 1;
-        if (hoverRipple2 != null) hoverRipple2.Visibility = style == HoverEffects.Halo ? Visibility.Collapsed : Visibility.Visible;
-        if (ready) return;
-        if (hoverHaloVisual != null) hoverHaloVisual.Opacity = .12;
-        hoverHaloScale.ScaleX = hoverHaloScale.ScaleY = 1;
-        if (hoverRipple1 != null) { hoverRipple1.Opacity = 0; if (hoverRipple1Scale != null) hoverRipple1Scale.ScaleX = hoverRipple1Scale.ScaleY = 1; }
-        if (hoverRipple2 != null) { hoverRipple2.Opacity = 0; if (hoverRipple2Scale != null) hoverRipple2Scale.ScaleX = hoverRipple2Scale.ScaleY = 1; }
-    }
-
-    void ResetHoverEffectVisuals()
-    {
-        if (hoverReadyRing != null) hoverReadyRing.Opacity = 0;
-        if (hoverReadyRingOuter != null) hoverReadyRingOuter.Opacity = 0;
-        if (hoverOrbitTrack != null) hoverOrbitTrack.Opacity = 0;
-        if (hoverOrbitProgress != null) hoverOrbitProgress.Opacity = 0;
-        if (hoverOrbitTrail != null) hoverOrbitTrail.Opacity = 0;
-        if (hoverOrbitTrailSoft != null) hoverOrbitTrailSoft.Opacity = 0;
-        if (hoverOrbitHead != null) hoverOrbitHead.Opacity = 0;
-        if (hoverOrbitGlow != null) hoverOrbitGlow.Opacity = 0;
-        if (hoverAuroraA != null) hoverAuroraA.Opacity = 0;
-        if (hoverAuroraB != null) hoverAuroraB.Opacity = 0;
-        if (hoverAuroraC != null) hoverAuroraC.Opacity = 0;
-        if (hoverAuroraCrescent != null) hoverAuroraCrescent.Opacity = 0;
-        hoverAuroraScale.ScaleX = hoverAuroraScale.ScaleY = 1;
-        hoverAuroraRotate.Angle = 0;
-        hoverReadyScale.ScaleX = hoverReadyScale.ScaleY = 1;
-        hoverReadyOuterScale.ScaleX = hoverReadyOuterScale.ScaleY = 1;
-        if (hoverRipple1 != null) { hoverRipple1.Opacity = 0; if (hoverRipple1Scale != null) hoverRipple1Scale.ScaleX = hoverRipple1Scale.ScaleY = 1; }
-        if (hoverRipple2 != null) { hoverRipple2.Opacity = 0; if (hoverRipple2Scale != null) hoverRipple2Scale.ScaleX = hoverRipple2Scale.ScaleY = 1; }
-        if (hoverHaloVisual != null) hoverHaloVisual.Opacity = .12;
-        hoverHaloScale.ScaleX = hoverHaloScale.ScaleY = 1;
-        hoverEffectRoot.Opacity = 0;
-    }
-
-    void ShowHoverEffect(string style, long startTick)
-    {
-        hoverEffectStyle = HoverEffects.Normalize(style);
-        hoverEffectStartTick = startTick;
-        hoverEffectReady = false;
-        hoverBloomStoryboard?.Stop();
-        UpdateHoverEffectTheme();
-        ResetHoverEffectVisuals();
-        ApplyHoverEffectStyle(false);
-        hoverEffectTransform.ScaleX = hoverEffectTransform.ScaleY = (float)PhysicalScale;
-        if (TryGetHoverPoint(out Point point))
-        {
-            hoverEffectTransform.TranslateX = point.X - 60;
-            hoverEffectTransform.TranslateY = point.Y - 60;
-        }
-        hoverEffectLayer.Visibility = Visibility.Visible;
-        hoverEffectVisible = true;
-        if (!hoverEffectLoopActive)
-        {
-            hoverEffectLoopActive = true;
-            CompositionTarget.Rendering += AnimateHoverEffect;
-        }
-    }
-
-    void HideHoverEffect()
-    {
-        if (!hoverEffectVisible && hoverEffectLayer.Visibility == Visibility.Collapsed) return;
-        hoverEffectVisible = false;
-        hoverEffectReady = false;
-        if (hoverEffectLoopActive)
-        {
-            CompositionTarget.Rendering -= AnimateHoverEffect;
-            hoverEffectLoopActive = false;
-        }
-        hoverBloomStoryboard?.Stop();
-        hoverEffectLayer.Visibility = Visibility.Collapsed;
-        ResetHoverEffectVisuals();
-    }
-
-    void EnsureHoverEffect(long startTick)
-    {
-        if (!uiSettings.AnimationsEnabled)
-        {
-            HideHoverEffect();
-            return;
-        }
-        string style = HoverEffects.Normalize(settings.HoverEffect);
-        if (!hoverEffectVisible || hoverEffectStyle != style) ShowHoverEffect(style, startTick);
-    }
-
-    void SetHoverEffectReady()
-    {
-        if (!hoverEffectVisible || hoverEffectReady) return;
-        hoverEffectReady = true;
-        hoverEffectReadyAt = Environment.TickCount64;
-        UpdateHoverEffectTheme();
-        ApplyHoverEffectStyle(true);
-        if (hoverRipple1 != null) { hoverRipple1.Opacity = 0; if (hoverRipple1Scale != null) hoverRipple1Scale.ScaleX = hoverRipple1Scale.ScaleY = .9; }
-        if (hoverRipple2 != null) { hoverRipple2.Opacity = 0; if (hoverRipple2Scale != null) hoverRipple2Scale.ScaleX = hoverRipple2Scale.ScaleY = .9; }
-        hoverBloomStoryboard?.Stop();
-        if (hoverEffectStyle == HoverEffects.Orbit || hoverEffectStyle == HoverEffects.Aurora)
-        {
-            if (hoverRipple1 != null) { hoverRipple1.Opacity = 0; if (hoverRipple1Scale != null) hoverRipple1Scale.ScaleX = hoverRipple1Scale.ScaleY = 1; }
-            if (hoverRipple2 != null) { hoverRipple2.Opacity = 0; if (hoverRipple2Scale != null) hoverRipple2Scale.ScaleX = hoverRipple2Scale.ScaleY = 1; }
-            if (hoverOrbitProgress != null) hoverOrbitProgress.Opacity = 0;
-        }
-        else
-        {
-            hoverBloomStoryboard?.Begin();
-        }
-    }
-
-    void AnimateHoverEffect(object? sender, object args)
-    {
-        if (disposed || !hoverEffectVisible || !settings.MouseClickThrough || startupMaskActive || exiting || !IsWindowVisible(hwnd))
-        {
-            HideHoverEffect();
-            return;
-        }
-        if (!TryGetHoverPoint(out Point point) || point.X < 0 || point.Y < 0 || point.X > surface.ActualWidth || point.Y > surface.ActualHeight)
-        {
-            HideHoverEffect();
-            return;
-        }
-        if (hoverEffectReady)
-        {
-            hoverEffectTransform.TranslateX = point.X - 60;
-            hoverEffectTransform.TranslateY = point.Y - 60;
-        }
-        long now = Environment.TickCount64;
-        UpdateHoverEffectTheme();
-        hoverEffectRoot.Opacity = Math.Min(1, Math.Max(0, (now - hoverEffectStartTick) / 180.0));
-        string style = hoverEffectStyle;
-        if (!hoverEffectReady)
-        {
-            double progress = Math.Clamp((now - hoverEffectStartTick) / (double)(HoverDragDelaySeconds * 1000), 0, 1);
-            if (style == HoverEffects.Halo)
-            {
-                if (hoverHaloVisual != null) hoverHaloVisual.Opacity = .12 + .4 * progress;
-            }
-            else if (style == HoverEffects.Orbit)
-            {
-                if (hoverOrbitTrack != null) hoverOrbitTrack.Opacity = .4;
-                UpdateOrbit(-Math.PI / 2 + progress * Math.PI * 2, 1.1 + .4 * progress, .5 + .5 * progress);
-                UpdateOrbitProgress(progress);
-                if (hoverHaloVisual != null) hoverHaloVisual.Opacity = 0;
-            }
-            else
-            {
-                hoverAuroraScale.ScaleX = hoverAuroraScale.ScaleY = .82 + .18 * progress;
-                hoverAuroraRotate.Angle = progress * 26;
-                if (hoverAuroraA != null) hoverAuroraA.Opacity = .22 + .4 * progress;
-                if (hoverAuroraB != null) hoverAuroraB.Opacity = .22 + .42 * progress;
-                if (hoverAuroraC != null) hoverAuroraC.Opacity = .18 + .36 * progress;
-                if (hoverAuroraCrescent != null) hoverAuroraCrescent.Opacity = .06 + .2 * progress;
-                if (hoverHaloVisual != null) hoverHaloVisual.Opacity = hoverEffectPale ? .05 + .03 * progress : 0;
-            }
-        }
-        else
-        {
-            double readyElapsed = now - hoverEffectReadyAt;
-
-            double appear = 1 - Math.Pow(1 - Math.Clamp(readyElapsed / 340.0, 0, 1), 3);
-            double breath = .5 + .5 * Math.Sin(readyElapsed / 2600.0 * Math.PI * 2);
-            if (hoverReadyRing != null)
-            {
-                hoverReadyRing.Opacity = .46 * appear * (.9 + .1 * breath);
-                hoverReadyScale.ScaleX = hoverReadyScale.ScaleY = .92 + .08 * appear + .012 * breath;
-            }
-            if (hoverReadyRingOuter != null)
-            {
-                hoverReadyRingOuter.Opacity = .16 * appear * (.7 + .3 * breath);
-                hoverReadyOuterScale.ScaleX = hoverReadyOuterScale.ScaleY = .95 + .05 * appear + .03 * breath;
-            }
-            if (hoverHaloVisual != null)
-            {
-                double from = style == HoverEffects.Halo ? .52 : .30;
-                double to = style == HoverEffects.Halo ? .62 : .44;
-                hoverHaloVisual.Opacity = from + (to - from) * appear + .03 * breath;
-                hoverHaloScale.ScaleX = hoverHaloScale.ScaleY = 1 + .025 * appear + .015 * breath;
-            }
-            if (style == HoverEffects.Orbit)
-            {
-                // Keep the light orbiting while its tail recedes to a point and grows back.
-                double tailWave = Math.Clamp((.5 + .5 * Math.Cos(readyElapsed / 3000.0 * Math.PI * 2) - .12) / .88, 0, 1);
-                double tailLength = 1.7 * tailWave * tailWave * (3 - 2 * tailWave);
-                UpdateOrbit(-Math.PI / 2 + readyElapsed * .0017, tailLength, .9 * appear + .08 * breath);
-                if (hoverOrbitProgress != null) hoverOrbitProgress.Opacity = 0;
-                if (hoverOrbitTrack != null) hoverOrbitTrack.Opacity = .4 * appear + .04 * breath;
-                if (hoverReadyRing != null) hoverReadyRing.Opacity = .32 * appear * (.9 + .1 * breath);
-                if (hoverReadyRingOuter != null) hoverReadyRingOuter.Opacity = .14 * appear * (.7 + .3 * breath);
-                if (hoverHaloVisual != null) hoverHaloVisual.Opacity = 0;
-            }
-            else if (style == HoverEffects.Aurora)
-            {
-                if (hoverReadyRing != null) hoverReadyRing.Opacity = (hoverEffectPale ? .1 : .04) * appear * (.9 + .1 * breath);
-                if (hoverReadyRingOuter != null) hoverReadyRingOuter.Opacity = (hoverEffectPale ? .06 : .03) * appear;
-                if (hoverHaloVisual != null) hoverHaloVisual.Opacity = hoverEffectPale ? .07 + .02 * breath : 0;
-                hoverAuroraScale.ScaleX = hoverAuroraScale.ScaleY = 1.05 + .06 * breath;
-                hoverAuroraRotate.Angle = readyElapsed * .012;
-                if (hoverAuroraA != null) hoverAuroraA.Opacity = .65 * appear + .06 * breath;
-                if (hoverAuroraB != null) hoverAuroraB.Opacity = .6 * appear + .05 * breath;
-                if (hoverAuroraC != null) hoverAuroraC.Opacity = .5 * appear + .05 * breath;
-                if (hoverAuroraCrescent != null) hoverAuroraCrescent.Opacity = .22 * appear + .04 * breath;
-            }
-        }
-    }
-
-    void UpdateOrbit(double angle, double trail, double headOpacity)
-    {
-        if (hoverOrbitHead == null || hoverOrbitGlow == null) return;
-        double x = 60 + 20 * Math.Cos(angle);
-        double y = 60 + 20 * Math.Sin(angle);
-        Canvas.SetLeft(hoverOrbitHead, x - hoverOrbitHead.Width / 2);
-        Canvas.SetTop(hoverOrbitHead, y - hoverOrbitHead.Height / 2);
-        Canvas.SetLeft(hoverOrbitGlow, x - hoverOrbitGlow.Width / 2);
-        Canvas.SetTop(hoverOrbitGlow, y - hoverOrbitGlow.Height / 2);
-        hoverOrbitHead.Opacity = headOpacity;
-        hoverOrbitGlow.Opacity = headOpacity * (hoverEffectPale ? .55 : .9);
-        UpdateOrbitTrail(hoverOrbitTrailFigure, hoverOrbitTrailSegment, hoverOrbitTrail, angle, trail, headOpacity * .95, 3.8);
-        UpdateOrbitTrail(hoverOrbitTrailSoftFigure, hoverOrbitTrailSoftSegment, hoverOrbitTrailSoft, angle, trail, headOpacity * .2, 7);
-    }
-
-    static void UpdateOrbitTrail(PathFigure? figure, PolyLineSegment? segment, Microsoft.UI.Xaml.Shapes.Path? path, double angle, double trail, double opacity, double width)
-    {
-        if (figure == null || segment == null || path == null) return;
-        if (trail < .02 || opacity < .005)
-        {
-            path.Opacity = 0;
-            return;
-        }
-        double start = angle - trail;
-        figure.StartPoint = new Point(60 + 20 * Math.Cos(start), 60 + 20 * Math.Sin(start));
-        for (int i = 1; i <= 32; i++)
-        {
-            double t = i / 32.0, at = start + trail * t;
-            double radius = 20 + width * .5 * Math.Pow(t, .85);
-            segment.Points[i - 1] = new Point(60 + radius * Math.Cos(at), 60 + radius * Math.Sin(at));
-        }
-        for (int i = 32; i >= 0; i--)
-        {
-            double t = i / 32.0, at = start + trail * t;
-            double radius = 20 - width * .5 * Math.Pow(t, .85);
-            segment.Points[64 - i] = new Point(60 + radius * Math.Cos(at), 60 + radius * Math.Sin(at));
-        }
-        if (path.Fill is LinearGradientBrush fill)
-        {
-            fill.StartPoint = figure.StartPoint;
-            fill.EndPoint = new Point(60 + 20 * Math.Cos(angle), 60 + 20 * Math.Sin(angle));
-        }
-        path.Opacity = opacity;
-    }
-
-    void UpdateOrbitProgress(double progress)
-    {
-        if (hoverOrbitProgress == null || hoverOrbitProgressFigure == null || hoverOrbitProgressSegment == null) return;
-        progress = Math.Clamp(progress, 0, 1);
-        double end = -Math.PI / 2 + progress * Math.PI * 2;
-        hoverOrbitProgressFigure.StartPoint = new Point(60, 40);
-        hoverOrbitProgressSegment.Point = new Point(60 + 20 * Math.Cos(end), 60 + 20 * Math.Sin(end));
-        hoverOrbitProgressSegment.IsLargeArc = progress > .5;
-        hoverOrbitProgress.Opacity = progress > .02 ? .18 : 0;
-    }
-
-    bool TryGetHoverPoint(out Point point)
-    {
-        point = default;
-        var origin = new Win32Point();
-        if (!GetCursorPos(out Win32Point cursor) || !ClientToScreen(hwnd, ref origin)) return false;
-        double dpi = Math.Max(96, GetDpiForWindow(hwnd)) / 96.0;
-        point = new Point((cursor.X - origin.X) / dpi, (cursor.Y - origin.Y) / dpi);
-        return true;
-    }
-
-    void ToggleStealthClockMode()
-    {
-        if (exiting || disposed) return;
-        double prevW = WidgetLogicalWidth;
-        previewStealthMode = null;
-        settings.StealthClockMode = !settings.StealthClockMode;
-        RunStealthTransition(prevW);
-        if (settingsBuild == null) settingsWindow?.RefreshStealthClockMode(settings.StealthClockMode);
-        Save(true);
-    }
-
-    const int StealthHotkeyId = 0x5950;
-    bool stealthHotkeyRegistered;
-
-    void UnregisterStealthHotkey()
-    {
-        if (!stealthHotkeyRegistered) return;
-        try { UnregisterHotKey(hwnd, StealthHotkeyId); } catch { }
-        stealthHotkeyRegistered = false;
-    }
-
-    void ApplyStealthHotkey()
-    {
-        if (disposed || exiting || hwnd == IntPtr.Zero) return;
-        UnregisterStealthHotkey();
-        if (!TryParseHotkey(settings.StealthHotkey, out uint mods, out uint vk)) return;
-        try { stealthHotkeyRegistered = RegisterHotKey(hwnd, StealthHotkeyId, mods | 0x4000u /* MOD_NOREPEAT */, vk); }
-        catch { stealthHotkeyRegistered = false; }
-    }
-
-    void OnStealthHotkeyMessage(object? sender, WinUIEx.Messaging.WindowMessageEventArgs e)
-    {
-        if (e.Message.MessageId != 0x0312 /* WM_HOTKEY */) return;
-        if (unchecked((long)e.Message.WParam) != StealthHotkeyId) return;
-        e.Handled = true;
-        DispatcherQueue.TryEnqueue(ToggleStealthClockMode);
-    }
-
-    internal static bool TryParseHotkey(string? spec, out uint modifiers, out uint vk)
-    {
-        modifiers = 0; vk = 0;
-        if (string.IsNullOrWhiteSpace(spec)) return false;
-        string s = spec.Trim();
-        if (string.Equals(s, "None", StringComparison.OrdinalIgnoreCase)) return false;
-        string[] parts = s.Split('+', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-        if (parts.Length == 0) return false;
-        string keyPart = parts[^1].ToUpperInvariant();
-        for (int i = 0; i < parts.Length - 1; i++)
-        {
-            string mod = parts[i].ToUpperInvariant();
-            if (mod == "CTRL" || mod == "CONTROL") modifiers |= 0x0002u;
-            else if (mod == "ALT") modifiers |= 0x0001u;
-            else if (mod == "SHIFT") modifiers |= 0x0004u;
-            else if (mod == "WIN") modifiers |= 0x0008u;
-            else return false;
-        }
-        if (keyPart.Length == 1 && ((keyPart[0] >= 'A' && keyPart[0] <= 'Z') || (keyPart[0] >= '0' && keyPart[0] <= '9')))
-        {
-            if (modifiers == 0) return false;
-            vk = keyPart[0];
-            return true;
-        }
-        if (keyPart == "SPACE")
-        {
-            if (modifiers == 0) return false;
-            vk = 0x20u; // VK_SPACE
-            return true;
-        }
-        if (keyPart.StartsWith("F") && int.TryParse(keyPart.Substring(1), out int fn) && fn >= 1 && fn <= 12)
-        {
-            vk = (uint)(0x70 + fn - 1);
-            return true;
-        }
-        return false;
-    }
-
-    void ToggleMouseClickThrough()
-    {
-        if (exiting || disposed) return;
-        settings.MouseClickThrough = !settings.MouseClickThrough;
-        hoverDragArmed = false;
-        hoverDragSinceTick = 0;
-        ResetHoverHold();
-        ApplyMouseClickThrough();
-        UpdateHoverDragMonitor();
-        if (settingsBuild == null) settingsWindow?.RefreshMouseClickThrough(settings.MouseClickThrough);
-        Save(true);
-    }
-
-    void ShowWidget()
-    {
-        if (exiting || disposed) return;
-        Diag("show");
-        EnsureWidgetOnScreen();
-        native.Show();
-        if (!koi3DPausedGlass && !windowSleepPaused) desktopSource.Resume();
-        timer.Interval = TimeSpan.FromMilliseconds(100);
-        ApplyMouseClickThrough();
-        UpdateHoverDragMonitor();
-        Activate();
-        try
-        {
-            SetForegroundWindow(hwnd);
-            SetWindowPos(hwnd, new IntPtr(settings.Topmost ? -1 : -2) /* HWND_TOPMOST / HWND_NOTOPMOST */, 0, 0, 0, 0, 0x0001 | 0x0002 /* SWP_NOSIZE | SWP_NOMOVE */);
-        }
-        catch { }
-    }
-
-    void CreateTray(string path)
-    {
-        tray = new NativeTrayIcon(hwnd, path, ShowWidget, OpenSettings, () => { exitReason = "tray-menu"; Exit(); },
-            ToggleMouseClickThrough, () => settings.MouseClickThrough,
-            ToggleStealthClockMode, () => settings.StealthClockMode);
-    }
-
-    static Settings CloneSettings(Settings s)
-    {
-        return new Settings
-        {
-            Start = s.Start,
-            End = s.End,
-            LunchEnabled = s.LunchEnabled,
-            LunchStart = s.LunchStart,
-            LunchEnd = s.LunchEnd,
-            WorkScheduleMode = s.WorkScheduleMode,
-            WorkSchedules = s.WorkSchedules != null ? s.WorkSchedules.ConvertAll(p => new WorkScheduleProfile { Mode = p.Mode, Start = p.Start, End = p.End, SaturdayEnabled = p.SaturdayEnabled, SaturdayStart = p.SaturdayStart, SaturdayEnd = p.SaturdayEnd, DayTimes = p.DayTimes != null ? p.DayTimes.ConvertAll(d => new DayWorkTime { Day = d.Day, Enabled = d.Enabled, Start = d.Start, End = d.End }) : new System.Collections.Generic.List<DayWorkTime>() }) : new System.Collections.Generic.List<WorkScheduleProfile>(),
-            Salary = 0, // privacy protected
-            WorkDays = s.WorkDays,
-            PayDay = s.PayDay,
-            Topmost = s.Topmost,
-            MouseClickThrough = s.MouseClickThrough,
-            StealthClockMode = s.StealthClockMode,
-            StealthHotkey = s.StealthHotkey,
-            CustomGoalEnabled = s.CustomGoalEnabled,
-            CustomGoalName = s.CustomGoalName,
-            CustomGoalDate = s.CustomGoalDate,
-            CustomGoalStartDate = s.CustomGoalStartDate,
-            WelcomeHintDismissed = s.WelcomeHintDismissed,
-            WelcomeHintDismissedVersion = s.WelcomeHintDismissedVersion,
-            HoverDragSeconds = s.HoverDragSeconds,
-            HoverEffect = HoverEffects.Normalize(s.HoverEffect),
-            NightMode = s.NightMode,
-            AutomaticAppearance = s.AutomaticAppearance,
-            PetId = s.PetId,
-            CompactCardWithoutPet = s.CompactCardWithoutPet,
-            ShowStatsCard = s.ShowStatsCard,
-            IdleTextDimEnabled = s.IdleTextDimEnabled,
-            HideAllText = s.HideAllText,
-            IdleTextOpacity = Math.Clamp(s.IdleTextOpacity, 0, 100),
-            UseChinaHolidays = s.UseChinaHolidays,
-            RestDays = s.RestDays,
-            SingleRestDays = s.SingleRestDays,
-            DoubleRestDays = s.DoubleRestDays,
-            AlternatingWeekends = s.AlternatingWeekends,
-            DoubleRestWeekStart = s.DoubleRestWeekStart,
-            HideAmount = true,
-            ShowSalaryLayout = s.ShowSalaryLayout,
-            ShowCoinJar = s.ShowCoinJar,
-            CoinJarX = s.CoinJarX,
-            CoinJarY = s.CoinJarY,
-            WishEnabled = s.WishEnabled,
-            Wishes = s.Wishes != null ? s.Wishes.ConvertAll(w => new WishEntry { Id = w.Id, Name = w.Name, Target = w.Target, Saved = w.Saved }) : new System.Collections.Generic.List<WishEntry>(),
-            WishAllocation = s.WishAllocation,
-            WishStartDate = s.WishStartDate,
-            WishName = s.WishName,
-            WishTarget = s.WishTarget,
-            WishSaved = s.WishSaved,
-            AmountVisibleSeconds = s.AmountVisibleSeconds,
-            WaterReminder = s.WaterReminder,
-            WalkReminder = s.WalkReminder,
-            ReminderPopup = s.ReminderPopup,
-            ReminderPosition = s.ReminderPosition,
-            ReminderX = s.ReminderX,
-            ReminderY = s.ReminderY,
-            ReminderWidth = s.ReminderWidth,
-            ReminderHeight = s.ReminderHeight,
-            WaterMinutes = s.WaterMinutes,
-            WalkMinutes = s.WalkMinutes,
-            Scale = s.Scale,
-            ScaleReferenceVersion = s.ScaleReferenceVersion,
-            X = s.X,
-            Y = s.Y,
-            UpdateLastAttemptUtc = s.UpdateLastAttemptUtc,
-            CachedUpdateVersion = s.CachedUpdateVersion,
-            CachedUpdateTag = s.CachedUpdateTag,
-            CachedUpdateNotes = s.CachedUpdateNotes,
-            CachedUpdateInstallerName = s.CachedUpdateInstallerName,
-            CachedUpdateInstallerUrl = s.CachedUpdateInstallerUrl,
-            CachedUpdateInstallerSize = s.CachedUpdateInstallerSize,
-            CachedUpdateSha256Name = s.CachedUpdateSha256Name,
-            CachedUpdateSha256Url = s.CachedUpdateSha256Url,
-            CachedUpdatePublishedUtc = s.CachedUpdatePublishedUtc,
-            DateAdjustments = s.DateAdjustments != null ? s.DateAdjustments.ConvertAll(a => new DateAdjustment { Date = a.Date, IsWorkday = a.IsWorkday }) : new System.Collections.Generic.List<DateAdjustment>()
-        };
-    }
-
-    static readonly object saveLock = new object();
-    long saveRevision;
-
-    void WriteSettingsSnapshot(Settings snapshot, string folder, long revision, bool throwOnFailure = false)
-    {
-        try
-        {
-            lock (saveLock)
-            {
-                if (revision < System.Threading.Volatile.Read(ref saveRevision)) return;
-                string path = Path.Combine(folder, "settings.xml");
-                string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
-                try
-                {
-                    using (var writer = new StreamWriter(temp, false, new System.Text.UTF8Encoding(true)))
-                        new XmlSerializer(typeof(Settings)).Serialize(writer, snapshot);
-                    if (File.Exists(path)) File.Replace(temp, path, null);
-                    else File.Move(temp, path);
-                }
-                finally
-                {
-                    try { File.Delete(temp); }
-                    catch (IOException) { }
-                    catch (UnauthorizedAccessException) { }
-                }
-            }
-        }
-        catch (Exception ex)
-        {
-            Debug.WriteLine("保存设置失败：" + ex.Message);
-            if (throwOnFailure) throw;
-        }
-    }
-
-    void Save(bool synchronous = false)
-    {
-        if (smoke) return;
-        long revision = System.Threading.Interlocked.Increment(ref saveRevision);
-        var snapshot = CloneSettings(settings);
-        if (synchronous) WriteSettingsSnapshot(snapshot, dataFolder, revision, true);
-        else _ = Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, revision));
-    }
-
-    void Exit()
-    {
-        if (exiting) return; exiting = true;
-        Diag("exit reason=" + exitReason);
-        // XAML/capture teardown must never leave a ghost process behind.
-        var watchdog = new Thread(() =>
-        {
-            Thread.Sleep(3000);
-            Diag("watchdog force-exit");
-            Environment.Exit(0);
-        }) { IsBackground = true, Name = "ExitWatchdog" };
-        watchdog.Start();
-        try
-        {
-            EndDrag(null);
-            RememberWindowPosition();
-            if (!smoke)
-            {
-                long revision = System.Threading.Interlocked.Increment(ref saveRevision);
-                var snapshot = CloneSettings(settings);
-                WriteSettingsSnapshot(snapshot, dataFolder, revision);
-            }
-        }
-        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidOperationException)
-        { Debug.WriteLine("退出时未能保存设置；继续释放应用资源。"); }
-        finally
-        {
-            try { settingsWindow?.Close(); }
-            finally
-            {
-                try { DisposeResources(); }
-                finally { try { Close(); } finally { Application.Current.Exit(); } }
-            }
-        }
-    }
-
     WinUIEx.Messaging.WindowMessageMonitor? renderEraseMonitor;
     IntPtr eraseRenderHandle;
 
@@ -7186,6 +4728,14 @@ public sealed partial class MainWindow : Window
         coinPetAnimation?.Dispose(); coinPetAnimation = null;
         reminderAnimationRevision++;
         reminderAnimation?.Dispose(); reminderAnimation = null;
+        napRevision++; napActive = false; napPending = false;
+        napAnimation?.Dispose(); napAnimation = null;
+        popupSettleTimer?.Stop();
+        nudgeReturnTimer?.Stop();
+        settingsBuildTimer?.Stop();
+        settingsBuild?.Dispose(); settingsBuild = null;
+        try { welcomeGuideWindow?.Close(); } catch { } welcomeGuideWindow = null;
+        koi3DHungryWindow?.Shutdown(); koi3DHungryWindow = null;
         CloseReminderPopup();
         reminderPetActive = false; pendingReminders = reminderDue = 0;
 

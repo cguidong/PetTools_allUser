@@ -167,7 +167,7 @@ internal sealed class DesktopGlassSource : IDisposable
         }
         if (hz < 1 || hz > 500) hz = 60;
         // Supports 1-240 Hz cleanly: 200Hz->5ms, 165Hz->6ms, 144Hz->6ms, 120Hz->8ms, 60Hz->16ms, <=30Hz->33ms.
-        return Math.Clamp((int)Math.Floor(1000.0 / hz), 4, 33);
+        return Math.Clamp((int)Math.Floor(1000.0 / hz), 4, 1000);
     }
 
     void RefreshDisplayMetrics()
@@ -180,6 +180,8 @@ internal sealed class DesktopGlassSource : IDisposable
     internal Action? FrameUpdated;
     internal Action? MetricsUpdated;
     internal bool IsActive { get; private set; }
+    internal bool DragPending { get; set; }
+    internal void NotifyDpiChanged() => RefreshDisplayMetrics();
     internal double Luminance => Volatile.Read(ref metrics).Luminance;
     internal double TextLuminance => Volatile.Read(ref metrics).TextLuminance;
     internal double? TextRegionLuminance => Volatile.Read(ref metrics).TextRegionLuminance;
@@ -365,7 +367,7 @@ internal sealed class DesktopGlassSource : IDisposable
             }
             BeforeRender?.Invoke();
             bool win10LiveNow = ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive;
-            if (!visualDrag && !preparingWindowMove && !followMovingHost && !win10LiveNow &&
+            if (!visualDrag && !preparingWindowMove && !followMovingHost && !DragPending && !win10LiveNow &&
                 MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
             {
                 if (!frozen)
@@ -441,7 +443,6 @@ internal sealed class DesktopGlassSource : IDisposable
 
     void OnWindowEventCore(uint kind, IntPtr window, int objectId, int childId)
     {
-        Volatile.Write(ref nextOverlayCheck, 0);
         if (disposed || frozen || paused || !IsActive || window == IntPtr.Zero || window == handle ||
             objectId != 0 || childId != 0 || !IsWindowVisible(handle) || IsIconic(handle)) return;
         // A hidden/minimized/destroyed source can have invalid or offscreen bounds.
@@ -457,6 +458,7 @@ internal sealed class DesktopGlassSource : IDisposable
                 bounds.Right <= motionBounds.Left || bounds.Left >= motionBounds.Right ||
                 bounds.Bottom <= motionBounds.Top || bounds.Top >= motionBounds.Bottom) return;
         }
+        if (kind is 3 or 0x16 or 0x17 or 0x8001 or 0x8002 or 0x8003) Volatile.Write(ref nextOverlayCheck, 0);
         Interlocked.Exchange(ref windowMotionDirty, 1);
         // Start the next sampling pass from the event instead of waiting for the
         // render tick; a moving window is already one frame late when it lands.
@@ -498,7 +500,7 @@ internal sealed class DesktopGlassSource : IDisposable
             backgroundLayoutUntil = Math.Max(backgroundLayoutUntil, backgroundMotionUntil);
             Volatile.Write(ref backgroundFrameWanted, 1);
             WakeRendering();
-            RequestFrame();
+            if (!inFlight && now - lastPassStart >= motionInterval) RequestFrame();
         })) Volatile.Write(ref contentNotificationQueued, 0);
     }
 
@@ -1285,23 +1287,27 @@ internal sealed class DesktopGlassSource : IDisposable
                 Array.Clear(statsColumns, 0, regionW);
                 bool allDark = true, allLight = true;
                 // Every row AND column must agree; a thin opposite-colour strip still holds the current tone.
-                for (int row = 0; row < regionH; row++)
+                const int stride = 4;
+                int sampledRows = 0, sampledCols = (regionW + stride - 1) / stride;
+                for (int row = 0; row < regionH; row += stride)
                 {
+                    sampledRows++;
                     double rowLight = 0;
-                    for (int column = 0; column < regionW; column++)
+                    int colIdx = 0;
+                    for (int column = 0; column < regionW; column += stride, colIdx++)
                     {
                         int index = ((regionY + row) * frameWidth + regionX + column) * 4;
                         double value = (pixels[index] * .0722 + pixels[index + 1] * .7152 + pixels[index + 2] * .2126) / 255;
-                        rowLight += value; statsColumns[column] += value;
+                        rowLight += value; statsColumns[colIdx] += value;
                     }
-                    allDark &= rowLight / regionW < .52;
-                    allLight &= rowLight / regionW > .60;
+                    allDark &= rowLight / sampledCols < .52;
+                    allLight &= rowLight / sampledCols > .60;
                     if (!allDark && !allLight) return new Metrics(luminance, textLuminance, textRegionLuminance, null);
                 }
-                for (int column = 0; column < regionW; column++)
+                for (int colIdx = 0; colIdx < sampledCols; colIdx++)
                 {
-                    allDark &= statsColumns[column] / regionH < .52;
-                    allLight &= statsColumns[column] / regionH > .60;
+                    allDark &= statsColumns[colIdx] / Math.Max(1, sampledRows) < .52;
+                    allLight &= statsColumns[colIdx] / Math.Max(1, sampledRows) > .60;
                     if (!allDark && !allLight) return new Metrics(luminance, textLuminance, textRegionLuminance, null);
                 }
                 statsDark = allDark;

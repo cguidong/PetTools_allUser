@@ -15,6 +15,7 @@ public sealed partial class MainWindow
     const int MusicNoteShopEffect = 24;
     const int MusicBarCount = AudioSpectrumMonitor.BandCount;
     static readonly string[] MusicNoteGlyphs = { "♪", "♫", "♩", "♬" };
+    FontFamily? musicSymbolFont;
 
     sealed class MusicNoteParticle
     {
@@ -151,6 +152,7 @@ public sealed partial class MainWindow
 
     void AnimateMusicNoteEffect(object? sender, object args)
     {
+        if (windowSleepPaused) return;
         if (disposed || exiting || !musicActive || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -269,7 +271,7 @@ public sealed partial class MainWindow
                     Text = MusicNoteGlyphs[peakIdx % MusicNoteGlyphs.Length],
                     FontSize = fontSize,
                     FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    FontFamily = new FontFamily("Segoe UI Symbol, Segoe UI"),
+                    FontFamily = musicSymbolFont ??= new FontFamily("Segoe UI Symbol"),
                     Foreground = new SolidColorBrush(HslToColor(hue, lightTheme ? 0.82 : 0.95, lightTheme ? 0.42 : 0.82, 255)),
                     IsHitTestVisible = false,
                     IsTextScaleFactorEnabled = false,

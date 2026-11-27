@@ -150,7 +150,7 @@ internal static class SettingsSwitchStyle
             else
             {
                 // Native click release toggles IsOn in this input turn; sync to its final value.
-                toggle.DispatcherQueue.TryEnqueue(() =>
+                toggle.DispatcherQueue?.TryEnqueue(() =>
                 {
                     if (!dragging) ApplyVisuals(animate: true);
                 });

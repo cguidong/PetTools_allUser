@@ -82,6 +82,7 @@ namespace OffWorkWidget
                     Directory.CreateDirectory(directory);
                 Check(Native.sqlite3_open_v2(Utf8(path), out db, 6, IntPtr.Zero));
                 Check(Native.sqlite3_busy_timeout(db, 3000));
+                Execute("PRAGMA journal_mode=WAL");
                 Execute("PRAGMA secure_delete=ON");
                 Execute("PRAGMA synchronous=NORMAL");
                 Execute("CREATE TABLE IF NOT EXISTS privacy (id INTEGER PRIMARY KEY CHECK(id=1), salt TEXT NOT NULL, hash TEXT NOT NULL, rounds TEXT NOT NULL, salary TEXT NOT NULL)");
@@ -188,9 +189,12 @@ namespace OffWorkWidget
             public List<int> FishVariants { get; set; } = new() { 0, 1 };
             public List<int> FishAdultDays { get; set; } = new() { Koi3DBreedingFirstCycleDays, Koi3DBreedingFirstCycleDays };
             public List<string> FishNames { get; set; } = new() { "", "" };
+            public List<int> FishGenders { get; set; } = new() { 0, 1 };
             public int CycleFeedDays { get; set; }
             public int BirthCyclesCompleted { get; set; }
             public bool PendingBirth { get; set; }
+            public int PendingBirthVariant { get; set; } = -1;
+            public int PendingBirthGender { get; set; } = -1;
             public int MissedWorkdays { get; set; }
             public string PausedSinceDate { get; set; } = "";
             public string LastFeedDate { get; set; } = "";
@@ -209,6 +213,7 @@ namespace OffWorkWidget
         };
 
         internal int Koi3DGrowthDays => Math.Clamp(ReadMetaInt("koi3d_growth_days"), 0, Koi3DMaxGrowthDays);
+        internal int Koi3DSingleCompanionDays => Math.Max(Koi3DGrowthDays, ReadMetaInt("koi3d_single_companion_days"));
         // 管理员预览开关：设为 true 时开放全部隐藏变异鱼供测试，正式发版给用户前改回 false 即可恢复 2% 变异解锁
         internal const bool Koi3DAdminUnlockAllRare = false;
 
@@ -228,6 +233,55 @@ namespace OffWorkWidget
             : ReadMeta("koi3d_last_feed_date") == DateTime.Now.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         internal double Koi3DGrowthScale => 0.5 + (Koi3DGrowthDays / (double)Koi3DMaxGrowthDays) * 1.1;
         internal bool Koi3DBreedingEnabled => ReadMetaInt("koi3d_breeding_enabled") == 1;
+        // 0 = 新版清泉冰青/幽蓝墨青, 1 = 经典宋瓷墨青
+        internal int Koi3DWaterStyle => ReadMetaInt("koi3d_water_style") == 1 ? 1 : 0;
+        internal void SetKoi3DWaterStyle(int style)
+        {
+            int next = style == 1 ? 1 : 0;
+            if (Koi3DWaterStyle == next) return;
+            WriteMetaInt("koi3d_water_style", next);
+            EffectParametersChanged?.Invoke();
+        }
+
+        internal bool StatsDotBreathingHintShown => ReadMetaInt("stats_dot_breathing_hint_v3") == 1;
+        internal void MarkStatsDotBreathingHintShown()
+        {
+            try { WriteMeta("stats_dot_breathing_hint_v3", "1"); } catch { }
+        }
+
+        internal DateTimeOffset Koi3DLastFeedUtc
+        {
+            get
+            {
+                string? raw = ReadMeta("koi3d_last_feed_utc");
+                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long unix) && unix > 0)
+                    return DateTimeOffset.FromUnixTimeSeconds(unix);
+                // First run / upgrade without timestamp: initialize to now so users aren't ambushed immediately
+                var now = DateTimeOffset.UtcNow;
+                try { WriteMeta("koi3d_last_feed_utc", now.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture)); } catch { }
+                return now;
+            }
+        }
+
+        internal void RecordKoi3DFeedInteraction()
+        {
+            try
+            {
+                WriteMeta("koi3d_last_feed_utc", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
+            }
+            catch { }
+        }
+
+        internal void AdminSetKoi3DHungryHours(double hours)
+        {
+            if (!Koi3DAdminUnlockAllRare) return;
+            try
+            {
+                var target = DateTimeOffset.UtcNow - TimeSpan.FromHours(Math.Max(0, hours));
+                WriteMeta("koi3d_last_feed_utc", target.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
+            }
+            catch { }
+        }
 
         internal static string Koi3DSingleStageName(int days) =>
             days >= Koi3DMaxGrowthDays ? "鱼王"
@@ -260,7 +314,7 @@ namespace OffWorkWidget
                 WriteMeta("koi3d_single_name", normalized);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
         }
 
@@ -274,7 +328,7 @@ namespace OffWorkWidget
                 WriteMetaInt("koi3d_single_variant", clamped);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
         }
 
@@ -308,6 +362,7 @@ namespace OffWorkWidget
                     FishVariants = new List<int> { 0, 1 },
                     FishAdultDays = new List<int> { Koi3DBreedingFirstCycleDays, Koi3DBreedingFirstCycleDays },
                     FishNames = new List<string> { "", "" },
+                    FishGenders = new List<int> { 0, 1 },
                     CycleFeedDays = Math.Min(seedDays, Koi3DBreedingFirstCycleDays - 1),
                     BirthCyclesCompleted = 0,
                     LastFeedDate = ReadMeta("koi3d_last_feed_date") ?? today,
@@ -334,8 +389,23 @@ namespace OffWorkWidget
                 state.FishVariants.Add(state.FishVariants.Count % 4);
             if (state.FishVariants.Count > state.FishDays.Count)
                 state.FishVariants.RemoveRange(state.FishDays.Count, state.FishVariants.Count - state.FishDays.Count);
+            bool seenRare4 = false, seenRare5 = false;
+            int nextRegular = 0;
             for (int i = 0; i < state.FishVariants.Count; i++)
-                state.FishVariants[i] = Math.Clamp(state.FishVariants[i], 0, 5);
+            {
+                int v = Math.Clamp(state.FishVariants[i], 0, 5);
+                if (v == 4)
+                {
+                    if (seenRare4) v = (nextRegular++) % 4;
+                    else seenRare4 = true;
+                }
+                else if (v == 5)
+                {
+                    if (seenRare5) v = (nextRegular++) % 4;
+                    else seenRare5 = true;
+                }
+                state.FishVariants[i] = v;
+            }
             state.FishNames ??= new List<string>();
             while (state.FishNames.Count < state.FishDays.Count)
                 state.FishNames.Add("");
@@ -343,6 +413,19 @@ namespace OffWorkWidget
                 state.FishNames.RemoveRange(state.FishDays.Count, state.FishNames.Count - state.FishDays.Count);
             for (int i = 0; i < state.FishNames.Count; i++)
                 state.FishNames[i] = NormalizeKoiName(state.FishNames[i]);
+            state.FishGenders ??= new List<int>();
+            while (state.FishGenders.Count < state.FishDays.Count)
+                state.FishGenders.Add(state.FishGenders.Count % 2);
+            if (state.FishGenders.Count > state.FishDays.Count)
+                state.FishGenders.RemoveRange(state.FishDays.Count, state.FishGenders.Count - state.FishDays.Count);
+            for (int i = 0; i < state.FishGenders.Count; i++)
+                state.FishGenders[i] = state.FishGenders[i] == 1 ? 1 : 0;
+            // Breeding safety guarantee: with >= 2 fish, always ensure at least 1 male (0) and 1 female (1)
+            if (state.FishGenders.Count >= 2 && (!state.FishGenders.Contains(0) || !state.FishGenders.Contains(1)))
+            {
+                state.FishGenders[0] = 0;
+                state.FishGenders[1] = 1;
+            }
             int targetDays = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
             state.CycleFeedDays = Math.Clamp(state.CycleFeedDays, 0, state.PendingBirth ? targetDays : targetDays - 1);
             return state;
@@ -363,17 +446,17 @@ namespace OffWorkWidget
                     SaveKoi3DBreedingState(LoadKoi3DBreedingState());
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
         }
 
-        internal (double Scale, int Variant)[] GetKoi3DActiveColony()
+        internal (double Scale, int Variant, int Gender)[] GetKoi3DActiveColony()
         {
-            if (!Koi3DBreedingEnabled) return new[] { (Koi3DGrowthScale, Koi3DSingleVariant) };
+            if (!Koi3DBreedingEnabled) return new[] { (Koi3DGrowthScale, Koi3DSingleVariant, 0) };
             var state = LoadKoi3DBreedingState();
-            var result = new (double Scale, int Variant)[state.FishDays.Count];
+            var result = new (double Scale, int Variant, int Gender)[state.FishDays.Count];
             for (int i = 0; i < state.FishDays.Count; i++)
-                result[i] = (BreedingDaysToScale(state.FishDays[i], GetFishAdultDays(state, i)), state.FishVariants[i]);
+                result[i] = (BreedingDaysToScale(state.FishDays[i], GetFishAdultDays(state, i)), state.FishVariants[i], state.FishGenders[i]);
             return result;
         }
 
@@ -391,7 +474,8 @@ namespace OffWorkWidget
                 if (scale > primaryScale) primaryScale = scale;
                 if (i > 0) sb.Append('\n');
                 string displayName = FormatKoiDisplayName(state.FishVariants[i], state.FishNames[i]);
-                sb.Append($"#{i + 1} {displayName} · {d}/{adult}天 ({scale:0.00}×)");
+                string gMark = state.FishGenders[i] == 1 ? "♀" : "♂";
+                sb.Append($"{gMark} {displayName} · {d}/{adult}天 ({scale:0.00}×)");
             }
             sb.Append("\n繁殖有概率孵出隐藏星尘鱼");
             int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
@@ -474,6 +558,7 @@ namespace OffWorkWidget
                             if (victimIdx < state.FishVariants.Count) state.FishVariants.RemoveAt(victimIdx);
                             if (victimIdx < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(victimIdx);
                             if (victimIdx < state.FishNames.Count) state.FishNames.RemoveAt(victimIdx);
+                            if (victimIdx < state.FishGenders.Count) state.FishGenders.RemoveAt(victimIdx);
                             lostCount++;
                         }
                     }
@@ -487,7 +572,7 @@ namespace OffWorkWidget
                 Execute("COMMIT");
                 changed = shrinkDays > 0 || lostCount > 0;
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             if (changed) EffectParametersChanged?.Invoke();
             return changed;
         }
@@ -534,7 +619,7 @@ namespace OffWorkWidget
                     WriteMeta("koi3d_last_feed_date", today);
                     Execute("COMMIT");
                 }
-                catch { Execute("ROLLBACK"); throw; }
+                catch { TryRollback(); throw; }
                 EffectParametersChanged?.Invoke();
                 return true;
             }
@@ -550,14 +635,103 @@ namespace OffWorkWidget
                     Execute("ROLLBACK");
                     return false;
                 }
-                WriteMetaInt("koi3d_growth_days", Math.Min(Koi3DMaxGrowthDays, days + 1));
+                int nextDays = Math.Min(Koi3DMaxGrowthDays, days + 1);
+                int compDays = Math.Max(days, ReadMetaInt("koi3d_single_companion_days")) + 1;
+                WriteMetaInt("koi3d_growth_days", nextDays);
+                WriteMetaInt("koi3d_single_companion_days", compDays);
                 WriteMeta("koi3d_last_feed_date", today);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
             return true;
         }
+        internal (bool Ready, int Variant, int Gender, bool IsRare, bool IsFullPond) PeekOrRollPendingKoi3DBirth(bool adminForce = false, bool forceRare = false)
+        {
+            if (!Koi3DBreedingEnabled) return (false, 0, 0, false, false);
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
+                if (adminForce && Koi3DAdminUnlockAllRare)
+                {
+                    state.PendingBirth = true;
+                    state.PendingBirthVariant = -1;
+                    state.PendingBirthGender = -1;
+                }
+                if (!state.PendingBirth && state.CycleFeedDays < cycleTarget)
+                {
+                    Execute("ROLLBACK");
+                    return (false, 0, 0, false, false);
+                }
+                bool isFull = state.FishDays.Count >= Koi3DBreedingMaxFish;
+                if (state.PendingBirthVariant < 0 || state.PendingBirthVariant > 5)
+                {
+                    int rolledVar = -1;
+                    if (forceRare || Random.Shared.NextDouble() < 0.02)
+                    {
+                        var missingRare = new List<int>(2);
+                        if (!state.FishVariants.Contains(4)) missingRare.Add(4);
+                        if (!state.FishVariants.Contains(5)) missingRare.Add(5);
+                        if (missingRare.Count > 0)
+                            rolledVar = missingRare[Random.Shared.Next(0, missingRare.Count)];
+                    }
+                    if (rolledVar < 0)
+                    {
+                        var missing = new List<int>(4);
+                        for (int v = 0; v < 4; v++)
+                            if (!state.FishVariants.Contains(v)) missing.Add(v);
+                        rolledVar = missing.Count > 0
+                            ? missing[Random.Shared.Next(0, missing.Count)]
+                            : Random.Shared.Next(0, 4);
+                    }
+                    state.PendingBirthVariant = rolledVar;
+                    state.PendingBirthGender = Random.Shared.Next(0, 2);
+                    SaveKoi3DBreedingState(state);
+                }
+                int resVar = state.PendingBirthVariant;
+                int resGen = state.PendingBirthGender == 1 ? 1 : 0;
+                Execute("COMMIT");
+                return (true, resVar, resGen, resVar is 4 or 5, isFull);
+            }
+            catch
+            {
+                TryRollback();
+                throw;
+            }
+        }
+
+        internal bool SkipPendingKoi3DBirth()
+        {
+            if (!Koi3DBreedingEnabled) return false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                int cycleTarget = GetBreedingCycleTargetDays(state.BirthCyclesCompleted);
+                if (!state.PendingBirth && state.CycleFeedDays < cycleTarget)
+                {
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                state.PendingBirth = false;
+                state.PendingBirthVariant = -1;
+                state.PendingBirthGender = -1;
+                state.CycleFeedDays = 0;
+                state.LastEvent = "已淘汰本胎，继续积累下一胎";
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+            }
+            catch
+            {
+                TryRollback();
+                throw;
+            }
+            EffectParametersChanged?.Invoke();
+            return true;
+        }
+
         internal Koi3DBirthOutcome ConfirmKoi3DBirth(out string eventMessage, out int highlightVariant, bool bypassPendingCheck = false)
         {
             eventMessage = "";
@@ -577,25 +751,47 @@ namespace OffWorkWidget
                     return Koi3DBirthOutcome.None;
                 }
 
+                int preRolledVariant = state.PendingBirthVariant;
+                int preRolledGender = state.PendingBirthGender;
+                bool preRolledUsed = false;
                 state.PendingBirth = false;
+                state.PendingBirthVariant = -1;
+                state.PendingBirthGender = -1;
                 state.CycleFeedDays = 0;
 
                 string? rareBornName = null;
                 int rareBornId = 0;
+                int PickBabyGender()
+                {
+                    if (!preRolledUsed && preRolledGender is 0 or 1) return preRolledGender;
+                    return Random.Shared.Next(0, 2);
+                }
                 int PickBabyVariant()
                 {
+                    if (!preRolledUsed && preRolledVariant is >= 0 and <= 5)
+                    {
+                        preRolledUsed = true;
+                        if (preRolledVariant is 4 or 5)
+                        {
+                            rareBornId = preRolledVariant;
+                            rareBornName = Koi3DVariantName(preRolledVariant);
+                            WriteMetaInt($"koi3d_rare_unlocked_{preRolledVariant}", 1);
+                        }
+                        return preRolledVariant;
+                    }
                     if (Random.Shared.NextDouble() < 0.02)
                     {
                         var missingRare = new List<int>(2);
                         if (!state.FishVariants.Contains(4)) missingRare.Add(4);
                         if (!state.FishVariants.Contains(5)) missingRare.Add(5);
-                        int rare = missingRare.Count > 0
-                            ? missingRare[Random.Shared.Next(0, missingRare.Count)]
-                            : (Random.Shared.Next(0, 2) == 0 ? 4 : 5);
-                        rareBornId = rare;
-                        rareBornName = Koi3DVariantName(rare);
-                        WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
-                        return rare;
+                        if (missingRare.Count > 0)
+                        {
+                            int rare = missingRare[Random.Shared.Next(0, missingRare.Count)];
+                            rareBornId = rare;
+                            rareBornName = Koi3DVariantName(rare);
+                            WriteMetaInt($"koi3d_rare_unlocked_{rare}", 1);
+                            return rare;
+                        }
                     }
                     var missing = new List<int>(4);
                     for (int v = 0; v < 4; v++)
@@ -658,6 +854,7 @@ namespace OffWorkWidget
                     state.FishVariants.Add(v);
                     state.FishAdultDays.Add(Koi3DBreedingAdultDays);
                     state.FishNames.Add("");
+                    state.FishGenders.Add(PickBabyGender());
                     if (rareBornName != null)
                     {
                         highlightVariant = rareBornId;
@@ -678,10 +875,21 @@ namespace OffWorkWidget
                     {
                         if (state.FishDays.Count > Koi3DBreedingMinFish)
                         {
-                            state.FishDays.RemoveAt(0);
-                            if (state.FishVariants.Count > 0) state.FishVariants.RemoveAt(0);
-                            if (state.FishAdultDays.Count > 0) state.FishAdultDays.RemoveAt(0);
-                            if (state.FishNames.Count > 0) state.FishNames.RemoveAt(0);
+                            // Protect rare variants (+1000) and player-named fish (+500) during dystocia, and remove FishGenders in sync
+                            int victim = 0;
+                            int minScore = int.MaxValue;
+                            for (int i = 0; i < state.FishDays.Count; i++)
+                            {
+                                bool isRareFish = i < state.FishVariants.Count && state.FishVariants[i] >= 4;
+                                bool isNamedFish = i < state.FishNames.Count && !string.IsNullOrWhiteSpace(state.FishNames[i]);
+                                int score = (isRareFish ? 1000 : 0) + (isNamedFish ? 500 : 0) + state.FishDays[i];
+                                if (score < minScore) { minScore = score; victim = i; }
+                            }
+                            state.FishDays.RemoveAt(victim);
+                            if (victim < state.FishVariants.Count) state.FishVariants.RemoveAt(victim);
+                            if (victim < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(victim);
+                            if (victim < state.FishNames.Count) state.FishNames.RemoveAt(victim);
+                            if (victim < state.FishGenders.Count) state.FishGenders.RemoveAt(victim);
                         }
                         if (state.FishDays.Count < Koi3DBreedingMaxFish)
                         {
@@ -690,6 +898,7 @@ namespace OffWorkWidget
                             state.FishVariants.Add(v);
                             state.FishAdultDays.Add(Koi3DBreedingAdultDays);
                             state.FishNames.Add("");
+                            state.FishGenders.Add(PickBabyGender());
                             highlightVariant = rareBornName != null ? rareBornId : v;
                         }
                         outcome = rareBornName != null ? Koi3DBirthOutcome.RareMutation : Koi3DBirthOutcome.Dystocia;
@@ -699,16 +908,18 @@ namespace OffWorkWidget
                     }
                     else
                     {
+                        // Unified 1-baby-per-cycle WYSIWYG breeding matching the live preview card
                         int born = 0;
                         int lastV = 0;
-                        for (int b = 0; b < 2 && state.FishDays.Count < Koi3DBreedingMaxFish; b++)
+                        if (state.FishDays.Count < Koi3DBreedingMaxFish)
                         {
                             lastV = PickBabyVariant();
                             state.FishDays.Add(0);
                             state.FishVariants.Add(lastV);
                             state.FishAdultDays.Add(Koi3DBreedingAdultDays);
                             state.FishNames.Add("");
-                            born++;
+                            state.FishGenders.Add(PickBabyGender());
+                            born = 1;
                         }
                         if (rareBornName != null)
                         {
@@ -731,22 +942,22 @@ namespace OffWorkWidget
                 Execute("COMMIT");
                 if (awardedBonusCoins > 0) BalanceChanged?.Invoke();
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
             return outcome;
         }
 
-        internal (int Index, int Variant, int Days, int AdultDays, double Scale, string CustomName, string VariantName)[] GetKoi3DBreedingFishList()
+        internal (int Index, int Variant, int Days, int AdultDays, double Scale, string CustomName, string VariantName, int Gender)[] GetKoi3DBreedingFishList()
         {
             var state = LoadKoi3DBreedingState();
-            var list = new (int Index, int Variant, int Days, int AdultDays, double Scale, string CustomName, string VariantName)[state.FishDays.Count];
+            var list = new (int Index, int Variant, int Days, int AdultDays, double Scale, string CustomName, string VariantName, int Gender)[state.FishDays.Count];
             for (int i = 0; i < state.FishDays.Count; i++)
             {
                 int v = state.FishVariants[i];
                 int d = state.FishDays[i];
                 int adult = GetFishAdultDays(state, i);
                 double scale = BreedingDaysToScale(d, adult);
-                list[i] = (i, v, d, adult, scale, state.FishNames[i], Koi3DVariantName(v));
+                list[i] = (i, v, d, adult, scale, state.FishNames[i], Koi3DVariantName(v), state.FishGenders[i]);
             }
             return list;
         }
@@ -773,7 +984,64 @@ namespace OffWorkWidget
                 SaveKoi3DBreedingState(state);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
+            EffectParametersChanged?.Invoke();
+            return true;
+        }
+
+        internal void ReleaseSingleKoi3DFish()
+        {
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                WriteMetaInt("koi3d_growth_days", 0);
+                WriteMetaInt("koi3d_single_companion_days", 0);
+                WriteMeta("koi3d_last_feed_date", "");
+                WriteMeta("koi3d_single_name", "");
+                WriteMeta("koi3d_last_feed_utc", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
+                Execute("COMMIT");
+            }
+            catch { TryRollback(); throw; }
+            EffectParametersChanged?.Invoke();
+        }
+
+        internal bool ReleaseKoi3DFish(int index, out string message)
+        {
+            message = "";
+            if (!Koi3DBreedingEnabled) return false;
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                var state = LoadKoi3DBreedingState();
+                if (state.FishDays.Count <= Koi3DBreedingMinFish)
+                {
+                    message = $"鱼池至少保留 {Koi3DBreedingMinFish} 条保底锦鲤";
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                if (index < 0 || index >= state.FishDays.Count)
+                {
+                    Execute("ROLLBACK");
+                    return false;
+                }
+                string removedName = (index < state.FishNames.Count && !string.IsNullOrWhiteSpace(state.FishNames[index]))
+                    ? state.FishNames[index]
+                    : Koi3DVariantName(index < state.FishVariants.Count ? state.FishVariants[index] : 0);
+                state.FishDays.RemoveAt(index);
+                if (index < state.FishVariants.Count) state.FishVariants.RemoveAt(index);
+                if (index < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(index);
+                if (index < state.FishNames.Count) state.FishNames.RemoveAt(index);
+                if (index < state.FishGenders.Count) state.FishGenders.RemoveAt(index);
+                if (state.FishGenders.Count >= 2 && (!state.FishGenders.Contains(0) || !state.FishGenders.Contains(1)))
+                {
+                    state.FishGenders[0] = 0;
+                    state.FishGenders[1] = 1;
+                }
+                state.LastEvent = $"已放生 {removedName}，为鱼池腾出了新空间";
+                SaveKoi3DBreedingState(state);
+                Execute("COMMIT");
+            }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
             return true;
         }
@@ -802,12 +1070,13 @@ namespace OffWorkWidget
                 if (index < state.FishVariants.Count) state.FishVariants.RemoveAt(index);
                 if (index < state.FishAdultDays.Count) state.FishAdultDays.RemoveAt(index);
                 if (index < state.FishNames.Count) state.FishNames.RemoveAt(index);
-                state.LastEvent = $"已移除 #{index + 1} {removedName}（可重新接生）";
+                if (index < state.FishGenders.Count) state.FishGenders.RemoveAt(index);
+                state.LastEvent = $"已移除 {removedName}（可重新接生）";
                 message = state.LastEvent;
                 SaveKoi3DBreedingState(state);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
             return true;
         }
@@ -841,11 +1110,18 @@ namespace OffWorkWidget
 
                 if (state.FishDays.Count >= Koi3DBreedingMaxFish)
                 {
-                    int targetIdx = state.FishVariants.FindIndex(v => v < 4);
-                    if (targetIdx < 0) targetIdx = state.FishVariants.Count - 1;
-                    state.FishVariants[targetIdx] = rare;
+                    int targetIdx = missingRare.Count > 0 ? state.FishVariants.FindIndex(v => v < 4) : -1;
+                    if (targetIdx >= 0)
+                    {
+                        state.FishVariants[targetIdx] = rare;
+                        state.LastEvent = $"祥瑞蜕变！1 条锦鲤化为「{rName}」";
+                    }
+                    else
+                    {
+                        // 池中已集齐全部 2 种隐藏星尘鱼，不再覆盖其余普通锦鲤，仅播放祥瑞仪式动画
+                        state.LastEvent = $"双星齐聚！「{rName}」祥瑞献礼";
+                    }
                     outcome = Koi3DBirthOutcome.FullPondTransmute;
-                    state.LastEvent = $"祥瑞蜕变！1 条锦鲤化为「{rName}」";
                 }
                 else
                 {
@@ -853,6 +1129,7 @@ namespace OffWorkWidget
                     state.FishVariants.Add(rare);
                     state.FishAdultDays.Add(Koi3DBreedingAdultDays);
                     state.FishNames.Add("");
+                    state.FishGenders.Add(Random.Shared.Next(0, 2));
                     outcome = Koi3DBirthOutcome.RareMutation;
                     state.LastEvent = $"稀有变异！孵出「{rName}」";
                 }
@@ -861,7 +1138,7 @@ namespace OffWorkWidget
                 SaveKoi3DBreedingState(state);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
             return outcome;
         }
@@ -883,7 +1160,7 @@ namespace OffWorkWidget
                 ApplyPendingEffectRefund();
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
         }
         // Preserve any refund that cannot fit in the integer balance until coins are spent.
         void ApplyPendingEffectRefund()
@@ -910,7 +1187,7 @@ namespace OffWorkWidget
                 if (balance < CoinBalanceLimit) WriteMetaInt("coins_balance", (int)Math.Min(CoinBalanceLimit, (long)balance + amount));
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             BalanceChanged?.Invoke();
             return count;
         }
@@ -928,7 +1205,7 @@ namespace OffWorkWidget
                 ApplyPendingEffectRefund();
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             BalanceChanged?.Invoke();
             EffectUnlockedChanged?.Invoke();
             return true;
@@ -961,7 +1238,7 @@ namespace OffWorkWidget
                 }
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
             EffectParametersChanged?.Invoke();
         }
         public bool HasPassword { get { return ReadRequired()[1].Length != 0; } }
@@ -1009,7 +1286,7 @@ namespace OffWorkWidget
                 Execute("COMMIT");
                 return verified;
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
         }
         public async Task SetInitialPasswordAsync(string password, CancellationToken cancellationToken = default)
         {
@@ -1099,7 +1376,7 @@ namespace OffWorkWidget
                 WriteMetaInt("unlock_failures", 0);
                 Execute("COMMIT");
             }
-            catch { Execute("ROLLBACK"); throw; }
+            catch { TryRollback(); throw; }
         }
         static byte[] Derive(string password, byte[] salt, int rounds)
         {
@@ -1119,7 +1396,7 @@ namespace OffWorkWidget
             {
                 int result = Native.sqlite3_step(stmt); if(result == 101) return null; if(result != 100) Check(result);
                 var row = new string[4];
-                for(int i=0;i<4;i++) { int length = Native.sqlite3_column_bytes(stmt,i); byte[] bytes = new byte[length]; Marshal.Copy(Native.sqlite3_column_text(stmt,i),bytes,0,length); row[i] = Encoding.UTF8.GetString(bytes); }
+                for(int i=0;i<4;i++) { int length = Native.sqlite3_column_bytes(stmt,i); IntPtr ptr = Native.sqlite3_column_text(stmt,i); if (length > 0 && ptr != IntPtr.Zero) { byte[] bytes = new byte[length]; Marshal.Copy(ptr,bytes,0,length); row[i] = Encoding.UTF8.GetString(bytes); } else { row[i] = ""; } }
                 return row;
             }
             finally { Native.sqlite3_finalize(stmt); }
@@ -1129,6 +1406,7 @@ namespace OffWorkWidget
             if (db == IntPtr.Zero) throw new ObjectDisposedException(nameof(PrivacyStore));
             IntPtr stmt; Check(Native.sqlite3_prepare_v2(db,Utf8(sql),-1,out stmt,IntPtr.Zero)); return stmt;
         }
+        void TryRollback() { try { Execute("ROLLBACK"); } catch { } }
         void Execute(string sql, params string[] values)
         {
             IntPtr stmt = Prepare(sql);
@@ -1180,7 +1458,7 @@ namespace OffWorkWidget
             {
                 metaKey = null;
                 Array.Clear(freshKey, 0, freshKey.Length);
-                Execute("ROLLBACK");
+                TryRollback();
                 throw;
             }
             // Rewrite database pages after migrating plaintext rows so old unencrypted bytes are purged from disk.

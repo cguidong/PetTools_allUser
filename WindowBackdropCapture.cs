@@ -18,6 +18,7 @@ internal static class WindowBackdropCapture
     private static byte[]? wallpaperPixels;
     private static int wallpaperWidth, wallpaperHeight;
     private static DateTime wallpaperLastModified;
+    private static DateTime staticWallpaperCheckedAt;
     private static readonly object wallpaperLock = new object();
 
     internal sealed class Frame
@@ -209,7 +210,12 @@ internal static class WindowBackdropCapture
                     }
                 }
 
-                // 2. Fall back to static system wallpaper
+                // 2. Fall back to static system wallpaper (TTL-cached to avoid per-frame registry & disk stat I/O)
+                if (wallpaperPixels != null && cachedWallpaperPath != null && cachedWallpaperPath != "WallpaperEngine" &&
+                    wallpaperWidth == screenW && wallpaperHeight == screenH &&
+                    (DateTime.UtcNow - staticWallpaperCheckedAt).TotalMilliseconds < 2500)
+                    return;
+                staticWallpaperCheckedAt = DateTime.UtcNow;
                 string? path = GetActiveWallpaperPath();
                 if (string.IsNullOrEmpty(path) || !File.Exists(path))
                 {

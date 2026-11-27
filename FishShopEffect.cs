@@ -13,7 +13,7 @@ namespace OffWorkWidget.WinUI;
 public sealed partial class MainWindow
 {
     const int FishShopEffect = 16;
-    const double FishFrameInterval = 1d / 200;
+    const double FishFrameInterval = 1d / 60;
     readonly List<SwimmingFish> shopFish = new();
     readonly List<(Ellipse Shape, Point Origin, double Age, double Reach)> fishRipples = new();
     EffectParameters fishParameters;
@@ -117,6 +117,7 @@ public sealed partial class MainWindow
 
     void AnimateFishEffect(object? sender, object args)
     {
+        if (windowSleepPaused) return;
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
