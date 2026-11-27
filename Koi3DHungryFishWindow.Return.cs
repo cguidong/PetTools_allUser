@@ -1,0 +1,77 @@
+#nullable enable
+using System;
+using System.Diagnostics;
+using System.Numerics;
+using Windows.Graphics;
+
+namespace OffWorkWidget.WinUI;
+
+internal sealed partial class Koi3DHungryFishWindow
+{
+    bool returnInitialized, returnLanded;
+    double returnStartSec;
+    float returnDuration;
+    Vector2 returnFrom, returnTo, returnVelocity;
+    float returnNormX;
+
+    internal bool IsReturningToTank => state.IsReturning;
+
+    internal bool BeginReturnToTank()
+    {
+        if (IsReturningToTank) return true;
+        if (!state.TryBeginReturn(followInitialized)) return false;
+        returnInitialized = returnLanded = false;
+        approachRequested = false;
+        jumpStartSec = -1;
+        return true;
+    }
+
+    void StepReturnToTank(double now, float dt, int variant, float scale, RectInt32 rect, bool light, IKoi3DInteractionTank? tank)
+    {
+        if (tank == null) { Suspend(); return; }
+        if (returnLanded)
+        {
+            HideOverlay();
+            // Keep this state until the worker applies the queued landing, so the
+            // normal idle branch cannot cancel the landing on the next UI frame.
+            if (!tank.HungryFishAway) state.Reset();
+            return;
+        }
+        if (!returnInitialized)
+        {
+            returnInitialized = true;
+            returnStartSec = now;
+            returnFrom = new Vector2(followX, followY);
+            tank.PrepareCursorReturn((followX - rect.X) / Math.Max(1f, rect.Width), out returnNormX, out float normY);
+            returnTo = new Vector2(rect.X + returnNormX * rect.Width, rect.Y + normY * rect.Height);
+            returnDuration = Math.Clamp(Vector2.Distance(returnFrom, returnTo) / 480f, 0.45f, 1.8f);
+            returnVelocity = new Vector2(Math.Clamp(followVx, -300f, 300f), Math.Clamp(followVy, -300f, 300f));
+            float maxInitialSpeed = Math.Clamp(Vector2.Distance(returnFrom, returnTo) / returnDuration * 1.4f, 60f, 300f);
+            if (returnVelocity.LengthSquared() > maxInitialSpeed * maxInitialSpeed)
+                returnVelocity = Vector2.Normalize(returnVelocity) * maxInitialSpeed;
+            Array.Clear(drops);
+        }
+        float t = (float)((now - returnStartSec) / returnDuration);
+        var path = Koi3DInteractionMotion.EvaluateReturnPath(t, returnFrom, returnVelocity, returnTo, returnDuration);
+        if (t >= 1f)
+        {
+            returnLanded = true;
+            tank.CompleteBreachLanding(returnNormX, followFacing);
+            HideOverlay();
+            return;
+        }
+        float speed = path.Velocity.Length();
+        if (MathF.Abs(path.Velocity.X) > 15f) followFacing = path.Velocity.X >= 0f ? 1 : -1;
+        float targetYaw = followFacing > 0 ? 0f : MathF.PI;
+        float yawDiff = MathF.IEEERemainder(targetYaw - curYaw, MathF.Tau);
+        curYaw += yawDiff * MathF.Min(1f, dt * 7.5f);
+        curPitch += (Math.Clamp(-path.Velocity.Y / MathF.Max(140f, speed), -0.4f, 0.6f) - curPitch) * MathF.Min(1f, dt * 8.5f);
+        curRoll += (Math.Clamp(yawDiff * 0.16f, -0.22f, 0.22f) - curRoll) * MathF.Min(1f, dt * 8f);
+        curBend += (Math.Clamp(-yawDiff * 0.20f, -0.30f, 0.30f) - curBend) * MathF.Min(1f, dt * 8f);
+        wagPhase += dt * (7f + MathF.Min(10f, speed * 0.025f));
+        float renderedScale = Math.Clamp(Math.Clamp(scale, 0.42f, 1.65f) * (rect.Height / 292.3f), 0.34f, 1.38f);
+        PresentFrame((int)MathF.Round(path.Position.X - BufW * 0.5f), (int)MathF.Round(path.Position.Y - BufH * 0.5f),
+            variant, 0.16f, 1.2f, renderedScale, light, 1f);
+    }
+
+}

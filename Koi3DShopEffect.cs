@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Numerics;
@@ -17,8 +17,8 @@ public sealed partial class MainWindow
 {
     const int Koi3DShopEffect = 23;
     const double Koi3DFrameInterval = 1d / 60;
-    const int Koi3DRenderWidth = 512;
-    const int Koi3DRenderHeight = 288;
+    const int Koi3DRenderWidth = 768;
+    const int Koi3DRenderHeight = 432;
 
     Koi3DAquariumRenderer? koi3DRenderer;
     Koi3DHungryFishWindow? koi3DHungryWindow;
@@ -202,8 +202,8 @@ public sealed partial class MainWindow
         var colony = ResolveKoi3DColony();
         koi3DParameters = parameters with { Size = colony[0].Scale };
 
-        int renderW = EffectiveScale <= 0.82 ? 384 : Koi3DRenderWidth;
-        int renderH = EffectiveScale <= 0.82 ? 216 : Koi3DRenderHeight;
+        int renderW = EffectiveScale <= 0.82 ? 576 : Koi3DRenderWidth;
+        int renderH = EffectiveScale <= 0.82 ? 324 : Koi3DRenderHeight;
         koi3DRenderer = new Koi3DAquariumRenderer(renderW, renderH);
         if (width > 32 && height > 32)
             koi3DRenderer.SetDisplayAspect((float)Math.Clamp(width / height, 0.85, 3.2));
@@ -271,10 +271,18 @@ public sealed partial class MainWindow
                 if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
                 koi3DLastFeedUtcCached = DateTimeOffset.UtcNow;
                 privacy.RecordKoi3DFeedInteraction();
-                renderer.CancelBreachApproach();
-                renderer.SetHungryFishAway(false);
-                koi3DHungryWindow?.Shutdown();
-                koi3DHungryWindow = null;
+                if (koi3DHungryWindow?.IsReturningToTank != true)
+                {
+                    renderer.CancelBreachApproach();
+                    if (koi3DHungryWindow?.BeginReturnToTank() == true)
+                        renderer.SetHungryFishAway(true);
+                    else
+                    {
+                        renderer.SetHungryFishAway(false);
+                        koi3DHungryWindow?.Shutdown();
+                        koi3DHungryWindow = null;
+                    }
+                }
                 if (needDailyFeed) QueueKoi3DDailyFeed(renderer);
             });
         };
@@ -415,13 +423,18 @@ public sealed partial class MainWindow
         }
         double hungryHours = (DateTimeOffset.UtcNow - koi3DLastFeedUtcCached).TotalHours;
         double followHours = privacy.Koi3DHungryFollowHours;
-        var mode = hungryHours >= followHours
-            ? Koi3DHungryFishWindow.HungryMode.FollowCursor
-            : hungryHours >= followHours - 1.0
-                ? Koi3DHungryFishWindow.HungryMode.BreachJump
-                : Koi3DHungryFishWindow.HungryMode.None;
-        if (mode == Koi3DHungryFishWindow.HungryMode.None)
+        var mode = Koi3DHungerPolicy.ModeAt(hungryHours, followHours);
+        if (mode == Koi3DHungryMode.None || koi3DHungryWindow?.IsReturningToTank == true)
         {
+            if (koi3DHungryWindow?.BeginReturnToTank() == true)
+            {
+                var returnPos = native.Position;
+                var returnSize = native.Size;
+                koi3DHungryWindow.Update(Koi3DHungryMode.None, koi3DHungryVariant, koi3DHungryScale,
+                    new Windows.Graphics.RectInt32(returnPos.X, returnPos.Y, returnSize.Width, returnSize.Height),
+                    UsesDayEffectPalette(), koi3DRenderer);
+                return;
+            }
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
             if (koi3DHungryWindow != null)
@@ -446,12 +459,8 @@ public sealed partial class MainWindow
                 koi3DHungryScale = (float)Math.Clamp(privacy.Koi3DGrowthScale, 0.42, 1.65);
             }
         }
-        // FollowCursor hides fish 0 continuously; BreachJump lets Koi3DAquariumRenderer toggle away/back at exact exit/landing frames.
-        if (mode == Koi3DHungryFishWindow.HungryMode.FollowCursor)
-        {
-            koi3DRenderer?.CancelBreachApproach();
-            koi3DRenderer?.SetHungryFishAway(true);
-        }
+        koi3DRenderer?.GetHungryFishAppearance(out koi3DHungryVariant, out koi3DHungryScale);
+        // The interaction state owns exit/landing: hovering over the tank keeps the fish inside.
         koi3DHungryWindow ??= new Koi3DHungryFishWindow();
         var pos = native.Position;
         var size = native.Size;

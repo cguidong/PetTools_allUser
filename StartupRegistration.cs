@@ -1,6 +1,8 @@
-﻿using System;
+using System;
 using System.IO;
+using System.Threading.Tasks;
 using Microsoft.Win32;
+using Windows.ApplicationModel;
 
 namespace OffWorkWidget.WinUI;
 
@@ -8,12 +10,31 @@ internal static class StartupRegistration
 {
     const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     const string ValueName = "OffWorkWidget";
+    const string StoreTaskId = "YouPanStartupTask";
 
     internal static bool IsEnabled()
     {
+        if (StoreEnvironment.IsPackaged)
+        {
+            var task = GetStoreStartupTask();
+            return task.State is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
+        }
+
         using var key = Registry.CurrentUser.OpenSubKey(RunKey);
         return key?.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is string command
             && string.Equals(command, Command(), StringComparison.OrdinalIgnoreCase);
+    }
+
+    static StartupTask GetStoreStartupTask()
+    {
+        try
+        {
+            return Task.Run(() => StartupTask.GetAsync(StoreTaskId).AsTask()).GetAwaiter().GetResult();
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            throw new IOException("无法读取系统启动项设置。", ex);
+        }
     }
 
     static string Command()
@@ -27,6 +48,8 @@ internal static class StartupRegistration
 
     internal static void RepairPathIfNeeded()
     {
+        if (StoreEnvironment.IsPackaged) return;
+
         using var key = Registry.CurrentUser.OpenSubKey(RunKey, true);
         if (key?.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string command) return;
         // Only heal our own value; leave unrelated startup entries untouched.
@@ -38,6 +61,24 @@ internal static class StartupRegistration
 
     internal static void SetEnabled(bool enabled)
     {
+        if (StoreEnvironment.IsPackaged)
+        {
+            var task = GetStoreStartupTask();
+            if (enabled)
+            {
+                var state = Task.Run(() => task.RequestEnableAsync().AsTask()).GetAwaiter().GetResult();
+                if (state == StartupTaskState.DisabledByUser)
+                    throw new IOException("已在系统“设置 → 应用 → 启动”中禁用，请前往系统设置重新开启。");
+                if (state == StartupTaskState.DisabledByPolicy)
+                    throw new IOException("当前系统策略限制，无法开启开机启动。");
+            }
+            else
+            {
+                task.Disable();
+            }
+            return;
+        }
+
         if (enabled)
         {
             using var key = Registry.CurrentUser.CreateSubKey(RunKey, true)

@@ -367,7 +367,7 @@ public sealed partial class MainWindow : Window
             settings,
             () => DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Save(true); }),
             () => DispatcherQueue.TryEnqueue(() => { exitReason = "in-app-update"; Exit(); }));
-        if (!smoke) updateService.StartBackgroundSchedule();
+        if (!smoke && !StoreEnvironment.IsPackaged) updateService.StartBackgroundSchedule();
         settings.Salary = privacy.LoadSalary(); settings.HideAmount = true;
         if (wishAnchorRepaired) Save();
         emittedCoins = privacy.CoinCount;

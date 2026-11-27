@@ -193,77 +193,8 @@ namespace OffWorkWidget.WinUI
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(slider, label);
                     Grid.SetColumn(slider, 1);
                     row.Children.Add(slider);
-                    var transparentReadout = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
-                    var readout = new TextBox
-                    {
-                        Text = format(initial), Foreground = inkBrush, FontSize = 12,
-                        FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                        TextAlignment = TextAlignment.Right, HorizontalAlignment = HorizontalAlignment.Stretch,
-                        VerticalAlignment = VerticalAlignment.Center, Height = 26, MinHeight = 0, MinWidth = 0,
-                        Padding = new Thickness(5, 2, 5, 2), CornerRadius = new CornerRadius(7),
-                        BorderThickness = new Thickness(0), Background = transparentReadout,
-                        IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
-                    };
-                    readout.Resources.SetResource("TextControlBackground", transparentReadout);
-                    readout.Resources.SetResource("TextControlBackgroundPointerOver", timeHoverBrush);
-                    readout.Resources.SetResource("TextControlBackgroundFocused", selectionBackgroundBrush);
-                    readout.Resources.SetResource("TextControlBorderBrush", transparentReadout);
-                    readout.Resources.SetResource("TextControlBorderBrushPointerOver", transparentReadout);
-                    readout.Resources.SetResource("TextControlBorderBrushFocused", accentBlue);
-                    readout.Resources.SetResource("TextControlBorderThemeThickness", new Thickness(0));
-                    readout.Resources.SetResource("TextControlBorderThemeThicknessFocused", new Thickness(1.25));
-                    readout.Loaded += (_, __) => HideTextBoxClearButton(readout);
-                    readout.Resources.SetResource("TextControlForeground", inkBrush);
-                    readout.Resources.SetResource("TextControlForegroundPointerOver", inkBrush);
-                    readout.Resources.SetResource("TextControlForegroundFocused", inkBrush);
-                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(readout, label + "数值");
-                    bool editingReadout = false;
-                    double currentVal = initial;
-                    void CommitReadout()
-                    {
-                        editingReadout = false;
-                        string raw = (readout.Text ?? "").Trim().Replace("×", "").Replace("x", "").Replace("X", "").Replace("%", "").Replace("无风", "0");
-                        bool leftDir = raw.Contains("左");
-                        raw = raw.Replace("左", "").Replace("右", "").Trim();
-                        if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed))
-                        {
-                            if (leftDir && parsed > 0) parsed = -parsed;
-                            double clamped = Math.Clamp(parsed, min, max);
-                            double snapped = Math.Round(Math.Round(clamped / step) * step, 1);
-                            currentVal = snapped;
-                            slider.Value = snapped;
-                            readout.Text = format(snapped);
-                        }
-                        else
-                        {
-                            readout.Text = format(currentVal);
-                        }
-                    }
-                    readout.GotFocus += (_, __) =>
-                    {
-                        editingReadout = true;
-                        readout.Text = step >= 1
-                            ? Math.Round(currentVal).ToString("0", CultureInfo.InvariantCulture)
-                            : currentVal.ToString("0.0", CultureInfo.InvariantCulture);
-                        readout.SelectAll();
-                    };
-                    readout.LostFocus += (_, __) => CommitReadout();
-                    readout.KeyDown += (_, e) =>
-                    {
-                        if (e.Key == Windows.System.VirtualKey.Enter)
-                        {
-                            CommitReadout();
-                            slider.Focus(FocusState.Programmatic);
-                            e.Handled = true;
-                        }
-                        else if (e.Key == Windows.System.VirtualKey.Escape)
-                        {
-                            editingReadout = false;
-                            readout.Text = format(currentVal);
-                            slider.Focus(FocusState.Programmatic);
-                            e.Handled = true;
-                        }
-                    };
+                    var readoutBinding = CreateSliderReadout(slider, initial, min, max, step, format, label);
+                    var readout = readoutBinding.View;
                     Grid.SetColumn(readout, 2);
                     row.Children.Add(readout);
                     paramStack.Children.Add(row);
@@ -271,25 +202,25 @@ namespace OffWorkWidget.WinUI
                     {
                         if (displayedEffect != effect) return;
                         double next = Math.Round(args.NewValue, 1);
-                        currentVal = next;
+
                         var changed = update(value, next);
                         if (value == changed)
                         {
-                            if (!editingReadout) readout.Text = format(next);
+                            readoutBinding.Sync(next);
                             return;
                         }
                         try
                         {
                             privacy.SetEffectParameters(effect, changed);
                             value = changed;
-                            if (!editingReadout) readout.Text = format(next);
+                            readoutBinding.Sync(next);
                         }
                         catch (IOException)
                         {
                             SetNotice("保存失败，请稍后重试。");
-                            currentVal = args.OldValue;
+
                             slider.Value = args.OldValue;
-                            if (!editingReadout) readout.Text = format(args.OldValue);
+                            readoutBinding.Sync(args.OldValue);
                         }
                     };
                 }
@@ -1720,52 +1651,10 @@ namespace OffWorkWidget.WinUI
                     Grid.SetColumn(hungrySwitch, 1);
                     hungryRow.Children.Add(hungrySwitch);
                     paramStack.Children.Add(hungryRow);
-                    var hungryOptions = new StackPanel { Spacing = 2 };
-                    var hungryTimeRow = new Grid { Height = 36 };
-                    hungryTimeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(72) });
-                    hungryTimeRow.ColumnDefinitions.Add(new ColumnDefinition());
-                    hungryTimeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
-                    hungryTimeRow.Children.Add(new TextBlock
-                    {
-                        Text = "追鼠标时间", Foreground = subInkBrush, FontSize = 12,
-                        VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
-                    });
-                    var hungryTime = new Slider
-                    {
-                        Minimum = 2, Maximum = 8, StepFrequency = .5, SmallChange = .5,
-                        Value = privacy.Koi3DHungryFollowHours, IsThumbToolTipEnabled = false,
-                        VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(6, 0, 6, 0)
-                    };
-                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(hungryTime, "追鼠标时间（小时）");
-                    hungryTime.Resources.SetResource("SliderTrackValueFill", accentBlue);
-                    hungryTime.Resources.SetResource("SliderTrackFill", trackInactive);
-                    hungryTime.Resources.SetResource("SliderThumbBackground", thumbWhite);
-                    Grid.SetColumn(hungryTime, 1);
-                    hungryTimeRow.Children.Add(hungryTime);
-                    var hungryTimeValue = new TextBlock
-                    {
-                        Foreground = inkBrush, FontSize = 12, FontFamily = AppTypography.Numeric,
-                        HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center,
-                        IsTextScaleFactorEnabled = false
-                    };
-                    Grid.SetColumn(hungryTimeValue, 2);
-                    hungryTimeRow.Children.Add(hungryTimeValue);
-                    var hungryHint = new TextBlock
-                    {
-                        Foreground = subInkBrush, FontSize = 11, TextWrapping = TextWrapping.Wrap,
-                        IsTextScaleFactorEnabled = false
-                    };
-                    void SyncHungryTime()
-                    {
-                        double hours = privacy.Koi3DHungryFollowHours;
-                        hungryTimeValue.Text = hours.ToString("0.#", CultureInfo.InvariantCulture) + " 小时";
-                        hungryHint.Text = $"未投喂 {hours - 1:0.#} 小时跃水提醒，{hours:0.#} 小时跟随鼠标。";
-                    }
-                    hungryOptions.Children.Add(hungryTimeRow);
-                    hungryOptions.Children.Add(hungryHint);
+                    var hungryOptions = BuildKoiHungryTimeControl(message => SetNotice(message));
                     var hungryReveal = CreateKoiRowReveal(hungryOptions, privacy.Koi3DHungryInteractionEnabled);
                     paramStack.Children.Add(hungryReveal.Host);
-                    SyncHungryTime();
+
                     hungrySwitch.Toggled += (_, __) =>
                     {
                         if (windowClosed) return;
@@ -1773,14 +1662,6 @@ namespace OffWorkWidget.WinUI
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                         hungrySwitch.IsOn = privacy.Koi3DHungryInteractionEnabled;
                         hungryReveal.SetShown(hungrySwitch.IsOn, true);
-                    };
-                    hungryTime.ValueChanged += (_, __) =>
-                    {
-                        if (windowClosed) return;
-                        try { privacy.SetKoi3DHungryFollowHours(hungryTime.Value); }
-                        catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
-                        hungryTime.Value = privacy.Koi3DHungryFollowHours;
-                        SyncHungryTime();
                     };
                     if (adminKoiRow != null)
                     {

@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:mp="http://schemas.microsoft.com/appx/manifest/foundation/windows10/product"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap5="http://schemas.microsoft.com/appx/manifest/uap/windows10/5"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap5 rescap">
+
+  <Identity
+    Name="BD4E9524.3044905C3ABDF"
+    Publisher="CN=237269AD-D67D-4E86-BFF7-85DA0CCCEB0D"
+    Version="1.1.70.0" />
+
+  <Properties>
+    <DisplayName>有盼</DisplayName>
+    <PublisherDisplayName>秃顶熊猫</PublisherDisplayName>
+    <Logo>StoreAssets\StoreLogo.png</Logo>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.19041.0" MaxVersionTested="10.0.26100.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="zh-cn" />
+    <Resource Language="en-us" />
+  </Resources>
+
+  <Applications>
+    <Application Id="App" Executable="OffWorkWidget.WinUI.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="有盼"
+        Description="Windows 液态玻璃桌面下班倒计时挂件，支持自适应明暗玻璃、20 套微动效、3D 工笔锦鲤与桌宠陪伴。"
+        BackgroundColor="transparent"
+        Square150x150Logo="StoreAssets\Square150x150Logo.png"
+        Square44x44Logo="StoreAssets\Square44x44Logo.png">
+        <uap:DefaultTile
+          Wide310x150Logo="StoreAssets\Wide310x150Logo.png"
+          Square310x310Logo="StoreAssets\Square310x310Logo.png" />
+        <uap:SplashScreen Image="StoreAssets\SplashScreen.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <uap5:Extension
+          Category="windows.startupTask"
+          Executable="OffWorkWidget.WinUI.exe"
+          EntryPoint="Windows.FullTrustApplication">
+          <uap5:StartupTask
+            TaskId="YouPanStartupTask"
+            Enabled="false"
+            DisplayName="有盼" />
+        </uap5:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

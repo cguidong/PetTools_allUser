@@ -249,7 +249,7 @@ namespace OffWorkWidget
             koi3DHungryInteractionEnabled ??= ReadMeta("koi3d_hungry_interaction_enabled") != "0";
         internal double Koi3DHungryFollowHours => koi3DHungryFollowHours ??=
             int.TryParse(ReadMeta("koi3d_hungry_follow_half_hours"), NumberStyles.Integer,
-                CultureInfo.InvariantCulture, out int halfHours) ? Math.Clamp(halfHours, 4, 16) / 2.0 : 4.0;
+                CultureInfo.InvariantCulture, out int halfHours) ? Koi3DFollowTime.NormalizeHours(Math.Clamp(halfHours, 4, 16) / 2.0) : 4.0;
 
         internal void SetKoi3DHungryInteractionEnabled(bool enabled)
         {
@@ -262,7 +262,7 @@ namespace OffWorkWidget
         internal void SetKoi3DHungryFollowHours(double hours)
         {
             if (!double.IsFinite(hours)) throw new ArgumentOutOfRangeException(nameof(hours));
-            int halfHours = (int)Math.Round(Math.Clamp(hours, 2, 8) * 2, MidpointRounding.AwayFromZero);
+            int halfHours = (int)Koi3DFollowTime.NormalizeHours(hours) * 2;
             if (Koi3DHungryFollowHours == halfHours / 2.0) return;
             WriteMetaInt("koi3d_hungry_follow_half_hours", halfHours);
             koi3DHungryFollowHours = halfHours / 2.0;

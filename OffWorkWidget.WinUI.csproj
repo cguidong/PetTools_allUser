@@ -5,9 +5,9 @@
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>OffWorkWidget.WinUI</RootNamespace>
     <AssemblyName>OffWorkWidget.WinUI</AssemblyName>
-    <Version>1.1.69</Version>
-    <AssemblyVersion>1.1.69.0</AssemblyVersion>
-    <FileVersion>1.1.69.0</FileVersion>
+    <Version>1.1.70</Version>
+    <AssemblyVersion>1.1.70.0</AssemblyVersion>
+    <FileVersion>1.1.70.0</FileVersion>
     <AssemblyTitle>有盼</AssemblyTitle>
     <Product>有盼</Product>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -20,7 +20,13 @@
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <EnableDefaultPageItems>false</EnableDefaultPageItems>
     <WinUISDKReferences>false</WinUISDKReferences>
-    <WindowsPackageType>None</WindowsPackageType>
+    <WindowsPackageType Condition="'$(StorePackage)' != 'true'">None</WindowsPackageType>
+    <WindowsPackageType Condition="'$(StorePackage)' == 'true'">MSIX</WindowsPackageType>
+    <EnableMsixTooling Condition="'$(StorePackage)' == 'true'">true</EnableMsixTooling>
+    <GenerateAppxPackageOnBuild Condition="'$(StorePackage)' == 'true'">true</GenerateAppxPackageOnBuild>
+    <AppxBundle Condition="'$(StorePackage)' == 'true'">Never</AppxBundle>
+    <UapAppxPackageBuildMode Condition="'$(StorePackage)' == 'true'">StoreUpload</UapAppxPackageBuildMode>
+    <AppxPackageDir Condition="'$(StorePackage)' == 'true'">bin\StorePackages\</AppxPackageDir>
     <WindowsAppSDKSelfContained>true</WindowsAppSDKSelfContained>
     <SelfContained>true</SelfContained>
     <PublishSingleFile>false</PublishSingleFile>
@@ -51,7 +57,13 @@
     <Manifest Include="$(ApplicationManifest)" />
     <ApplicationDefinition Include="App.xaml" />
   </ItemGroup>
-  <Target Name="PublishCompiledAppXaml" AfterTargets="ComputeFilesToPublish">
+  <ItemGroup Condition="'$(StorePackage)' == 'true'">
+    <AppxManifest Include="Package.appxmanifest">
+      <SubType>Designer</SubType>
+    </AppxManifest>
+    <Content Include="StoreAssets\*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+  </ItemGroup>
+  <Target Name="PublishCompiledAppXaml" AfterTargets="ComputeFilesToPublish" Condition="'$(StorePackage)' != 'true'">
     <Error Condition="!Exists('$(TargetDir)App.xbf')" Text="Missing compiled App.xbf; publish stopped." />
     <Error Condition="!Exists('$(TargetDir)$(AssemblyName).pri')" Text="Missing application PRI; publish stopped." />
     <ItemGroup>

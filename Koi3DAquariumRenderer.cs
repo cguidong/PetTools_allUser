@@ -15,11 +15,11 @@ namespace OffWorkWidget.WinUI;
 // Runs on a single BelowNormal background thread with unsafe incremental
 // rasterization so the WinUI UI thread and glass backdrop never stall.
 // =========================================================================
-internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
+internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3DInteractionTank
 {
-    const float TankW = 13.6f, TankH = 5.6f, TankD = 6.4f;
+    const float TankW = 13.6f, TankH = 5.6f, TankD = 7.4f;
     const float WaterY = 2.15f, FloorY = -2.18f;
-    const float SwimHalfW = 8.20f, SwimMinY = -2.75f, SwimMaxY = 2.75f, SwimHalfD = 2.65f;
+    const float SwimHalfW = 8.20f, SwimMinY = -2.75f, SwimMaxY = 2.75f, SwimHalfD = 3.25f;
     const int MaxSmallFish = 12;
 
     readonly int width, height;
@@ -61,7 +61,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     internal void SetWaterStyle(int style) => waterStyle = style == 1 ? 1 : 0;
 
     // Procedural textures (ARGB 32-bit packed)
-    readonly int texSize = 256;
+    readonly int texSize = 512;
     readonly uint[][] koiBodyTextures;
     readonly uint[][] koiTailTextures;
     readonly uint[][] koiFinTextures;
@@ -69,6 +69,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     readonly uint[][] miniKoiTex;
     readonly uint[] rockeryTex;
     readonly uint[] substrateTex;
+    readonly uint[][] plantLeafTextures;
 
     // Camera
     readonly Vector3 baseCamPos = new(0f, 1.25f, 10.6f);
@@ -79,6 +80,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     // Static & animated 3D meshes
     readonly MeshData floorMesh;
     readonly List<StaticMeshInstance> staticMeshes = new();
+    readonly List<RockCollider> rockColliders = new();
     readonly List<PlantBlade> plants = new();
 
     // Big Hero Koi (1 in single mode, 2..12 in breeding mode)
@@ -101,6 +103,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     // School of Mini-Koi
     readonly MeshData miniBodyMesh;
     readonly MeshData miniTailMesh;
+    readonly MeshData miniDorsalMesh;
     readonly List<SmallKoiState> smallFish = new();
     int activeSmallFishCount = 10;
     BigKoiState? curiousKoi;
@@ -206,6 +209,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         };
         rockeryTex = BuildRockeryTexture(texSize);
         substrateTex = BuildSubstrateTexture(texSize);
+        plantLeafTextures = new[]
+        {
+            BuildPlantLeafTexture(128, 0),
+            BuildPlantLeafTexture(128, 1),
+            BuildPlantLeafTexture(128, 2)
+        };
 
         floorMesh = BuildFloorMesh();
         BuildRockeryAndHardware();
@@ -213,8 +222,9 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         bigKoi = BuildBigKoi();
         bigKois.Add(bigKoi);
 
-        miniBodyMesh = BuildKoiBodyMesh(0.44f, 0.135f, 0.112f, 8, 6);
-        miniTailMesh = BuildVeilTailMesh(0.24f, 0.21f, 3, 3);
+        miniBodyMesh = BuildKoiBodyMesh(0.44f, 0.135f, 0.112f, 12, 8);
+        miniTailMesh = BuildVeilTailMesh(0.26f, 0.23f, 4, 4);
+        miniDorsalMesh = BuildDorsalMesh(0.21f, 0.095f);
         InitSmallFish();
         SeedInitialBubbles();
         UpdateCameraMatrix(0f, 0f, false, 0.016f);
@@ -264,11 +274,13 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         miniKoiTex = Array.Empty<uint[]>();
         rockeryTex = Array.Empty<uint>();
         substrateTex = Array.Empty<uint>();
+        plantLeafTextures = Array.Empty<uint[]>();
         floorMesh = new MeshData();
         bigKoi = BuildBigKoi();
         bigKois.Add(bigKoi);
         miniBodyMesh = new MeshData();
         miniTailMesh = new MeshData();
+        miniDorsalMesh = new MeshData();
     }
 
     internal static Koi3DAquariumRenderer CreateSoloOverlayRenderer(int width, int height)
@@ -297,7 +309,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         // Shift +0.42 along local +X so the full nose-to-veil-tail span pivots cleanly around the center of the overlay buffer
         Matrix4x4 koiWorld = Matrix4x4.CreateTranslation(0.42f, 0f, 0f) * Matrix4x4.CreateScale(scale) * koiRot;
 
-        float bodyCaustic = kv == 4 ? 0.26f : (kv == 5 ? 0.18f : (kv == 1 ? 0.08f : 0.04f));
+        float bodyCaustic = kv == 4 ? 0.30f : (kv == 5 ? 0.24f : (kv == 3 ? 0.20f : (kv == 1 ? 0.18f : 0.14f)));
         float goldAura = kv == 4 ? 0.44f : (kv == 5 ? 0.36f : 0f);
         DrawTexturedMesh(bigKoi.BodyMesh, koiWorld, koiBodyTextures[kv], texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: bodyCaustic, goldAura: goldAura);
 
@@ -310,10 +322,9 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         };
         for (int side = -1; side <= 1; side += 2)
         {
-            Vector3 eyeWorld = Vector3.Transform(new Vector3(0.80f, 0.055f, side * 0.21f), koiWorld);
-            DrawBillboardSphere(eyeWorld, 0.072f * scale, eyeCol, 1.0f, isBubble: false, light: lightTheme);
-            Vector3 pupilWorld = Vector3.Transform(new Vector3(0.82f, 0.058f, side * 0.245f), koiWorld);
-            DrawBillboardSphere(pupilWorld, 0.048f * scale, 0xFF10141Au, 1.0f, isBubble: false, light: lightTheme);
+            Vector3 eyeWorld = Vector3.Transform(new Vector3(0.81f, 0.062f, side * 0.208f), koiWorld);
+            Vector3 eyeNorm = SafeNormalize(Vector3.TransformNormal(new Vector3(0.22f, 0.08f, side), koiWorld), Vector3.UnitZ);
+            DrawKoiEye(eyeWorld, eyeNorm, 0.062f * scale, eyeCol, light: lightTheme);
         }
         DrawKoiBarbels(koiWorld, kv, scale, wagPhase, lightTheme);
 
@@ -325,14 +336,20 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         DrawTexturedMesh(bigKoi.TailMesh, tailWorld, vTailTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: kv == 4 ? 0.88f : 0.92f, causticBoost: bodyCaustic * 0.45f, goldAura: finGoldAura);
 
         Matrix4x4 dorsalWorld = Matrix4x4.CreateTranslation(-0.08f, bigKoi.BodyH * 0.41f, 0f) * koiWorld;
-        DrawTexturedMesh(bigKoi.DorsalMesh, dorsalWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f, goldAura: finGoldAura);
+        DrawTexturedMesh(bigKoi.DorsalMesh, dorsalWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: bodyCaustic * 0.30f, goldAura: finGoldAura);
 
         float pecFlutter = MathF.Sin(wagPhase * 0.9f) * 0.14f;
         Matrix4x4 pecLWorld = Matrix4x4.CreateRotationZ(-0.14f + pecFlutter) * Matrix4x4.CreateRotationY(0.54f) * Matrix4x4.CreateRotationX(0.76f) * Matrix4x4.CreateTranslation(0.42f, -0.11f, 0.20f) * koiWorld;
-        DrawTexturedMesh(bigKoi.PecLMesh, pecLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f, goldAura: finGoldAura);
+        DrawTexturedMesh(bigKoi.PecLMesh, pecLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: bodyCaustic * 0.28f, goldAura: finGoldAura);
 
         Matrix4x4 pecRWorld = Matrix4x4.CreateRotationZ(-0.14f - pecFlutter) * Matrix4x4.CreateRotationY(-0.54f) * Matrix4x4.CreateRotationX(-0.76f) * Matrix4x4.CreateTranslation(0.42f, -0.11f, -0.20f) * koiWorld;
-        DrawTexturedMesh(bigKoi.PecRMesh, pecRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f, goldAura: finGoldAura);
+        DrawTexturedMesh(bigKoi.PecRMesh, pecRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: bodyCaustic * 0.28f, goldAura: finGoldAura);
+
+        Matrix4x4 pelLWorld = Matrix4x4.CreateScale(0.48f, 0.44f, 0.48f) * Matrix4x4.CreateRotationZ(-0.34f + pecFlutter * 0.5f) * Matrix4x4.CreateRotationY(0.28f) * Matrix4x4.CreateRotationX(0.92f) * Matrix4x4.CreateTranslation(-0.08f, -0.24f, 0.10f) * koiWorld;
+        DrawTexturedMesh(bigKoi.PecLMesh, pelLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha * 0.78f, causticBoost: bodyCaustic * 0.22f, goldAura: finGoldAura);
+
+        Matrix4x4 pelRWorld = Matrix4x4.CreateScale(0.48f, 0.44f, 0.48f) * Matrix4x4.CreateRotationZ(-0.34f - pecFlutter * 0.5f) * Matrix4x4.CreateRotationY(-0.28f) * Matrix4x4.CreateRotationX(-0.92f) * Matrix4x4.CreateTranslation(-0.08f, -0.24f, -0.10f) * koiWorld;
+        DrawTexturedMesh(bigKoi.PecRMesh, pelRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light: lightTheme, cullBack: false, opaque: false, alphaScale: finAlpha * 0.78f, causticBoost: bodyCaustic * 0.22f, goldAura: finGoldAura);
 
         if (masterAlpha < 0.995f)
         {
@@ -490,67 +507,6 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     internal void EnqueueCelebration(bool isBirth)
     {
         lock (inputLock) pendingCelebration = Math.Max(pendingCelebration, isBirth ? 2 : 1);
-    }
-
-    volatile bool hungryFishAway;
-    volatile bool breachApproachActive;
-    volatile bool breachLaunchReady;
-    float breachLaunchNormX = 0.5f;
-    float breachLaunchDirX = 1f;
-    float breachApproachElapsed;
-    long breachApproachVersion;
-    (float NormX, float DirX)? pendingBreachLand;
-
-    internal void SetHungryFishAway(bool away) => hungryFishAway = away;
-
-    internal void RequestBreachApproach()
-    {
-        lock (inputLock)
-        {
-            breachApproachVersion++;
-            breachLaunchReady = false;
-            breachApproachElapsed = 0f;
-            breachApproachActive = true;
-        }
-    }
-
-    internal void CancelBreachApproach()
-    {
-        lock (inputLock)
-        {
-            breachApproachVersion++;
-            breachApproachActive = false;
-            breachLaunchReady = false;
-            pendingBreachLand = null;
-        }
-    }
-
-    internal bool TryConsumeBreachLaunch(out float normX, out float dirX)
-    {
-        lock (inputLock)
-        {
-            if (breachLaunchReady)
-            {
-                normX = breachLaunchNormX;
-                dirX = breachLaunchDirX;
-                breachLaunchReady = false;
-                return true;
-            }
-        }
-        normX = 0.5f;
-        dirX = 1f;
-        return false;
-    }
-
-    internal void CompleteBreachLanding(float normX, float dirX)
-    {
-        lock (inputLock)
-        {
-            breachApproachVersion++;
-            breachApproachActive = false;
-            breachLaunchReady = false;
-            pendingBreachLand = (Math.Clamp(normX, 0.14f, 0.86f), dirX >= 0f ? 1f : -1f);
-        }
     }
 
     internal void EnqueuePingFish(int index)
@@ -808,32 +764,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
             if (celebrationLevel > 0) TriggerCelebration(celebrationLevel);
             if (pingFishIndex >= 0) TriggerPingFish(pingFishIndex);
-            if (landReq.HasValue && bigKois.Count > 0)
-            {
-                var koi0 = bigKois[0];
-                float koiScale = koi0.Scale > 0.01f ? koi0.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
-                float zLand = 0.08f;
-                float camDist = MathF.Max(5.2f, baseCamPos.Z - zLand);
-                float visHalfH = camDist * 0.28675f;
-                float visHalfW = visHalfH * EffectiveAspect;
-                GetSafeTankBounds(zLand, new Vector3(landReq.Value.DirX, -0.7f, 0f), koi0.BodyLen * 0.5f * koiScale, koi0.TailLen * koiScale, 0.38f * koiScale,
-                    out float maxX, out _, out float maxY, out _, out _);
-                float worldX = Math.Clamp((landReq.Value.NormX * 2f - 1f) * visHalfW, -maxX, maxX);
-                float topY = maxY - 0.06f;
-                koi0.Pos = new Vector3(worldX, topY, zLand);
-                koi0.Vel = new Vector3(landReq.Value.DirX * 1.48f, -1.85f, -0.18f);
-                koi0.Dir = SafeNormalize(koi0.Vel, new Vector3(landReq.Value.DirX, -0.8f, 0f));
-                koi0.SmoothDir = koi0.Dir;
-                koi0.State = KoiBehavior.Cruise;
-                koi0.EdgePauseTimer = 0f;
-                koi0.EdgeCooldown = 1.6f;
-                koi0.SwimEffort = 1.55f;
-                koi0.WanderTarget = new Vector3(Math.Clamp(worldX + landReq.Value.DirX * 2.3f, -maxX * 0.85f, maxX * 0.85f), -0.45f, -0.35f);
-                koi0.WanderTimer = 2.6f;
-                hungryFishAway = false;
-                for (int b = 0; b < 7; b++)
-                    SpawnBubble(worldX + (RandFloat() - 0.5f) * 0.65f, topY - RandFloat() * 0.28f, zLand + (RandFloat() - 0.5f) * 0.3f, 0.018f + RandFloat() * 0.016f, 0.45f, 1.5f);
-            }
+            if (landReq.HasValue) ApplyBreachLanding(landReq.Value.NormX, landReq.Value.DirX);
             if (doClick && ProcessClick(clickNx, clickNy)) onFoodDropped?.Invoke();
 
             float speedMul = (float)Math.Clamp(parameters.Speed, 0.3, 2.2);
@@ -841,6 +772,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             simTime += sdt;
 
             UpdateCameraMatrix(ndcX, ndcY, pointerInside, dt);
+            UpdateBreachSurfaceProjection();
             UpdateFoodPellets(sdt, simTime);
             UpdateKoiCuriosity(dt, pointerInside, new Vector2(ndcX, ndcY));
             UpdateBigKoi(sdt, simTime, pointerInside, ndcX, ndcY);
@@ -879,7 +811,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
         for (int i = 0; i < bigKois.Count; i++)
         {
-            if (i == 0 && hungryFishAway) continue;
+            if (i == HungryFishIndex && hungryFishAway) continue;
             var k = bigKois[i];
             float ksScale = k.Scale > 0.01f ? k.Scale : fishScale;
             if (RaySphereIntersect(rayOrigin, rayDir, k.Pos, 1.25f * ksScale))
@@ -899,11 +831,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         return DropFood(hitX, (RandFloat() - 0.5f) * 1.1f, 8);
     }
 
-    bool DropFood(float? centerX, float? centerZ, int count)
+    bool DropFood(float? centerX, float? centerZ, int count, bool automatic = false)
     {
         if (pellets.Count >= 26 || count <= 0) return false;
         float dropX = centerX.HasValue ? Math.Clamp(centerX.Value, -3.0f, 3.0f) : (RandFloat() - 0.5f) * 4.2f;
         float dropZ = centerZ.HasValue ? Math.Clamp(centerZ.Value, -1.1f, 1.1f) : (RandFloat() - 0.5f) * 1.6f;
+        var feedingBatch = new Koi3DFeedingBatch(automatic);
 
         for (int i = 0; i < count && pellets.Count < 26; i++)
         {
@@ -915,6 +848,8 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 Pos = new Vector3(px, py, pz),
                 Vel = new Vector3((RandFloat() - 0.5f) * 0.42f, -2.4f - RandFloat() * 0.6f, (RandFloat() - 0.5f) * 0.42f),
                 SinkSpeed = 0.58f + RandFloat() * 0.34f,
+                Floating = true,
+                Batch = feedingBatch,
                 WobblePhase = RandFloat() * MathF.Tau,
                 Radius = 0.052f + RandFloat() * 0.02f,
                 ColorVariant = i % 3
@@ -967,7 +902,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         long now = Environment.TickCount64;
         if (now >= nextAutoFeedAt)
         {
-            if (pellets.Count < 3) DropFood(null, null, 7 + Random.Shared.Next(3));
+            if (pellets.Count < 3) DropFood(null, null, 7 + Random.Shared.Next(3), automatic: true);
             nextAutoFeedAt = now + Random.Shared.Next(180_000, 300_001);
         }
 
@@ -985,7 +920,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 {
                     p.Pos.Y = WaterY - 0.04f;
                     p.InWater = true;
-                    p.Vel = new Vector3(p.Vel.X * 0.35f, -1.15f, p.Vel.Z * 0.35f);
+                    p.Vel = new Vector3(p.Vel.X * 0.35f, p.Floating ? 0f : -1.15f, p.Vel.Z * 0.35f);
                     SpawnRipple(p.Pos.X, p.Pos.Z, 1.35f, 0.88f);
                     pendingRipples.Add(new PendingRipple { X = p.Pos.X, Z = p.Pos.Z, Delay = 0.16f, MaxScale = 1.02f, Opacity = 0.68f });
                     SpawnSplash(p.Pos.X, p.Pos.Z, 3);
@@ -994,13 +929,29 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
             else
             {
-                p.Vel.Y += (-p.SinkSpeed - p.Vel.Y) * MathF.Min(1f, dt * 3.8f);
-                p.Pos.Y += p.Vel.Y * dt;
-                p.Pos.X += (p.Vel.X + MathF.Sin(t * 1.6f + p.WobblePhase) * 0.11f + windBias * 0.12f) * dt;
-                p.Pos.Z += (p.Vel.Z + MathF.Cos(t * 1.4f + p.WobblePhase) * 0.09f) * dt;
-                p.Vel.X *= 0.96f;
-                p.Vel.Z *= 0.96f;
-                if (p.Pos.Y <= FloorY + 0.08f) { p.Pos.Y = FloorY + 0.08f; p.Vel.Y = 0f; }
+                if (p.Floating)
+                {
+                    float surfaceY = WaterY - 0.04f + MathF.Sin(t * 1.4f + p.WobblePhase) * 0.015f;
+                    // Buoyancy restores the surface gently, so mouth suction can still pull a crumb under.
+                    p.Pos.Y += (surfaceY - p.Pos.Y) * MathF.Min(1f, dt * 4f);
+                    p.Vel.Y = 0f;
+                }
+                else
+                {
+                    p.Vel.Y += (-p.SinkSpeed - p.Vel.Y) * MathF.Min(1f, dt * 3.8f);
+                    p.Pos.Y += p.Vel.Y * dt;
+                }
+                // Each floating crumb drifts with the current instead of merely
+                // wobbling back and forth around its landing position.
+                float driftSpeed = p.Floating ? 0.025f + (0.5f + 0.5f * MathF.Sin(p.WobblePhase * 1.7f)) * 0.015f : 0f;
+                float driftX = MathF.Cos(p.WobblePhase) * driftSpeed;
+                float driftZ = MathF.Sin(p.WobblePhase) * driftSpeed;
+                p.Pos.X += (p.Vel.X + driftX + MathF.Sin(t * 1.6f + p.WobblePhase) * 0.11f + windBias * 0.12f) * dt;
+                p.Pos.Z += (p.Vel.Z + driftZ + MathF.Cos(t * 1.4f + p.WobblePhase) * 0.09f) * dt;
+                float drag = MathF.Pow(0.96f, dt * 60f);
+                p.Vel.X *= drag;
+                p.Vel.Z *= drag;
+                if (p.Pos.Y <= FloorY + 0.52f) { p.Pos.Y = FloorY + 0.52f; p.Vel.Y = 0f; }
                 if (p.Age > 20f) pellets.RemoveAt(i);
             }
         }
@@ -1008,7 +959,8 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
     void ConsumePellet(FoodPellet pellet, Vector3 eaterPos, bool isBig)
     {
-        if (pellet.Eaten) return;
+        if (pellet.Eaten || (!isBig && pellet.Batch?.CanSmallFishEat(bigKois.Count == 1, pellet.Age) == false)) return;
+        if (isBig) pellet.Batch?.RecordLargeFishMeal();
         pellet.Eaten = true;
         pellets.Remove(pellet);
 
@@ -1027,14 +979,14 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             SpawnRipple(pellet.Pos.X, pellet.Pos.Z, isBig ? 1.6f : 0.95f, 0.58f);
     }
 
-    FoodPellet? FindNearestFood(Vector3 pos, out float bestDist)
+    FoodPellet? FindNearestSmallFishFood(Vector3 pos, out float bestDist)
     {
         FoodPellet? best = null;
         bestDist = float.PositiveInfinity;
         for (int i = 0; i < pellets.Count; i++)
         {
             var p = pellets[i];
-            if (p.Eaten || !p.InWater) continue;
+            if (p.Eaten || !p.InWater || p.Batch?.CanSmallFishEat(bigKois.Count == 1, p.Age) == false) continue;
             float d = Vector3.Distance(pos, p.Pos);
             if (d < bestDist) { bestDist = d; best = p; }
         }
@@ -1044,10 +996,28 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     FoodPellet? SelectBigKoiFood(BigKoiState koi, out float foodDist)
     {
         FoodPellet? current = koi.FeedTarget;
-        if (current != null && (current.Eaten || !current.InWater || !pellets.Contains(current)))
+        if (current != null && (current.Eaten || !current.InWater || !pellets.Contains(current)
+            || current == koi.BlockedFeedTarget || !CanReachFood(koi, current)))
             current = koi.FeedTarget = null;
 
         float currentDist = current != null ? Vector3.Distance(koi.Pos, current.Pos) : float.PositiveInfinity;
+        if (koi.FeedCooldown > 0f || koi.State == KoiBehavior.Flee)
+        {
+            koi.FeedTarget = null;
+            foodDist = float.PositiveInfinity;
+            return null;
+        }
+        if (current != null)
+        {
+            foreach (var other in bigKois)
+            {
+                if (ReferenceEquals(other, koi) || other.FeedTarget != current
+                    || other.State == KoiBehavior.Flee || other.EscapeTimer > 0f || other.FeedCooldown > 0f) continue;
+                current = koi.FeedTarget = null;
+                currentDist = float.PositiveInfinity;
+                break;
+            }
+        }
         FoodPellet? best = null;
         float bestScore = float.PositiveInfinity;
         float bestRawDist = float.PositiveInfinity;
@@ -1055,7 +1025,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         for (int i = 0; i < pellets.Count; i++)
         {
             var p = pellets[i];
-            if (p.Eaten || !p.InWater) continue;
+            if (p.Eaten || !p.InWater || p == koi.BlockedFeedTarget || !CanReachFood(koi, p)) continue;
             Vector3 toP = p.Pos - koi.Pos;
             float d = toP.Length();
             float forwardDot = d > 0.001f ? Vector3.Dot(koi.SmoothDir, toP / d) : 1f;
@@ -1065,8 +1035,10 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             for (int bi = 0; bi < bigKois.Count; bi++)
             {
                 var other = bigKois[bi];
-                if (ReferenceEquals(other, koi) || other.FeedTarget != p) continue;
-                if (Vector3.Distance(other.Pos, p.Pos) < d) { score *= 1.65f; break; }
+                if (ReferenceEquals(other, koi) || other.FeedTarget != p
+                    || other.State == KoiBehavior.Flee || other.EscapeTimer > 0f) continue;
+                score = float.PositiveInfinity;
+                break;
             }
             if (score < bestScore)
             {
@@ -1086,9 +1058,40 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
         }
 
+        if (koi.FeedTarget != best)
+        {
+            koi.FeedStallTimer = 0f;
+            koi.BestMouthDistance = float.PositiveInfinity;
+        }
         koi.FeedTarget = best;
         foodDist = bestRawDist;
         return best;
+    }
+
+    Vector3 FoodApproachDirection(BigKoiState koi, FoodPellet food)
+    {
+        Vector3 delta = food.Pos - koi.Pos;
+        Vector3 horizontal = SafeNormalize(new Vector3(delta.X, 0f, delta.Z),
+            SafeNormalize(new Vector3(koi.SmoothDir.X, 0f, koi.SmoothDir.Z), Vector3.UnitX));
+        // Floating crumbs are approached nose-up from below the water surface.
+        float pitch = Math.Clamp(MathF.Atan2(delta.Y, MathF.Sqrt(delta.X * delta.X + delta.Z * delta.Z)),
+            food.Floating ? 0.08f : -MathF.Asin(0.28f), MathF.Asin(0.28f));
+        return horizontal * MathF.Cos(pitch) + Vector3.UnitY * MathF.Sin(pitch);
+    }
+
+    bool CanReachFood(BigKoiState koi, FoodPellet food)
+    {
+        float scale = koi.Scale > 0.01f ? koi.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
+        Vector3 approach = FoodApproachDirection(koi, food);
+        Vector3 center = food.Pos - approach * (1.04f * scale);
+        Vector3 velocity = Vector3.Zero;
+        ClampPositionToTank(ref center, ref velocity, approach, koi.BodyLen * 0.5f * scale,
+            koi.TailLen * scale, 0.38f * scale);
+        // Only pursue crumbs the mouth can reach without pushing the body through glass or scenery.
+        float reach = 0.42f * MathF.Max(0.80f, scale) + food.Radius;
+        return Vector3.Distance(center + approach * (1.04f * scale), food.Pos) < reach
+            && !IsInsideAnyRock(center, koi.BodyLen * 0.5f * scale * MathF.Abs(approach.X) + 0.10f,
+                0.34f * scale, koi.BodyLen * 0.5f * scale * MathF.Abs(approach.Z) + 0.10f);
     }
 
     void StartleBigKoi(BigKoiState koi, Vector3 cursorWorld)
@@ -1191,9 +1194,11 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
     void UpdateBigKoi(float dt, float t, bool pointerInside, float ndcX, float ndcY)
     {
+        RefreshHungrySelection();
         imitationCooldown = MathF.Max(0f, imitationCooldown - dt);
         for (int i = 0; i < bigKois.Count; i++)
         {
+            if (i == HungryFishIndex && hungryFishAway) continue;
             var koi = bigKois[i];
             if (koi.TargetScale > 0.01f && MathF.Abs(koi.Scale - koi.TargetScale) > 0.002f)
                 koi.Scale += (koi.TargetScale - koi.Scale) * MathF.Min(1f, dt * 3.4f);
@@ -1212,10 +1217,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         {
             for (int i = 0; i < count; i++)
             {
+                if (i == HungryFishIndex && hungryFishAway) continue;
                 var a = bigKois[i];
                 float sA = a.Scale > 0.01f ? a.Scale : 0.5f;
                 for (int j = i + 1; j < count; j++)
                 {
+                    if (j == HungryFishIndex && hungryFishAway) continue;
                     var b = bigKois[j];
                     float sB = b.Scale > 0.01f ? b.Scale : 0.5f;
                     Vector3 delta = a.Pos - b.Pos;
@@ -1233,27 +1240,64 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                     a.Pos += normal * push;
                     b.Pos -= normal * push;
 
-                    // Cancel inward closing velocity and add gentle right-hand lateral glide so they pass smoothly.
+                    // Remove closing velocity without injecting a tangential impulse every frame.
+                    // Repeated opposite lateral impulses make a pair orbit its common center.
                     Vector3 relVel = a.Vel - b.Vel;
                     float closing = Vector3.Dot(relVel, normal);
                     if (closing < 0f)
                     {
                         Vector3 impulse = normal * (-closing * 0.65f);
-                        Vector3 lateral = SafeNormalize(new Vector3(-normal.Z, 0.12f, normal.X), Vector3.UnitZ) * 0.28f;
-                        a.Vel += impulse + lateral;
-                        b.Vel -= impulse + lateral;
+                        a.Vel += impulse;
+                        b.Vel -= impulse;
                     }
 
-                    EnforceTankRebound(ref a.Pos, ref a.Vel, a.Dir, ref a.FleeTarget, ref a.WanderTarget, a.BodyLen * 0.5f * sA, a.TailLen * sA, 0.38f * sA, isBig: true);
-                    EnforceTankRebound(ref b.Pos, ref b.Vel, b.Dir, ref b.FleeTarget, ref b.WanderTarget, b.BodyLen * 0.5f * sB, b.TailLen * sB, 0.38f * sB, isBig: true);
+                    EnforceTankRebound(ref a.Pos, ref a.Vel, a.SmoothDir, ref a.FleeTarget, ref a.WanderTarget, a.BodyLen * 0.5f * sA, a.TailLen * sA, 0.38f * sA, isBig: true);
+                    EnforceTankRebound(ref b.Pos, ref b.Vel, b.SmoothDir, ref b.FleeTarget, ref b.WanderTarget, b.BodyLen * 0.5f * sB, b.TailLen * sB, 0.38f * sB, isBig: true);
                 }
             }
+        }
+        // Pair separation can push a fish upward after its individual update.
+        foreach (var koi in bigKois)
+        {
+            if (hungryFishAway && ReferenceEquals(koi, bigKois[HungryFishIndex])) continue;
+            float scale = koi.Scale > 0.01f ? koi.Scale : 0.5f;
+            ClampPositionToTank(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * scale,
+                koi.TailLen * scale, 0.38f * scale);
         }
     }
 
     void UpdateSingleBigKoi(BigKoiState koi, int koiIndex, float dt, float t, bool pointerInside, float ndcX, float ndcY)
     {
         float koiScale = koi.Scale > 0.01f ? koi.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
+        if (koiIndex == HungryFishIndex && breachApproachActive && breachExitIntent == Koi3DExitIntent.FollowCursor)
+        {
+            koi.BreachRecoveryTimer = koi.FleeEnergy = 0f;
+            if (koi.State == KoiBehavior.Flee) koi.State = KoiBehavior.Cruise;
+        }
+        ClampPositionToTank(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale,
+            koi.TailLen * koiScale, 0.38f * koiScale);
+        koi.FeedCooldown = MathF.Max(0f, koi.FeedCooldown - dt);
+        koi.BreachRecoveryTimer = MathF.Max(0f, koi.BreachRecoveryTimer - dt);
+        koi.EscapeTimer = breachApproachActive ? 0f : MathF.Max(0f, koi.EscapeTimer - dt);
+        if (Vector3.DistanceSquared(koi.Pos, koi.ProgressAnchor) > 0.22f * 0.22f)
+        {
+            koi.ProgressAnchor = koi.Pos;
+            koi.NoProgressTimer = 0f;
+        }
+        else koi.NoProgressTimer += dt;
+        if (koi.NoProgressTimer > 3.5f && (koi.State != KoiBehavior.Cruise || koi.EdgePauseTimer <= 0f)
+            && !breachApproachActive)
+        {
+            // Escape a glass/scenery/colony deadlock instead of repeatedly pressing against it.
+            koi.EscapeDirection = SafeNormalize(new Vector3(-koi.Pos.X * 0.65f, -koi.Pos.Y * 0.8f,
+                -0.8f - koi.Pos.Z), Vector3.UnitX);
+            koi.EscapeTimer = 1.5f;
+            koi.NoProgressTimer = 0f;
+            koi.BlockedFeedTarget = koi.FeedTarget;
+            koi.FeedTarget = null;
+            koi.WanderTarget = new Vector3(0f, 0f, -0.8f);
+            koi.WanderTimer = 2.5f;
+        }
         Vector3 cursorWorld = Vector3.Zero;
         if (pointerInside)
         {
@@ -1275,19 +1319,31 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
         }
 
-        FoodPellet? nearestFood = SelectBigKoiFood(koi, out float foodDist);
+        FoodPellet? nearestFood = koi.EscapeTimer > 0f || koi.BreachRecoveryTimer > 0f
+            || (koiIndex == HungryFishIndex && breachApproachActive) ? null : SelectBigKoiFood(koi, out _);
         if (koi.State != KoiBehavior.Flee)
         {
-            if (nearestFood != null) koi.State = KoiBehavior.Feed;
+            if (nearestFood != null)
+            {
+                koi.State = KoiBehavior.Feed;
+                koi.EdgePauseTimer = 0f;
+            }
             else if (koi.State == KoiBehavior.Feed) koi.State = KoiBehavior.Cruise;
         }
 
         float targetSpeed = 1.12f, steerResp = 2.2f;
         bool pausingAtGlass = false;
+        Vector3? feedingHeading = null;
         Vector3 desired;
         koi.MouthOpen = 0f;
 
-        if (koi.State == KoiBehavior.Flee)
+        if (koi.BreachRecoveryTimer > 0f)
+        {
+            desired = SafeNormalize(new Vector3(MathF.Cos(koi.Yaw) * 0.65f, -0.70f, -0.15f), -Vector3.UnitY);
+            targetSpeed = 1.65f;
+            steerResp = 4.2f;
+        }
+        else if (koi.State == KoiBehavior.Flee)
         {
             koi.FleeBurstTimer -= dt;
             if (Vector3.Distance(koi.Pos, koi.FleeTarget) < 1.2f || koi.FleeBurstTimer <= 0f)
@@ -1315,42 +1371,56 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         }
         else if (koi.State == KoiBehavior.Feed && nearestFood != null)
         {
-            Vector3 toFood = nearestFood.Pos - koi.Pos;
-            Vector3 toFoodDir = toFood.LengthSquared() > 0.0001f ? Vector3.Normalize(toFood) : koi.SmoothDir;
-            float align = Vector3.Dot(koi.SmoothDir, toFoodDir);
+            Vector3 approach = FoodApproachDirection(koi, nearestFood);
+            feedingHeading = approach;
+            float align = Vector3.Dot(koi.SmoothDir, approach);
+            // Aim the mouth at the crumb, rather than driving the body center through it.
+            // Brake while turning and on arrival; a minimum forward speed creates a perpetual orbit.
+            Vector3 centerTarget = nearestFood.Pos - approach * (1.04f * koiScale);
+            Vector3 unusedVelocity = Vector3.Zero;
+            ClampPositionToTank(ref centerTarget, ref unusedVelocity, approach, koi.BodyLen * 0.5f * koiScale,
+                koi.TailLen * koiScale, 0.38f * koiScale);
+            desired = centerTarget - koi.Pos;
+            targetSpeed = MathF.Min(2.55f, desired.Length() * 2.2f);
+            targetSpeed *= Math.Clamp((align + 0.15f) / 0.95f, 0.08f, 1f);
+            steerResp = 5.5f;
+            pausingAtGlass = true;
 
             if (koi.GulpTimer > 0.14f)
             {
                 // Brief forward glide right after swallowing so switching to the next pellet never twitches.
+                feedingHeading = null;
                 desired = koi.SmoothDir;
-                targetSpeed = 1.65f;
+                targetSpeed = 0.65f;
                 steerResp = 2.4f;
             }
-            else if (align < 0.15f)
-            {
-                // Target is behind/beside the koi: carve a smooth forward turning arc instead of reversing velocity through zero.
-                Vector3 arc = koi.SmoothDir * 0.65f + toFoodDir * 0.85f;
-                desired = arc.LengthSquared() > 0.0001f ? arc : toFoodDir;
-                targetSpeed = 1.85f;
-                steerResp = 2.9f;
-            }
-            else
-            {
-                desired = toFoodDir;
-                targetSpeed = foodDist < 2.0f ? 2.95f : 2.55f;
-                steerResp = 3.3f;
-            }
 
-            Vector3 mouthPos = koi.Pos + koi.SmoothDir * (0.98f * koiScale);
+            Vector3 mouthPos = koi.Pos + koi.SmoothDir * (1.04f * koiScale);
             float mouthDist = Vector3.Distance(mouthPos, nearestFood.Pos);
-            if (mouthDist < 1.25f)
-                koi.MouthOpen = Math.Clamp((1.25f - mouthDist) / 0.6f, 0f, 1f);
-            float biteReach = 0.78f * MathF.Max(0.85f, koiScale);
-            if (mouthDist < biteReach || foodDist < 1.18f)
+            if (mouthDist < 1.45f)
+                koi.MouthOpen = Math.Clamp((1.45f - mouthDist) / 0.80f, 0f, 1f);
+
+            // Pull food into the lips only after the visible mouth is close and facing it.
+            float suctionRadius = 0.54f * MathF.Max(0.80f, koiScale);
+            bool inFrontOfMouth = Vector3.Dot(koi.SmoothDir, SafeNormalize(nearestFood.Pos - koi.Pos, koi.SmoothDir)) > 0.25f;
+            if (mouthDist < suctionRadius && inFrontOfMouth)
+            {
+                float pull = MathF.Min(1f, dt * 15.0f);
+                nearestFood.Pos = Vector3.Lerp(nearestFood.Pos, mouthPos, pull);
+                nearestFood.Vel = Vector3.Zero;
+                mouthDist = Vector3.Distance(mouthPos, nearestFood.Pos);
+            }
+            if (mouthDist < 0.24f * MathF.Max(0.80f, koiScale) + nearestFood.Radius)
             {
                 ConsumePellet(nearestFood, mouthPos, isBig: true);
                 koi.FeedTarget = null;
                 koi.GulpTimer = 0.30f;
+                koi.FeedCooldown = 2f;
+                koi.WanderTarget = koi.Pos + koi.SmoothDir * 3f;
+                Vector3 coastVelocity = Vector3.Zero;
+                ClampPositionToTank(ref koi.WanderTarget, ref coastVelocity, koi.SmoothDir,
+                    koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale);
+                koi.WanderTimer = 2f;
                 for (int b = 0; b < 2; b++)
                 {
                     SpawnBubble(
@@ -1360,8 +1430,29 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                         0.015f + RandFloat() * 0.014f, 0.48f, 1.35f);
                 }
             }
+            else
+            {
+                if (mouthDist < koi.BestMouthDistance - 0.06f)
+                {
+                    koi.BestMouthDistance = mouthDist;
+                    koi.FeedStallTimer = 0f;
+                }
+                else koi.FeedStallTimer += dt;
+                if (koi.FeedStallTimer > 3f)
+                {
+                    // A sibling or scenery can block an otherwise valid approach. Resume swimming.
+                    koi.BlockedFeedTarget = nearestFood;
+                    koi.FeedTarget = null;
+                    koi.State = KoiBehavior.Cruise;
+                    feedingHeading = null;
+                    koi.WanderTarget = PickRandomTankPoint(0.85f, 0.45f, 0.65f);
+                    koi.WanderTimer = 2f;
+                    desired = koi.WanderTarget - koi.Pos;
+                    targetSpeed = 1.12f;
+                }
+            }
         }
-        else if (ReferenceEquals(koi, curiousKoi))
+        else if (ReferenceEquals(koi, curiousKoi) && !(koiIndex == HungryFishIndex && breachApproachActive))
         {
             desired = curiosityTarget - koi.Pos;
             float distance = desired.Length();
@@ -1384,49 +1475,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 }
             }
         }
-        else if (koiIndex == 0 && breachApproachActive && !hungryFishAway)
+        else if (koiIndex == HungryFishIndex && breachApproachActive && !hungryFishAway)
         {
-            long approachVersion;
-            lock (inputLock)
-            {
-                if (!breachApproachActive || hungryFishAway) return;
-                approachVersion = breachApproachVersion;
-            }
-            breachApproachElapsed += dt;
-            koi.EdgePauseTimer = 0f;
-            GetSafeTankBounds(koi.Pos.Z, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale,
-                out float maxX, out _, out float maxY, out _, out _);
-            float forwardSign = MathF.Abs(koi.SmoothDir.X) > 0.15f ? MathF.Sign(koi.SmoothDir.X) : (koi.Pos.X >= 0f ? -1f : 1f);
-            if ((forwardSign > 0f && koi.Pos.X > maxX * 0.55f) || (forwardSign < 0f && koi.Pos.X < -maxX * 0.55f))
-                forwardSign = -forwardSign;
-            Vector3 breachTarget = new(
-                Math.Clamp(koi.Pos.X + forwardSign * 1.45f, -maxX * 0.72f, maxX * 0.72f),
-                maxY + 0.75f,
-                0.08f);
-            desired = breachTarget - koi.Pos;
-            targetSpeed = 2.35f;
-            steerResp = 4.4f;
-            koi.SwimEffort = MathF.Max(koi.SwimEffort, 1.65f);
-
-            if (koi.Pos.Y >= maxY - 0.18f || breachApproachElapsed >= 1.75f)
-            {
-                Vector4 clip = Vector4.Transform(new Vector4(koi.Pos, 1f), viewProj);
-                float normX = clip.W > 0.01f ? Math.Clamp((clip.X / clip.W) * 0.5f + 0.5f, 0.18f, 0.82f) : 0.5f;
-                float dirX = forwardSign;
-                for (int b = 0; b < 6; b++)
-                    SpawnBubble(koi.Pos.X + (RandFloat() - 0.5f) * 0.55f, maxY - RandFloat() * 0.25f, koi.Pos.Z, 0.017f + RandFloat() * 0.015f, 0.55f, 1.45f);
-                lock (inputLock)
-                {
-                    // Ignore a frame whose approach was canceled or replaced by the UI.
-                    if (!breachApproachActive || approachVersion != breachApproachVersion) return;
-                    breachLaunchNormX = normX;
-                    breachLaunchDirX = dirX;
-                    breachLaunchReady = true;
-                    breachApproachActive = false;
-                    hungryFishAway = true;
-                }
-                return;
-            }
+            if (UpdateBreachApproach(koi, koiScale, dt, out desired, out targetSpeed, out Vector3 exitHeading)) return;
+            feedingHeading = exitHeading;
+            steerResp = 6f;
+            pausingAtGlass = true;
         }
         else
         {
@@ -1468,20 +1522,23 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 float bestParentDist = float.PositiveInfinity;
                 for (int pi = 0; pi < bigKois.Count; pi++)
                 {
-                    if (pi == koiIndex) continue;
+                    if (pi == koiIndex || (pi == HungryFishIndex && hungryFishAway)) continue;
                     var cand = bigKois[pi];
                     float cScale = cand.Scale > 0.01f ? cand.Scale : 0.5f;
                     if (cScale < koiScale + 0.14f) continue;
                     float pd = Vector3.Distance(koi.Pos, cand.Pos);
                     if (pd < bestParentDist) { bestParentDist = pd; parent = cand; }
                 }
-                if (parent != null && bestParentDist < 4.5f)
+                if (parent != null && parent.State == KoiBehavior.Cruise && bestParentDist < 4.5f
+                    && bestParentDist > (koiScale + parent.Scale) * 1.6f)
                 {
                     float pScale = parent.Scale > 0.01f ? parent.Scale : 0.95f;
-                    Vector3 followSpot = parent.Pos - parent.SmoothDir * (pScale * 1.45f);
+                    // Keep the follow point outside the parent's collision radius.
+                    float followDistance = (pScale + koiScale) * 1.28f + 0.5f;
+                    Vector3 followSpot = parent.Pos - parent.SmoothDir * followDistance;
                     Vector3 toFollow = followSpot - koi.Pos;
                     if (toFollow.LengthSquared() > 0.16f)
-                        desired += Vector3.Normalize(toFollow) * 1.45f + parent.SmoothDir * 0.45f;
+                        desired += Vector3.Normalize(toFollow) * 0.45f + parent.SmoothDir * 0.20f;
                 }
             }
                 float glidePulse = 0.5f + 0.5f * MathF.Sin(t * 0.92f + MathF.Sin(t * 0.37f) * 1.4f);
@@ -1525,28 +1582,35 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
         }
 
+        if (koi.EscapeTimer > 0f)
+        {
+            desired = koi.EscapeDirection;
+            feedingHeading = null;
+            pausingAtGlass = false;
+            targetSpeed = 1.35f;
+            steerResp = 5f;
+        }
         if (desired.LengthSquared() > 0.0001f)
             desired = Vector3.Normalize(desired) * targetSpeed;
         for (int j = 0; j < bigKois.Count; j++)
         {
+            if (j == HungryFishIndex && hungryFishAway) continue;
             if (j == koiIndex) continue;
             var sib = bigKois[j];
             float sibScale = sib.Scale > 0.01f ? sib.Scale : 0.5f;
             Vector3 diff = koi.Pos - sib.Pos;
             float d = diff.Length();
-            float avoidDist = (koiScale + sibScale) * 2.05f;
+            float avoidDist = (koiScale + sibScale) * 1.45f + 0.12f;
             if (d < avoidDist && d > 0.005f)
             {
                 Vector3 n = diff / d;
                 float closeness = 1f - d / avoidDist;
                 float closingSpeed = MathF.Max(0f, -Vector3.Dot(koi.Vel - sib.Vel, n));
-                // Strong radial separation + consistent right-hand lateral pass + slight vertical offset
+                // Radial separation must not continuously spin the whole group around its center.
                 // Never pin a sibling nose-first against the front glass (+Z).
                 if (koi.Pos.Z > 0.65f && n.Z > 0f) n = SafeNormalize(new Vector3(n.X, n.Y, -0.35f), -Vector3.UnitZ);
-                Vector3 side = SafeNormalize(new Vector3(-n.Z, 0f, n.X), Vector3.UnitZ);
                 float vertNudge = (koiIndex < j ? 0.24f : -0.24f) * closeness;
-                desired += n * (closeness * (4.6f + closingSpeed * 2.0f))
-                         + side * (closeness * (2.4f + closingSpeed * 1.5f))
+                desired += n * (closeness * (1.6f + closingSpeed * 0.6f))
                          + new Vector3(0f, vertNudge, 0f);
             }
             else if (koi.State == KoiBehavior.Cruise && sib.State == KoiBehavior.Cruise && koi.Gender != sib.Gender
@@ -1568,7 +1632,11 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
         }
         desired += ComputeSoftWallSteer(koi.Pos, 0.55f, 0.32f, 0.55f, koi.State == KoiBehavior.Flee ? 4.4f : 1.85f);
+        desired += ComputeRockAvoidSteer(koi.Pos, koi.Vel, 0.24f * koiScale, 0.18f * koiScale, 0.22f * koiScale, koi.State == KoiBehavior.Flee ? 3.8f : 1.95f);
         desired.X += windBias * 0.18f;
+        ApplySideGlassSteer(koi, koiIndex, koiScale, dt, ref desired, ref feedingHeading);
+        if (koi.EscapeTimer > 0f)
+            desired = desired * 0.25f + koi.EscapeDirection * 3f;
 
         koi.Vel = Vector3.Lerp(koi.Vel, desired, MathF.Min(1f, steerResp * dt));
         float speed = koi.Vel.Length();
@@ -1578,8 +1646,16 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
         koi.Pos += koi.Vel * dt;
         if (koi.Vel.LengthSquared() > 0.0025f) koi.Dir = Vector3.Normalize(koi.Vel);
-        bool hitEdge = EnforceTankRebound(ref koi.Pos, ref koi.Vel, koi.SmoothDir, ref koi.FleeTarget, ref koi.WanderTarget, koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale, isBig: true, out Vector3 edgeNormal);
-        if (hitEdge && koi.State == KoiBehavior.Cruise && koi.EdgeCooldown <= 0f)
+        Vector3 edgeNormal = Vector3.Zero;
+        bool hitEdge = false;
+        if (koiIndex == HungryFishIndex && breachApproachActive)
+            ClampPositionToTank(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale);
+        else
+            hitEdge = EnforceTankRebound(ref koi.Pos, ref koi.Vel, koi.SmoothDir, ref koi.FleeTarget, ref koi.WanderTarget, koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale, isBig: true, out edgeNormal);
+        if (EnforceRockCollision(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale, 0.34f * koiScale, ref koi.WanderTarget, isBig: true))
+            ClampPositionToTank(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale, koi.TailLen * koiScale, 0.38f * koiScale);
+        if (hitEdge && edgeNormal.X != 0f) LeaveSideGlass(koi, edgeNormal);
+        if (hitEdge && edgeNormal.X == 0f && koi.State == KoiBehavior.Cruise && koi.EdgeCooldown <= 0f)
         {
             koi.EdgeCooldown = 2.2f;
             // Pick an inviting interior target away from the contacted border (and deeper in Z if front glass was hit)
@@ -1613,7 +1689,9 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 }
             }
         }
-        if (koi.Vel.LengthSquared() > 0.0025f) koi.Dir = Vector3.Normalize(koi.Vel);
+        if (koi.EscapeTimer > 0f) koi.Dir = koi.EscapeDirection;
+        else if (feedingHeading.HasValue && (!hitEdge || (koiIndex == HungryFishIndex && breachApproachActive))) koi.Dir = feedingHeading.Value;
+        else if (koi.Vel.LengthSquared() > 0.0025f) koi.Dir = Vector3.Normalize(koi.Vel);
 
         // Steer Yaw/Pitch with an angular-velocity cap so wall rebounds or reversals never snap/twitch through zero.
         float targetYaw = MathF.Atan2(-koi.Dir.Z, koi.Dir.X);
@@ -1626,7 +1704,8 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         while (yaw > MathF.PI) yaw -= MathF.Tau;
         while (yaw < -MathF.PI) yaw += MathF.Tau;
 
-        float targetPitch = MathF.Asin(Math.Clamp(koi.Dir.Y, -0.28f, 0.28f));
+        float pitchLimit = koi.BreachRecoveryTimer > 0f ? 0.48f : 0.28f;
+        float targetPitch = MathF.Asin(Math.Clamp(koi.Dir.Y, -pitchLimit, pitchLimit));
         float maxPitchStep = (koi.State == KoiBehavior.Flee ? 1.8f : 0.95f) * dt;
         float pitchStep = Math.Clamp((targetPitch - koi.Pitch) * MathF.Min(1f, dt * 3.0f), -maxPitchStep, maxPitchStep);
         float pitch = koi.Pitch + pitchStep;
@@ -1641,6 +1720,36 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         koi.Roll += (targetRoll - koi.Roll) * MathF.Min(1f, dt * 4.5f);
         koi.Yaw = yaw;
         koi.Pitch = pitch;
+        // Turning changes the body's vertical extent. Recheck after the new pose,
+        // not only before it, so a raised head cannot cross the water surface.
+        ClampPositionToTank(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * koiScale,
+            koi.TailLen * koiScale, 0.38f * koiScale);
+
+        if (koi.EscapeTimer > 0f || Vector3.DistanceSquared(koi.Pos, koi.OrbitAnchor) > 36f)
+        {
+            koi.OrbitAnchor = koi.Pos;
+            koi.OrbitTurn = 0f;
+        }
+        else if (!breachApproachActive)
+        {
+            koi.OrbitTurn += yawStep;
+            if (MathF.Abs(koi.OrbitTurn) > MathF.PI)
+            {
+                // Break a small-area orbit before another lap with a short opposite turn
+                // and a feeding pause, rather than continuing the same circular turn.
+                float escapeYaw = yaw - MathF.Sign(koi.OrbitTurn) * 2.0f;
+                koi.EscapeDirection = SafeNormalize(new Vector3(MathF.Cos(escapeYaw),
+                    -koi.Pos.Y * 0.2f, -MathF.Sin(escapeYaw)), Vector3.UnitX);
+                koi.EscapeTimer = 2f;
+                koi.FeedCooldown = 3f;
+                koi.FeedTarget = null;
+                koi.WanderTarget = new Vector3(0f, 0f, -0.8f);
+                koi.WanderTimer = 3f;
+                koi.OrbitAnchor = koi.Pos;
+                koi.OrbitTurn = 0f;
+            }
+        }
+
 
         float curSpeed = koi.Vel.Length();
         float glideWave = 0.5f + 0.5f * MathF.Sin(t * 0.92f + MathF.Sin(t * 0.37f) * 1.4f);
@@ -1705,7 +1814,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         for (int i = 0; i < count; i++)
         {
             var f = smallFish[i];
-            FoodPellet? nearestFood = FindNearestFood(f.Pos, out float foodDist);
+            FoodPellet? nearestFood = FindNearestSmallFishFood(f.Pos, out float foodDist);
 
             Vector3 sep = Vector3.Zero, ali = Vector3.Zero, coh = Vector3.Zero;
             int neighbors = 0;
@@ -1738,6 +1847,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             bool anyBigFlee = false;
             for (int bi = 0; bi < bigKois.Count; bi++)
             {
+                if (bi == HungryFishIndex && hungryFishAway) continue;
                 var bk = bigKois[bi];
                 Vector3 fromBig = f.Pos - bk.Pos;
                 float dB = fromBig.Length();
@@ -1767,7 +1877,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 accel.Z += MathF.Sin(t * 0.7f + i * 3.3f) * 0.38f;
             }
 
-            if (nearestFood != null || bigKois.Count != 1 || bigKois[0].State != KoiBehavior.Cruise)
+            if (nearestFood != null || hungryFishAway || bigKois.Count != 1 || bigKois[0].State != KoiBehavior.Cruise)
                 f.ImitationDelay = f.ImitationTime = 0f;
             if (f.ImitationDelay > 0f)
             {
@@ -1781,6 +1891,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             }
 
             accel += ComputeSoftWallSteer(f.Pos, 0.45f, 0.28f, 0.55f, 3.8f);
+            accel += ComputeRockAvoidSteer(f.Pos, f.Vel, 0.12f * f.Scale, 0.10f * f.Scale, 0.12f * f.Scale, 2.65f);
             f.Vel += accel * (dt * 1.65f);
             float spd = f.Vel.Length();
             float maxSpd = nearestFood != null ? f.MaxSpeed * 1.45f : (anyBigFlee && distBig < avoidR ? f.MaxSpeed * 1.65f : f.MaxSpeed);
@@ -1791,6 +1902,8 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             if (spd > 0.02f) f.Dir = Vector3.Normalize(f.Vel);
             Vector3 dummy1 = Vector3.Zero, dummy2 = Vector3.Zero;
             EnforceTankRebound(ref f.Pos, ref f.Vel, f.Dir, ref dummy1, ref dummy2, 0.24f, 0.22f, 0.14f, isBig: false);
+            if (EnforceRockCollision(ref f.Pos, ref f.Vel, f.Dir, 0.24f * f.Scale, 0.15f * f.Scale, ref dummy2, isBig: false))
+                ClampPositionToTank(ref f.Pos, ref f.Vel, f.Dir, 0.24f * f.Scale, 0.22f * f.Scale, 0.14f * f.Scale);
 
             float curSpd = f.Vel.Length();
             if (curSpd > 0.04f)
@@ -1801,6 +1914,8 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                     nextDir = SafeNormalize(nextDir + new Vector3(-f.SmoothDir.Z, 0f, f.SmoothDir.X) * 0.35f, nextDir);
                 f.SmoothDir = SafeNormalize(Vector3.Lerp(f.SmoothDir, nextDir, MathF.Min(1f, dt * 4.8f)), f.Dir);
             }
+            ClampPositionToTank(ref f.Pos, ref f.Vel, f.SmoothDir,
+                0.24f * f.Scale, 0.22f * f.Scale, 0.14f * f.Scale);
             f.WagPhase += (7.2f + curSpd * 4.5f) * dt;
         }
     }
@@ -1995,7 +2110,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             Vector3 rootPos = new(blade.World.M41 * plantXScale, blade.World.M42 + blade.Height * 0.45f, blade.World.M43);
             for (int ki = 0; ki < bigKois.Count; ki++)
             {
-                if (ki == 0 && hungryFishAway) continue;
+                if (ki == HungryFishIndex && hungryFishAway) continue;
                 var k = bigKois[ki];
                 float d2 = Vector3.DistanceSquared(k.Pos, rootPos);
                 if (d2 < 3.4f)
@@ -2007,13 +2122,17 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             blade.WakeBend += (Math.Clamp(wakePush, -0.38f, 0.38f) - blade.WakeBend) * MathF.Min(1f, dt * 4.5f);
             var pos = blade.Mesh.Positions;
             var orig = blade.OrigPositions;
+            var uvs = blade.Mesh.Uvs;
+            float wakeFactor = blade.IsBroadLeaf ? 0.45f : 1.0f;
             for (int i = 0; i < pos.Length; i++)
             {
-                float frac = orig[i].Y / blade.Height;
-                float bend = MathF.Sin(t * 1.18f + blade.Phase + frac * 2.1f) * blade.SwayAmp * frac * frac
-                           + MathF.Sin(t * 2.05f + blade.Phase * 1.3f + frac * 3.5f) * blade.SwayAmp * 0.26f * frac
-                           + (windBias * 0.16f + blade.WakeBend) * frac * frac;
-                pos[i] = new Vector3(orig[i].X + bend, orig[i].Y, orig[i].Z + bend * 0.38f);
+                float frac = Math.Clamp(1f - uvs[i].Y, 0f, 1f);
+                float f2 = frac * frac;
+                float bend = MathF.Sin(t * 1.08f + blade.Phase - frac * 2.4f) * blade.SwayAmp * f2
+                           + MathF.Sin(t * 1.92f + blade.Phase * 1.35f - frac * 3.8f) * blade.SwayAmp * 0.24f * frac
+                           + (windBias * 0.16f + blade.WakeBend * wakeFactor) * f2;
+                float droopY = -MathF.Abs(bend) * 0.14f * frac;
+                pos[i] = new Vector3(orig[i].X + bend, orig[i].Y + droopY, orig[i].Z + bend * 0.34f);
             }
         }
     }
@@ -2101,8 +2220,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
         maxX = MathF.Max(1.0f, MathF.Min(SwimHalfW, visHalfW - 0.10f) - padX);
         maxY = MathF.Min(SwimMaxY - padY * 0.25f, screenCenterY + visHalfH - 0.12f - padY);
+        // The camera's visible area extends above the water. Visibility is not a
+        // swimming boundary: keep the body, including pose/breathing clearance, submerged.
+        float surfacePad = MathF.Max(padY, sideRadius * 1.12f + MathF.Abs(dir.Y) * halfBody * 0.25f) + 0.025f;
+        maxY = MathF.Min(maxY, WaterY - surfacePad);
         minY = MathF.Max(SwimMinY + padY * 0.25f, screenCenterY - visHalfH + 0.12f + padY);
-        if (minY > maxY) minY = maxY = screenCenterY;
+        if (minY > maxY) minY = maxY;
 
         minZ = MathF.Min(-0.50f, -SwimHalfD + padZ * 0.65f);
         maxZ = MathF.Max(0.55f, 2.05f - padZ * 0.72f);
@@ -2110,21 +2233,161 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
     Vector3 PickRandomTankPoint(float marginX, float marginY, float marginZ)
     {
-        float z = -SwimHalfD + marginZ + RandFloat() * MathF.Max(1.0f, (2.05f + SwimHalfD) - marginZ * 2f);
-        float camDist = MathF.Max(5.2f, baseCamPos.Z - z);
-        float visHalfH = camDist * 0.28675f;
-        float visHalfW = visHalfH * EffectiveAspect;
-        float screenCenterY = -0.06f + (z / baseCamPos.Z) * (baseCamPos.Y + 0.06f);
+        Vector3 candidate = Vector3.Zero;
+        for (int attempt = 0; attempt < 8; attempt++)
+        {
+            float z = -SwimHalfD + marginZ + RandFloat() * MathF.Max(1.0f, (2.05f + SwimHalfD) - marginZ * 2f);
+            float camDist = MathF.Max(5.2f, baseCamPos.Z - z);
+            float visHalfH = camDist * 0.28675f;
+            float visHalfW = visHalfH * EffectiveAspect;
+            float screenCenterY = -0.06f + (z / baseCamPos.Z) * (baseCamPos.Y + 0.06f);
 
-        float usableHalfW = MathF.Max(1.4f, MathF.Min(SwimHalfW, visHalfW - 0.16f) - marginX);
-        float topY = MathF.Min(SwimMaxY - marginY, screenCenterY + visHalfH - 0.18f - marginY);
-        float botY = MathF.Max(SwimMinY + marginY, screenCenterY - visHalfH + 0.18f + marginY);
-        if (botY > topY) botY = topY = screenCenterY;
+            float usableHalfW = MathF.Max(1.4f, MathF.Min(SwimHalfW, visHalfW - 0.16f) - marginX);
+            float topY = MathF.Min(SwimMaxY - marginY, screenCenterY + visHalfH - 0.18f - marginY);
+            topY = MathF.Min(topY, WaterY - marginY - 0.08f);
+            float botY = MathF.Max(SwimMinY + marginY, screenCenterY - visHalfH + 0.18f + marginY);
+            if (botY > topY) botY = topY = screenCenterY;
 
-        return new Vector3(
-            (RandFloat() - 0.5f) * usableHalfW * 2f,
-            botY + RandFloat() * (topY - botY),
-            z);
+            candidate = new Vector3(
+                (RandFloat() - 0.5f) * usableHalfW * 2f,
+                botY + RandFloat() * (topY - botY),
+                z);
+            if (!IsInsideAnyRock(candidate, 0.28f, 0.22f, 0.26f))
+                return candidate;
+        }
+        return candidate;
+    }
+
+    float GetSceneryXScale() => Math.Clamp(EffectiveAspect / (16f / 9f), 0.76f, 1.34f);
+
+    bool IsInsideAnyRock(Vector3 pos, float padX, float padY, float padZ)
+    {
+        float xScale = GetSceneryXScale();
+        for (int i = 0; i < rockColliders.Count; i++)
+        {
+            var r = rockColliders[i];
+            float dx = (pos.X - r.BaseX * xScale) / (r.Rx + padX);
+            float dy = (pos.Y - r.Y) / (r.Ry + padY);
+            float dz = (pos.Z - r.Z) / (r.Rz + padZ);
+            if (dx * dx + dy * dy + dz * dz < 1.0f)
+                return true;
+        }
+        return false;
+    }
+
+    Vector3 ComputeRockAvoidSteer(Vector3 pos, Vector3 vel, float padX, float padY, float padZ, float strength)
+    {
+        if (rockColliders.Count == 0) return Vector3.Zero;
+        float xScale = GetSceneryXScale();
+        Vector3 steer = Vector3.Zero;
+        for (int i = 0; i < rockColliders.Count; i++)
+        {
+            var r = rockColliders[i];
+            float cx = r.BaseX * xScale;
+            float sx = r.Rx + padX + 0.30f;
+            float sy = r.Ry + padY + 0.24f;
+            float sz = r.Rz + padZ + 0.28f;
+            float dx = pos.X - cx;
+            float dy = pos.Y - r.Y;
+            float dz = pos.Z - r.Z;
+            float nx = dx / sx, ny = dy / sy, nz = dz / sz;
+            float u2 = nx * nx + ny * ny + nz * nz;
+            if (u2 >= 1.0f || u2 < 1e-6f) continue;
+
+            float u = MathF.Sqrt(u2);
+            float weight = (1f - u) * (1f - u) * strength;
+            Vector3 normal = SafeNormalize(new Vector3(dx / (sx * sx), dy / (sy * sy), dz / (sz * sz)), Vector3.UnitY);
+            if (normal.Y < 0.15f && pos.Y < FloorY + 0.95f)
+                normal = SafeNormalize(new Vector3(normal.X, MathF.Max(0.45f, normal.Y + 0.55f), normal.Z), Vector3.UnitY);
+
+            Vector3 tangent = vel - normal * Vector3.Dot(vel, normal);
+            if (tangent.LengthSquared() < 0.06f)
+            {
+                float preferZ = dz <= 0f ? -1f : 1f;
+                float inwardX = cx > 0f ? -0.55f : 0.55f;
+                tangent = new Vector3(inwardX, 0.65f, preferZ * 0.80f);
+            }
+            tangent = SafeNormalize(tangent, Vector3.UnitY);
+            steer += (normal * 1.05f + tangent * 0.75f) * weight;
+        }
+        return steer;
+    }
+
+    bool EnforceRockCollision(ref Vector3 pos, ref Vector3 vel, Vector3 dir, float halfBody, float sideRadius, ref Vector3 wanderTarget, bool isBig)
+    {
+        if (rockColliders.Count == 0) return false;
+        float xScale = GetSceneryXScale();
+        float bodyPadX = MathF.Max(sideRadius, MathF.Abs(dir.X) * halfBody * 0.78f + sideRadius * 0.25f) + 0.05f;
+        float bodyPadY = MathF.Max(sideRadius, MathF.Abs(dir.Y) * halfBody * 0.68f + sideRadius * 0.24f) + 0.05f;
+        float bodyPadZ = MathF.Max(sideRadius, MathF.Abs(dir.Z) * halfBody * 0.84f + sideRadius * 0.28f) + 0.07f;
+
+        Vector3 totalPush = Vector3.Zero;
+        Vector3 avgNormal = Vector3.Zero;
+        int hitCount = 0;
+        float highestEscapeY = pos.Y;
+        float escapeBiasX = 0f;
+
+        for (int i = 0; i < rockColliders.Count; i++)
+        {
+            var r = rockColliders[i];
+            float cx = r.BaseX * xScale;
+            float rx = r.Rx + bodyPadX;
+            float ry = r.Ry + bodyPadY;
+            float rz = r.Rz + bodyPadZ;
+
+            float dx = pos.X - cx;
+            float dy = pos.Y - r.Y;
+            float dz = pos.Z - r.Z;
+            float nx = dx / rx, ny = dy / ry, nz = dz / rz;
+            float u2 = nx * nx + ny * ny + nz * nz;
+            if (u2 >= 1.0f) continue;
+
+            float u = MathF.Sqrt(MathF.Max(0.08f, u2));
+            Vector3 grad = new Vector3(dx / (rx * rx), dy / (ry * ry), dz / (rz * rz));
+            Vector3 normal = grad.LengthSquared() > 1e-6f ? Vector3.Normalize(grad) : Vector3.UnitY;
+
+            if (pos.Y < FloorY + sideRadius + 0.45f && normal.Y < 0.30f)
+                normal = SafeNormalize(new Vector3(normal.X * 0.65f, 0.75f, normal.Z), Vector3.UnitY);
+
+            float pen = MathF.Min(0.18f, (1.0f - u) * MathF.Min(rx, MathF.Min(ry, rz)));
+            totalPush += normal * (pen + 0.004f);
+            avgNormal += normal;
+            hitCount++;
+            highestEscapeY = MathF.Max(highestEscapeY, r.Y + ry + 0.35f);
+            escapeBiasX += cx > 0f ? -0.6f : 0.6f;
+        }
+
+        if (hitCount == 0) return false;
+
+        Vector3 netNormal = SafeNormalize(avgNormal, Vector3.UnitY);
+        const float maxPushPerFrame = 0.085f;
+        float pushLen = totalPush.Length();
+        if (pushLen > maxPushPerFrame)
+            totalPush *= maxPushPerFrame / pushLen;
+        if (pos.Y + totalPush.Y < FloorY + sideRadius + 0.10f && totalPush.Y < 0f)
+            totalPush.Y = MathF.Max(0f, (FloorY + sideRadius + 0.10f) - pos.Y);
+
+        pos += totalPush;
+        float vn = Vector3.Dot(vel, netNormal);
+        if (vn < 0f) vel -= netNormal * vn;
+
+        if (isBig && IsInsideAnyRock(wanderTarget, 0.28f, 0.22f, 0.28f))
+        {
+            wanderTarget.Y = MathF.Max(wanderTarget.Y, highestEscapeY);
+            wanderTarget.X += escapeBiasX / hitCount;
+        }
+        return true;
+    }
+
+    void ClampPositionToTank(ref Vector3 pos, ref Vector3 vel, Vector3 dir, float halfBody, float tailExtra, float sideRadius)
+    {
+        GetSafeTankBounds(pos.Z, dir, halfBody, tailExtra, sideRadius, out float maxX, out float minY, out float maxY, out float minZ, out float maxZ);
+        if (pos.X > maxX) { pos.X = maxX; if (vel.X > 0f) vel.X = 0f; }
+        else if (pos.X < -maxX) { pos.X = -maxX; if (vel.X < 0f) vel.X = 0f; }
+        if (pos.Y > maxY) { pos.Y = maxY; if (vel.Y > 0f) vel.Y = 0f; }
+        else if (pos.Y < minY) { pos.Y = minY; if (vel.Y < 0f) vel.Y = 0f; }
+        if (pos.Z > maxZ) { pos.Z = maxZ; if (vel.Z > 0f) vel.Z = 0f; }
+        else if (pos.Z < minZ) { pos.Z = minZ; if (vel.Z < 0f) vel.Z = 0f; }
     }
 
     Vector3 ComputeSoftWallSteer(Vector3 pos, float marginX, float marginY, float marginZ, float strength)
@@ -2164,8 +2427,11 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         if (pos.X > maxX) { pos.X = maxX; vel.X = -MathF.Max(minReb, MathF.Abs(vel.X) * boost); hit = true; edgeNormal.X = -1f; if (isBig) { fleeTarget.X = -MathF.Abs(fleeTarget.X); wanderTarget.X = -MathF.Abs(wanderTarget.X); } }
         else if (pos.X < -maxX) { pos.X = -maxX; vel.X = MathF.Max(minReb, MathF.Abs(vel.X) * boost); hit = true; edgeNormal.X = 1f; if (isBig) { fleeTarget.X = MathF.Abs(fleeTarget.X); wanderTarget.X = MathF.Abs(wanderTarget.X); } }
 
-        float safeMinY = MathF.Min(maxY, minY + 0.35f);
-        float safeMaxY = MathF.Max(minY, maxY - 0.35f);
+        // Large fish pointing vertically can leave less than 0.70 units of clearance.
+        // Keep the inset interval ordered, including when the safe region collapses to a point.
+        float insetY = MathF.Min(0.35f, (maxY - minY) * 0.5f);
+        float safeMinY = minY + insetY;
+        float safeMaxY = MathF.Max(safeMinY, maxY - insetY);
         if (pos.Y > maxY)
         {
             pos.Y = maxY;
@@ -2259,20 +2525,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         {
             var pl = plants[i];
             float plantFogDensity = light && pl.World.Translation.X < 0f ? lightRestSceneryFogDensity : fogDensity;
-            uint plantColor = pl.Color;
-            {
-                byte pr = (byte)((plantColor >> 16) & 0xFF);
-                byte pg = (byte)((plantColor >> 8) & 0xFF);
-                byte pb = (byte)(plantColor & 0xFF);
-                int nr = Math.Clamp((int)(pr * (light ? 0.88f : 0.72f)), 0, 255);
-                int ng = Math.Clamp((int)(pg * (light ? 1.05f : 0.78f)), 0, 255);
-                int nb = Math.Clamp((int)(pb * (light ? 0.92f : 0.76f)), 0, 255);
-                plantColor = 0xFF000000u | ((uint)nr << 16) | ((uint)ng << 8) | (uint)nb;
-            }
-            float plantXScale = Math.Clamp(EffectiveAspect / (16f / 9f), 0.76f, 1.34f);
+            float plantXScale = GetSceneryXScale();
             var plantWorld = pl.World;
             plantWorld.M41 *= plantXScale;
-            DrawSolidMesh(pl.Mesh, plantWorld, plantColor, keyDir, rimDir, fogCol, plantFogDensity, light, cullBack: false, opaque: true, alpha: 0.90f);
+            int pv = Math.Clamp(pl.Variant, 0, plantLeafTextures.Length - 1);
+            DrawTexturedMesh(pl.Mesh, plantWorld, plantLeafTextures[pv], 128, keyDir, rimDir, fogCol, plantFogDensity, light,
+                cullBack: false, opaque: true, alphaScale: 1f, causticBoost: light ? 0.14f : 0.22f, shadeScale: light ? 0.96f : 0.74f);
         }
 
         for (int i = 0; i < pellets.Count; i++)
@@ -2293,29 +2551,39 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             Matrix4x4 rot = Matrix4x4.CreateRotationZ(pitch) * Matrix4x4.CreateRotationY(yaw);
             Matrix4x4 world = Matrix4x4.CreateScale(f.Scale) * rot * Matrix4x4.CreateTranslation(f.Pos);
 
-            DrawTexturedMesh(miniBodyMesh, world, miniKoiTex[f.Variant], 128, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: 0f);
+            DrawTexturedMesh(miniBodyMesh, world, miniKoiTex[f.Variant], 128, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: 0.12f);
+
+            for (int side = -1; side <= 1; side += 2)
+            {
+                Vector3 miniEye = Vector3.Transform(new Vector3(0.164f, 0.015f, side * 0.043f), world);
+                Vector3 miniEyeNorm = SafeNormalize(Vector3.TransformNormal(new Vector3(0.22f, 0.08f, side), world), Vector3.UnitZ);
+                DrawKoiEye(miniEye, miniEyeNorm, 0.014f * f.Scale, f.Variant == 1 ? 0xFFF5C96Bu : 0xFFE68A5Cu, light);
+            }
+
+            var miniFinTex = koiFinTextures[f.Variant == 1 ? 1 : (f.Variant == 2 ? 2 : 0)];
+            Matrix4x4 miniDorsalWorld = Matrix4x4.CreateRotationY(MathF.Sin(f.WagPhase) * 0.16f) * Matrix4x4.CreateTranslation(-0.02f, 0.054f, 0f) * world;
+            DrawTexturedMesh(miniDorsalMesh, miniDorsalWorld, miniFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.78f, causticBoost: 0.06f);
 
             Matrix4x4 tailLocal = Matrix4x4.CreateRotationY(MathF.Sin(f.WagPhase) * 0.46f) * Matrix4x4.CreateTranslation(-0.21f, 0f, 0f);
-            DrawTexturedMesh(miniTailMesh, tailLocal * world, koiFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.80f, causticBoost: 0f);
+            DrawTexturedMesh(miniTailMesh, tailLocal * world, miniFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: 0.84f, causticBoost: 0.08f);
         }
 
         for (int ki = 0; ki < bigKois.Count; ki++)
         {
-            if (ki == 0 && hungryFishAway) continue;
+            if (ki == HungryFishIndex && hungryFishAway) continue;
             var koi = bigKois[ki];
             float kScale = koi.Scale > 0.01f ? koi.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
-            DeformBigKoiMeshes(koi.WagPhase, koi.WagAmp, koi.BodyBend, koi.SwimEffort);
+            DeformBigKoiMeshes(koi.WagPhase, koi.WagAmp, koi.BodyBend, koi.SwimEffort, koi.MouthOpen);
 
             float breath = koi.State == KoiBehavior.Cruise ? MathF.Sin(simTime * 1.35f + ki * 1.1f) * 0.016f : 0f;
             Matrix4x4 koiRot = Matrix4x4.CreateRotationX(koi.Roll) * Matrix4x4.CreateRotationZ(koi.Pitch) * Matrix4x4.CreateRotationY(koi.Yaw);
-            // Subtle lifelike sexual dimorphism: male (0) slightly sleeker/longer, female (1) rounder/fuller
             Vector3 bodyScaleVec = koi.Gender == 1
                 ? new Vector3(kScale * 0.98f, kScale * 1.04f, kScale * 1.07f)
                 : new Vector3(kScale * 1.04f, kScale * 0.97f, kScale * 0.95f);
             Matrix4x4 koiWorld = Matrix4x4.CreateScale(bodyScaleVec) * koiRot * Matrix4x4.CreateTranslation(koi.Pos.X, koi.Pos.Y + breath, koi.Pos.Z);
 
             int kv = Math.Clamp(koi.Variant, 0, 5);
-            float bodyCaustic = kv == 4 ? 0.28f : (kv == 5 ? 0.18f : (kv == 1 ? 0.08f : 0f));
+            float bodyCaustic = kv == 4 ? 0.30f : (kv == 5 ? 0.24f : (kv == 3 ? 0.20f : (kv == 1 ? 0.18f : 0.14f)));
             float goldAura = kv == 4 ? 0.50f : (kv == 5 ? 0.42f : 0f);
             if (kv is 4 or 5)
                 DrawRareKoiGlow(new Vector3(koi.Pos.X, koi.Pos.Y + breath, koi.Pos.Z - 0.15f), 0.78f * kScale, light);
@@ -2323,17 +2591,16 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
             uint eyeCol = kv switch
             {
-                5 => 0xFFF2C94Cu, // 墨玉金龙：流金龙瞳
-                4 => 0xFFFDE047u, // 琉璃金鲤：琥珀金瞳
-                3 => 0xFF93C5FDu, // 冰瓷青鲤：冰银青瞳
+                5 => 0xFFF2C94Cu,
+                4 => 0xFFFDE047u,
+                3 => 0xFF93C5FDu,
                 _ => 0xFFDF421Cu
             };
             for (int side = -1; side <= 1; side += 2)
             {
-                Vector3 eyeWorld = Vector3.Transform(new Vector3(0.80f, 0.055f, side * 0.21f), koiWorld);
-                DrawBillboardSphere(eyeWorld, 0.072f * kScale, eyeCol, 1.0f, isBubble: false, light);
-                Vector3 pupilWorld = Vector3.Transform(new Vector3(0.82f, 0.058f, side * 0.245f), koiWorld);
-                DrawBillboardSphere(pupilWorld, 0.048f * kScale, 0xFF10141Au, 1.0f, isBubble: false, light);
+                Vector3 eyeWorld = Vector3.Transform(new Vector3(0.81f, 0.062f, side * 0.208f), koiWorld);
+                Vector3 eyeNorm = SafeNormalize(Vector3.TransformNormal(new Vector3(0.22f, 0.08f, side), koiWorld), Vector3.UnitZ);
+                DrawKoiEye(eyeWorld, eyeNorm, 0.062f * kScale, eyeCol, light);
             }
             DrawKoiBarbels(koiWorld, kv, kScale, koi.WagPhase, light);
 
@@ -2351,7 +2618,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             DrawTexturedMesh(koi.TailMesh, tailWorld, vTailTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: kv == 4 ? 0.86f : 0.92f, causticBoost: bodyCaustic * 0.5f, goldAura: finGoldAura);
 
             Matrix4x4 dorsalWorld = Matrix4x4.CreateTranslation(-0.08f, koi.BodyH * 0.41f, 0f) * koiWorld;
-            DrawTexturedMesh(koi.DorsalMesh, dorsalWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f, goldAura: finGoldAura);
+            DrawTexturedMesh(koi.DorsalMesh, dorsalWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: bodyCaustic * 0.30f, goldAura: finGoldAura);
 
             float curSpeed = koi.Vel.Length();
             float tuck = Math.Clamp((curSpeed - 1.5f) / 3.6f, 0f, 1f);
@@ -2360,10 +2627,16 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             float turnTrim = Math.Clamp(koi.YawRate * 0.12f, -0.22f, 0.22f);
 
             Matrix4x4 pecLWorld = Matrix4x4.CreateRotationZ(-0.18f + rowFeather * 0.45f) * Matrix4x4.CreateRotationY(0.52f - tuck * 0.34f + rowMain - turnTrim) * Matrix4x4.CreateRotationX(0.74f + rowFeather * 0.55f) * Matrix4x4.CreateTranslation(0.42f, -0.11f, 0.20f) * koiWorld;
-            DrawTexturedMesh(koi.PecLMesh, pecLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f, goldAura: finGoldAura);
+            DrawTexturedMesh(koi.PecLMesh, pecLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: bodyCaustic * 0.28f, goldAura: finGoldAura);
 
             Matrix4x4 pecRWorld = Matrix4x4.CreateRotationZ(-0.18f - rowFeather * 0.45f) * Matrix4x4.CreateRotationY(-0.52f + tuck * 0.34f - rowMain - turnTrim) * Matrix4x4.CreateRotationX(-0.74f - rowFeather * 0.55f) * Matrix4x4.CreateTranslation(0.42f, -0.11f, -0.20f) * koiWorld;
-            DrawTexturedMesh(koi.PecRMesh, pecRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: 0f, goldAura: finGoldAura);
+            DrawTexturedMesh(koi.PecRMesh, pecRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha, causticBoost: bodyCaustic * 0.28f, goldAura: finGoldAura);
+
+            Matrix4x4 pelLWorld = Matrix4x4.CreateScale(0.48f, 0.44f, 0.48f) * Matrix4x4.CreateRotationZ(-0.34f + rowFeather * 0.30f) * Matrix4x4.CreateRotationY(0.26f - tuck * 0.18f + rowMain * 0.45f) * Matrix4x4.CreateRotationX(0.92f) * Matrix4x4.CreateTranslation(-0.08f, -0.24f, 0.10f) * koiWorld;
+            DrawTexturedMesh(koi.PecLMesh, pelLWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha * 0.78f, causticBoost: bodyCaustic * 0.22f, goldAura: finGoldAura);
+
+            Matrix4x4 pelRWorld = Matrix4x4.CreateScale(0.48f, 0.44f, 0.48f) * Matrix4x4.CreateRotationZ(-0.34f - rowFeather * 0.30f) * Matrix4x4.CreateRotationY(-0.26f + tuck * 0.18f - rowMain * 0.45f) * Matrix4x4.CreateRotationX(-0.92f) * Matrix4x4.CreateTranslation(-0.08f, -0.24f, -0.10f) * koiWorld;
+            DrawTexturedMesh(koi.PecRMesh, pelRWorld, vFinTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: false, opaque: false, alphaScale: finAlpha * 0.78f, causticBoost: bodyCaustic * 0.22f, goldAura: finGoldAura);
         }
 
         uint bubCol = light ? 0xFFFFFFFFu : 0xFFEEFCFCu;
@@ -2454,7 +2727,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     {
         for (int ki = 0; ki < bigKois.Count; ki++)
         {
-            if (ki == 0 && hungryFishAway) continue;
+            if (ki == HungryFishIndex && hungryFishAway) continue;
             DrawSingleKoiFloorShadow(bigKois[ki], light);
         }
     }
@@ -2724,29 +2997,101 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         }
     }
 
+    void DrawKoiEye(Vector3 worldPos, Vector3 outwardNormal, float worldRadius, uint irisArgb, bool light)
+    {
+        Vector3 toCam = SafeNormalize(camPos - worldPos, Vector3.UnitZ);
+        if (Vector3.Dot(outwardNormal, toCam) < 0.06f) return;
+        if (!ProjectPoint(worldPos, out float sx, out float sy, out float sz, out float invW)) return;
+        float rPx = MathF.Max(1.6f, worldRadius * invW * width * 0.86f);
+        float invR = 1f / rPx;
+        int minX = Math.Max(0, (int)MathF.Floor(sx - rPx - 1f));
+        int maxX = Math.Min(width - 1, (int)MathF.Ceiling(sx + rPx + 1f));
+        int minY = Math.Max(0, (int)MathF.Floor(sy - rPx - 1f));
+        int maxY = Math.Min(height - 1, (int)MathF.Ceiling(sy + rPx + 1f));
+
+        float irR = (irisArgb >> 16) & 0xFF;
+        float irG = (irisArgb >> 8) & 0xFF;
+        float irB = irisArgb & 0xFF;
+
+        fixed (byte* fb = workBuffer)
+        fixed (float* zb = zBuffer)
+        {
+            for (int y = minY; y <= maxY; y++)
+            {
+                float dy = (y - sy) * invR;
+                int rowIdx = y * width;
+                byte* row = fb + rowIdx * 4;
+                for (int x = minX; x <= maxX; x++)
+                {
+                    if (sz > zb[rowIdx + x] + 0.0006f) continue;
+                    float dx = (x - sx) * invR;
+                    float d = MathF.Sqrt(dx * dx + dy * dy);
+                    if (d > 1.0f) continue;
+
+                    float aa = Math.Clamp((1.0f - d) * rPx * 1.15f, 0f, 1f);
+                    float r, g, b;
+                    if (d > 0.84f)
+                    {
+                        r = 34f; g = 38f; b = 46f;
+                    }
+                    else if (d > 0.50f)
+                    {
+                        float shade = Math.Clamp(0.76f - dy * 0.28f - (d - 0.50f) * 0.35f, 0.45f, 1.15f);
+                        r = irR * shade; g = irG * shade; b = irB * shade;
+                    }
+                    else
+                    {
+                        float pShade = 1f - d * 0.3f;
+                        r = 14f * pShade; g = 18f * pShade; b = 24f * pShade;
+                    }
+
+                    float gdx = dx + 0.24f, gdy = dy + 0.26f;
+                    float glint = MathF.Exp(-(gdx * gdx + gdy * gdy) * 26f);
+                    float bdx = dx - 0.26f, bdy = dy - 0.28f;
+                    float bounce = MathF.Exp(-(bdx * bdx + bdy * bdy) * 14f) * (light ? 0.34f : 0.24f);
+                    float spec = MathF.Min(1f, glint * 0.98f + bounce);
+                    r = r * (1f - spec) + 255f * spec;
+                    g = g * (1f - spec) + 255f * spec;
+                    b = b * (1f - spec) + 255f * spec;
+
+                    byte* dst = row + x * 4;
+                    float invA = 1f - aa;
+                    dst[0] = (byte)Math.Clamp(dst[0] * invA + b * aa, 0f, 255f);
+                    dst[1] = (byte)Math.Clamp(dst[1] * invA + g * aa, 0f, 255f);
+                    dst[2] = (byte)Math.Clamp(dst[2] * invA + r * aa, 0f, 255f);
+                    if (aa > 0.45f && sz < zb[rowIdx + x]) zb[rowIdx + x] = sz - 0.002f;
+                    if (dst[3] < 255)
+                    {
+                        int na = dst[3] + (int)(aa * 255f);
+                        dst[3] = na > 255 ? (byte)255 : (byte)na;
+                    }
+                }
+            }
+        }
+    }
+
     void DrawKoiBarbels(Matrix4x4 koiWorld, int kv, float scale, float wagPhase, bool light)
     {
-        // Graceful pair of delicate koi whiskers (barbels) at the mouth corners swaying gently with swim phase
         uint col = kv switch
         {
-            5 => 0xFFE8C868u,
-            4 => 0xFFFCE7A0u,
-            3 => 0xFFDBEAFEu,
-            2 => 0xFFFDE68Au,
-            _ => 0xFFF5E6D8u
+            5 => 0xFFDCC06Cu,
+            4 => 0xFFF5E6B8u,
+            3 => 0xFFD2E4F5u,
+            2 => 0xFFEAE2D6u,
+            _ => 0xFFF2E6DCu
         };
-        float sway = MathF.Sin(wagPhase * 0.85f) * 0.035f;
+        float sway = MathF.Sin(wagPhase * 0.85f) * 0.022f;
         for (int side = -1; side <= 1; side += 2)
         {
-            for (int seg = 0; seg < 4; seg++)
+            for (int seg = 0; seg < 6; seg++)
             {
-                float f = (seg + 1) * 0.25f;
-                float lx = 0.96f + f * 0.16f - f * f * 0.06f;
-                float ly = -0.055f - f * 0.095f - f * f * 0.035f;
-                float lz = side * (0.125f + f * 0.135f) + sway * f;
+                float f = (seg + 1) / 6f;
+                float lx = 0.98f - f * 0.07f - f * f * 0.05f;
+                float ly = -0.055f - f * 0.055f - f * f * 0.025f;
+                float lz = side * (0.115f + f * 0.095f) + sway * f;
                 Vector3 wp = Vector3.Transform(new Vector3(lx, ly, lz), koiWorld);
-                float rad = (0.022f - f * 0.011f) * scale;
-                DrawBillboardSphere(wp, MathF.Max(0.008f, rad), col, 0.82f - f * 0.22f, isBubble: false, light);
+                float rad = (0.0115f - f * 0.0075f) * scale;
+                DrawBillboardSphere(wp, MathF.Max(0.0038f, rad), col, 0.68f - f * 0.36f, isBubble: false, light);
             }
         }
     }
@@ -3145,8 +3490,8 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
     BigKoiState BuildBigKoi()
     {
         const float bodyLen = 2.22f, bodyH = 0.68f, bodyW = 0.56f, tailLen = 1.04f;
-        var body = BuildKoiBodyMesh(bodyLen, bodyH, bodyW, 18, 12);
-        var tail = BuildVeilTailMesh(tailLen, 1.00f, 8, 6);
+        var body = BuildKoiBodyMesh(bodyLen, bodyH, bodyW, 24, 16);
+        var tail = BuildVeilTailMesh(tailLen, 1.04f, 12, 8);
         var dorsal = BuildDorsalMesh(1.02f, 0.44f);
         var pecL = BuildPectoralMesh(0.88f, 0.54f);
         var pecR = BuildPectoralMesh(0.88f, 0.54f);
@@ -3176,7 +3521,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         };
     }
 
-    void DeformBigKoiMeshes(float wagPhase, float wagAmp, float turnBend, float effort)
+    void DeformBigKoiMeshes(float wagPhase, float wagAmp, float turnBend, float effort, float mouthOpen = 0f)
     {
         float halfL = bigKoi.BodyLen * 0.5f;
         const float waveK = 4.65f;
@@ -3190,7 +3535,15 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             float headRecoil = -MathF.Sin(wagPhase + 0.35f) * wagAmp * 0.16f * (1f - u) * (1f - u);
             float sWave = MathF.Sin(u * waveK - wagPhase) * wagAmp * MathF.Pow(u, 1.18f);
             float cBend = turnBend * MathF.Pow(u, 1.32f) * 0.42f;
-            bPos[i] = new Vector3(o.X, o.Y, o.Z + headRecoil + sWave + cBend);
+            float jawDx = 0f, jawDy = 0f;
+            if (mouthOpen > 0.01f && u < 0.17f)
+            {
+                float jf = 1f - u / 0.17f;
+                float jfSmooth = jf * jf;
+                if (o.Y > -0.015f) { jawDx = mouthOpen * jfSmooth * 0.036f; jawDy = mouthOpen * jfSmooth * 0.044f; }
+                else { jawDx = -mouthOpen * jfSmooth * 0.022f; jawDy = -mouthOpen * jfSmooth * 0.125f; }
+            }
+            bPos[i] = new Vector3(o.X + jawDx, o.Y + jawDy, o.Z + headRecoil + sWave + cBend);
         }
 
         var tPos = bigKoi.TailMesh.Positions;
@@ -3261,7 +3614,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 centerY = MathF.Sin(MathF.Pow(u, 0.78f) * MathF.PI) * 0.055f * maxH;
             }
             if (i == 0) { profileH = 0.02f; profileW = 0.02f; }
-            if (i == segU) { profileH = 0.12f; profileW = 0.058f; }
+            if (i == segU) { profileH = 0.21f; profileW = 0.098f; }
 
             float ry = profileH * maxH * 0.5f;
             float rz = profileW * maxW * 0.5f;
@@ -3297,9 +3650,11 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             Vector3 p = mesh.Positions[i];
             float frac = Math.Clamp(-p.X / length, 0f, 1f);
             float ny = p.Y / (spreadH * 0.5f);
-            float flare = 0.16f + MathF.Pow(frac, 0.65f) * 1.08f;
-            float notch = MathF.Exp(-ny * ny * 4.4f) * MathF.Pow(frac, 1.1f) * length * 0.44f;
-            mesh.Positions[i] = new Vector3(p.X + notch, p.Y * flare, MathF.Sin(frac * MathF.PI) * ny * ny * 0.08f);
+            float lobeRound = 1f - MathF.Pow(MathF.Abs(ny), 3.2f) * 0.22f * frac;
+            float flare = (0.22f + MathF.Sin(frac * MathF.PI * 0.66f) * 0.98f) * lobeRound;
+            float notch = MathF.Exp(-ny * ny * 5.2f) * MathF.Pow(frac, 1.25f) * length * 0.36f;
+            float tipCurve = MathF.Pow(MathF.Abs(ny), 2.4f) * MathF.Pow(frac, 1.6f) * length * 0.14f;
+            mesh.Positions[i] = new Vector3(p.X + notch + tipCurve, p.Y * flare, MathF.Sin(frac * MathF.PI) * ny * ny * 0.095f);
         }
         mesh.RecomputeNormals();
         return mesh;
@@ -3443,25 +3798,40 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         return MeshData.Create(pos, uvs, indices.ToArray());
     }
 
+    void AddRockMesh(MeshData mesh, Matrix4x4 world, uint[] texture, int tSize)
+    {
+        staticMeshes.Add(new StaticMeshInstance(mesh, world, texture, tSize, 0));
+        Vector3 min = new(float.PositiveInfinity), max = new(float.NegativeInfinity);
+        for (int i = 0; i < mesh.Positions.Length; i++)
+        {
+            Vector3 wp = Vector3.Transform(mesh.Positions[i], world);
+            min = Vector3.Min(min, wp);
+            max = Vector3.Max(max, wp);
+        }
+        Vector3 center = (min + max) * 0.5f;
+        Vector3 half = (max - min) * 0.5f;
+        rockColliders.Add(new RockCollider(
+            center.X, center.Y, center.Z,
+            MathF.Max(0.16f, half.X * 0.94f),
+            MathF.Max(0.14f, half.Y * 0.92f),
+            MathF.Max(0.16f, half.Z * 0.92f)));
+    }
+
     void BuildRockeryAndHardware()
     {
-        // Harmonious low-profile Qinglong layered boulder cluster on the lower-left (gentle unified flow, never an A-frame tent).
-        staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.84f, 1.18f, 1.28f, 0.78f, 1.3f), Matrix4x4.CreateRotationZ(-0.14f) * Matrix4x4.CreateRotationY(0.24f) * Matrix4x4.CreateTranslation(-3.75f, FloorY + 0.56f, -1.55f), rockeryTex, texSize, 0));
-        staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.66f, 1.12f, 0.92f, 0.72f, 4.1f), Matrix4x4.CreateRotationZ(-0.10f) * Matrix4x4.CreateRotationY(-0.28f) * Matrix4x4.CreateTranslation(-2.98f, FloorY + 0.34f, -1.36f), rockeryTex, texSize, 0));
-        staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.50f, 1.32f, 0.54f, 0.68f, 7.6f), Matrix4x4.CreateRotationZ(-0.08f) * Matrix4x4.CreateRotationY(0.52f) * Matrix4x4.CreateTranslation(-2.22f, FloorY + 0.14f, -1.18f), rockeryTex, texSize, 0));
-        staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.42f, 1.15f, 0.46f, 0.64f, 10.2f), Matrix4x4.CreateRotationZ(0.06f) * Matrix4x4.CreateRotationY(-0.65f) * Matrix4x4.CreateTranslation(-4.35f, FloorY + 0.12f, -1.12f), rockeryTex, texSize, 0));
+        AddRockMesh(BuildCraggyPeakMesh(0.84f, 1.18f, 1.28f, 0.78f, 1.3f), Matrix4x4.CreateRotationZ(-0.14f) * Matrix4x4.CreateRotationY(0.24f) * Matrix4x4.CreateTranslation(-3.75f, FloorY + 0.56f, -1.28f), rockeryTex, texSize);
+        AddRockMesh(BuildCraggyPeakMesh(0.66f, 1.12f, 0.92f, 0.72f, 4.1f), Matrix4x4.CreateRotationZ(-0.10f) * Matrix4x4.CreateRotationY(-0.28f) * Matrix4x4.CreateTranslation(-2.98f, FloorY + 0.34f, -1.10f), rockeryTex, texSize);
+        AddRockMesh(BuildCraggyPeakMesh(0.50f, 1.32f, 0.54f, 0.68f, 7.6f), Matrix4x4.CreateRotationZ(-0.08f) * Matrix4x4.CreateRotationY(0.52f) * Matrix4x4.CreateTranslation(-2.22f, FloorY + 0.14f, -0.92f), rockeryTex, texSize);
+        AddRockMesh(BuildCraggyPeakMesh(0.42f, 1.15f, 0.46f, 0.64f, 10.2f), Matrix4x4.CreateRotationZ(0.06f) * Matrix4x4.CreateRotationY(-0.65f) * Matrix4x4.CreateTranslation(-4.35f, FloorY + 0.12f, -0.86f), rockeryTex, texSize);
 
-        // Scattered flat river pebbles & gravel stones along the floor for natural aquascape grounding.
-        // Right-side low balancing creek stones tucked beneath the water grass (keeps bottom-right text clean).
-        staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.44f, 1.38f, 0.42f, 0.72f, 14.4f), Matrix4x4.CreateRotationZ(0.08f) * Matrix4x4.CreateRotationY(-0.45f) * Matrix4x4.CreateTranslation(3.55f, FloorY + 0.08f, -1.32f), rockeryTex, texSize, 0));
-        staticMeshes.Add(new StaticMeshInstance(BuildCraggyPeakMesh(0.32f, 1.25f, 0.34f, 0.64f, 17.8f), Matrix4x4.CreateRotationZ(-0.06f) * Matrix4x4.CreateRotationY(0.35f) * Matrix4x4.CreateTranslation(2.96f, FloorY + 0.04f, -1.14f), rockeryTex, texSize, 0));
+        AddRockMesh(BuildCraggyPeakMesh(0.44f, 1.38f, 0.42f, 0.72f, 14.4f), Matrix4x4.CreateRotationZ(0.08f) * Matrix4x4.CreateRotationY(-0.45f) * Matrix4x4.CreateTranslation(3.55f, FloorY + 0.08f, -1.06f), rockeryTex, texSize);
+        AddRockMesh(BuildCraggyPeakMesh(0.32f, 1.25f, 0.34f, 0.64f, 17.8f), Matrix4x4.CreateRotationZ(-0.06f) * Matrix4x4.CreateRotationY(0.35f) * Matrix4x4.CreateTranslation(2.96f, FloorY + 0.04f, -0.88f), rockeryTex, texSize);
 
-        // Scattered flat river pebbles & gravel stones along the floor for natural aquascape grounding.
         var pebbles = new (float X, float Z, float Rx, float Ry, float Rz, float Yaw, uint Col)[]
         {
-            (-3.35f, -0.78f, 0.22f, 0.09f, 0.16f, -0.5f, 0xFF7C9AA2u),
-            (-1.75f, -1.18f, 0.16f, 0.07f, 0.12f,  0.8f, 0xFF91ACB3u),
-            ( 3.22f, -0.82f, 0.20f, 0.08f, 0.15f,  0.4f, 0xFF839FA7u)
+            (-3.35f, -0.52f, 0.22f, 0.09f, 0.16f, -0.5f, 0xFF7C9AA2u),
+            (-1.75f, -0.92f, 0.16f, 0.07f, 0.12f,  0.8f, 0xFF91ACB3u),
+            ( 3.22f, -0.56f, 0.20f, 0.08f, 0.15f,  0.4f, 0xFF839FA7u)
         };
         var pebbleMesh = BuildPebbleMesh();
         foreach (var p in pebbles)
@@ -3510,33 +3880,52 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
     void BuildWaterPlants()
     {
-        AddPlantCluster(-4.18f, -0.95f, 6, 2.95f, new uint[] { 0xFF24594Bu, 0xFF2F6C5Au, 0xFF3B7B67u }, 0.70f, 0.48f, -0.18f);
-        AddPlantCluster(-1.82f, -1.05f, 5, 2.25f, new uint[] { 0xFF2A6252u, 0xFF367360u, 0xFF225245u }, 0.62f, 0.44f, 0.16f);
-        AddPlantCluster(4.32f, -1.45f, 4, 2.05f, new uint[] { 0xFF245246u, 0xFF2E6354u }, 0.48f, 0.36f, 0.14f);
+        AddRibbonPlantCluster(-4.42f, -1.18f, 7, 2.75f, spreadX: 0.42f, spreadZ: 0.34f, sweepDir: -0.75f, archPower: 1.05f);
+        AddRibbonPlantCluster(-1.95f, -1.02f, 5, 1.98f, spreadX: 0.38f, spreadZ: 0.30f, sweepDir: 0.85f, archPower: 0.95f);
+        AddRibbonPlantCluster(4.12f, -1.12f, 6, 2.10f, spreadX: 0.36f, spreadZ: 0.28f, sweepDir: -0.68f, archPower: 0.98f);
+
+        AddRosetteBroadLeafCluster(-4.18f, -0.78f, 6, 0.88f);
+        AddRosetteBroadLeafCluster(-2.42f, -0.76f, 5, 0.78f);
+        AddRosetteBroadLeafCluster(3.72f, -0.82f, 5, 0.74f);
     }
 
-    void AddPlantCluster(float baseX, float baseZ, int count, float maxH, uint[] palette, float spreadX, float spreadZ, float leanBias)
+    void AddRibbonPlantCluster(float baseX, float baseZ, int count, float maxH, float spreadX, float spreadZ, float sweepDir, float archPower)
     {
         for (int i = 0; i < count; i++)
         {
-            float h = maxH * (0.50f + RandFloat() * 0.50f);
-            float w = 0.12f + RandFloat() * 0.08f;
-            var mesh = BuildPlaneMesh(w, h, 1, 6, 0f, h * 0.5f);
-            float archLean = leanBias + (RandFloat() - 0.5f) * 0.36f;
-            float sWave = (RandFloat() - 0.5f) * 0.24f;
-            float sFreq = 2.6f + RandFloat() * 1.4f;
+            float tIndex = count > 1 ? (float)i / (count - 1) : 0.5f;
+            float h = maxH * (0.58f + (1f - MathF.Abs(tIndex - 0.45f)) * 0.38f + (RandFloat() - 0.5f) * 0.16f);
+            float w = 0.15f + RandFloat() * 0.06f;
+            var mesh = BuildPlaneMesh(w, h, 2, 10, 0f, h * 0.5f);
+
+            float fanSign = (tIndex - 0.5f) * 1.45f + sweepDir * 0.72f + (RandFloat() - 0.5f) * 0.28f;
+            float bendStrength = (0.42f + RandFloat() * 0.34f) * archPower;
+            float sWaveAmp = (0.06f + RandFloat() * 0.07f) * (i % 2 == 0 ? 1f : -1f);
+            float sWaveFreq = 3.2f + RandFloat() * 1.4f;
+            float twistTotal = (RandFloat() - 0.5f) * 0.85f;
+            float zArch = (RandFloat() - 0.5f) * 0.32f;
+
             for (int v = 0; v < mesh.Positions.Length; v++)
             {
-                Vector3 p = mesh.Positions[v];
-                float frac = Math.Clamp(p.Y / h, 0f, 1f);
-                float taper = MathF.Sin(frac * MathF.PI * 0.86f + 0.14f) * (1f - frac * 0.72f);
-                float curveX = archLean * frac * frac * h * 0.24f + MathF.Sin(frac * sFreq) * sWave * frac;
-                float depthZ = MathF.Sin(frac * MathF.PI) * 0.08f * (i % 2 == 0 ? 1f : -1f);
-                mesh.Positions[v] = new Vector3(p.X * taper + curveX, p.Y, p.Z + depthZ);
+                float u = mesh.Uvs[v].X;
+                float frac = Math.Clamp(1f - mesh.Uvs[v].Y, 0f, 1f);
+                float localX = (u - 0.5f) * w;
+                float widthProfile = MathF.Max(0.06f, MathF.Sin(MathF.Pow(frac, 0.62f) * MathF.PI * 0.90f + 0.10f) * (1f - frac * 0.58f));
+                float archX = fanSign * MathF.Pow(frac, 1.72f) * h * 0.34f * bendStrength + MathF.Sin(frac * sWaveFreq) * sWaveAmp * frac;
+                float archY = h * (frac - 0.22f * MathF.Pow(frac, 2.55f) * bendStrength * MathF.Min(1.25f, MathF.Abs(fanSign) + 0.35f));
+                float archZ = zArch * MathF.Pow(frac, 1.6f) * h * 0.24f;
+                float twist = twistTotal * frac;
+                float halfW = localX * widthProfile;
+                float midribCup = (1f - MathF.Abs(u - 0.5f) * 2f) * 0.022f * widthProfile;
+                mesh.Positions[v] = new Vector3(archX + halfW * MathF.Cos(twist), archY, archZ + halfW * MathF.Sin(twist) + midribCup);
             }
             mesh.RecomputeNormals();
-            Matrix4x4 world = Matrix4x4.CreateRotationY((RandFloat() - 0.5f) * 1.15f)
-                * Matrix4x4.CreateTranslation(baseX + (RandFloat() - 0.5f) * spreadX, FloorY - 0.10f, baseZ + (RandFloat() - 0.5f) * spreadZ);
+
+            float rootAng = tIndex * MathF.Tau + (RandFloat() - 0.5f) * 0.6f;
+            float rootR = (0.10f + RandFloat() * 0.55f);
+            Matrix4x4 world = Matrix4x4.CreateRotationY((RandFloat() - 0.5f) * 0.65f)
+                * Matrix4x4.CreateTranslation(baseX + MathF.Cos(rootAng) * spreadX * rootR, FloorY - 0.08f, baseZ + MathF.Sin(rootAng) * spreadZ * rootR);
+
             plants.Add(new PlantBlade
             {
                 Mesh = mesh,
@@ -3544,8 +3933,54 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                 World = world,
                 Height = h,
                 Phase = RandFloat() * MathF.Tau,
-                SwayAmp = 0.16f + RandFloat() * 0.15f,
-                Color = palette[i % palette.Length]
+                SwayAmp = 0.18f + RandFloat() * 0.14f,
+                Color = 0xFF34735Bu,
+                Variant = (i % 3 == 1) ? 1 : 0,
+                IsBroadLeaf = false
+            });
+        }
+    }
+
+    void AddRosetteBroadLeafCluster(float baseX, float baseZ, int count, float maxH)
+    {
+        for (int i = 0; i < count; i++)
+        {
+            float ang = (i / (float)count) * MathF.Tau + (RandFloat() - 0.5f) * 0.45f;
+            float h = maxH * (0.62f + RandFloat() * 0.44f);
+            float w = 0.26f + RandFloat() * 0.11f;
+            var mesh = BuildPlaneMesh(w, h, 2, 7, 0f, h * 0.5f);
+
+            float outward = 0.58f + RandFloat() * 0.40f;
+            for (int v = 0; v < mesh.Positions.Length; v++)
+            {
+                float u = mesh.Uvs[v].X;
+                float frac = Math.Clamp(1f - mesh.Uvs[v].Y, 0f, 1f);
+                float localX = (u - 0.5f) * w;
+                float widthProfile = frac < 0.20f
+                    ? 0.16f + (frac / 0.20f) * 0.34f
+                    : MathF.Sin(MathF.Pow((frac - 0.15f) / 0.85f, 0.78f) * MathF.PI) * 1.05f;
+                widthProfile = MathF.Max(0.05f, widthProfile);
+                float reachZ = MathF.Pow(frac, 1.38f) * h * 0.68f * outward;
+                float liftY = h * (frac * 0.92f - 0.34f * MathF.Pow(frac, 2.35f) * outward);
+                float cup = (1f - MathF.Abs(u - 0.5f) * 2f) * 0.042f * widthProfile;
+                float waveEdge = MathF.Sin(frac * 9.0f + i) * 0.012f * MathF.Abs(u - 0.5f) * 2f;
+                mesh.Positions[v] = new Vector3(localX * widthProfile, liftY + cup + waveEdge, reachZ);
+            }
+            mesh.RecomputeNormals();
+
+            Matrix4x4 world = Matrix4x4.CreateRotationY(ang)
+                * Matrix4x4.CreateTranslation(baseX + MathF.Cos(ang) * 0.06f, FloorY - 0.05f, baseZ + MathF.Sin(ang) * 0.06f);
+            plants.Add(new PlantBlade
+            {
+                Mesh = mesh,
+                OrigPositions = (Vector3[])mesh.Positions.Clone(),
+                World = world,
+                Height = h,
+                Phase = RandFloat() * MathF.Tau,
+                SwayAmp = 0.075f + RandFloat() * 0.045f,
+                Color = 0xFF2D6A52u,
+                Variant = 2,
+                IsBroadLeaf = true
             });
         }
     }
@@ -3559,7 +3994,7 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
             Vector3 dir = SafeNormalize(vel, Vector3.UnitX);
             smallFish.Add(new SmallKoiState
             {
-                Pos = new Vector3((RandFloat() - 0.5f) * SwimHalfW * 1.5f, -1.0f + RandFloat() * 2.0f, (RandFloat() - 0.5f) * SwimHalfD * 1.3f),
+                Pos = PickRandomTankPoint(0.85f, 0.55f, 0.55f),
                 Vel = vel,
                 Dir = dir,
                 SmoothDir = dir,
@@ -3927,26 +4362,45 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         for (int y = 0; y < size; y++)
         {
             float v = (float)y / size;
+            float belly = Math.Clamp((v - 0.48f) / 0.45f, 0f, 1f);
             for (int x = 0; x < size; x++)
             {
                 float u = (float)x / size;
-                float r = 252f, g = 249f, b = 242f;
+                float r = 252f - belly * 8f, g = 248f - belly * 6f, b = 240f - belly * 4f;
                 if (variant == 0)
                 {
-                    float hi = MathF.Max(EllipseMask(u, v, 0.18f, 0.25f, 0.16f, 0.26f),
-                        MathF.Max(EllipseMask(u, v, 0.53f, 0.25f, 0.22f, 0.30f), EllipseMask(u, v, 0.85f, 0.25f, 0.14f, 0.22f)));
-                    if (hi > 0.05f) { r = 229f; g = 56f; b = 22f; }
+                    float hi = MathF.Max(EllipseMask(u, v, 0.18f, 0.25f, 0.17f, 0.27f),
+                        MathF.Max(EllipseMask(u, v, 0.53f, 0.25f, 0.23f, 0.31f), EllipseMask(u, v, 0.84f, 0.25f, 0.15f, 0.23f)));
+                    float blend = Math.Clamp(hi * 1.45f, 0f, 1f);
+                    r = r * (1f - blend) + (234f - u * 14f) * blend;
+                    g = g * (1f - blend) + (62f + u * 18f) * blend;
+                    b = b * (1f - blend) + 26f * blend;
                 }
                 else if (variant == 1)
                 {
-                    if (v < 0.58f) { r = 242f - u * 16f; g = 82f + u * 58f; b = 24f; }
+                    float dorsal = Math.Clamp((0.62f - v) / 0.28f, 0f, 1f);
+                    r = r * (1f - dorsal) + (246f - u * 14f) * dorsal;
+                    g = g * (1f - dorsal) + (132f + u * 48f) * dorsal;
+                    b = b * (1f - dorsal) + (34f + u * 18f) * dorsal;
                 }
                 else
                 {
-                    if (EllipseMask(u, v, 0.18f, 0.25f, 0.14f, 0.24f) > 0.05f) { r = 229f; g = 56f; b = 22f; }
-                    else if (EllipseMask(u, v, 0.56f, 0.25f, 0.14f, 0.18f) > 0.05f) { r = 30f; g = 34f; b = 40f; }
+                    float hi = Math.Clamp(EllipseMask(u, v, 0.19f, 0.25f, 0.16f, 0.25f) * 1.45f, 0f, 1f);
+                    float sumi = Math.Clamp(EllipseMask(u, v, 0.56f, 0.25f, 0.16f, 0.20f) * 1.45f, 0f, 1f);
+                    r = r * (1f - hi) + 232f * hi;
+                    g = g * (1f - hi) + 60f * hi;
+                    b = b * (1f - hi) + 26f * hi;
+                    r = r * (1f - sumi) + 34f * sumi;
+                    g = g * (1f - sumi) + 39f * sumi;
+                    b = b * (1f - sumi) + 46f * sumi;
                 }
-                tex[y * size + x] = 0xFF000000u | ((uint)(int)r << 16) | ((uint)(int)g << 8) | (uint)(int)b;
+                float scale = (u > 0.22f && u < 0.90f) ? MathF.Sin(u * MathF.PI * 22f) * MathF.Sin(v * MathF.PI * 16f) * 5.5f : 0f;
+                float gill = MathF.Exp(-MathF.Pow((u - 0.23f) / 0.022f, 2f)) * (1f - MathF.Abs(v - 0.36f) * 2.2f);
+                float shade = 1f - MathF.Max(0f, gill) * 0.14f;
+                tex[y * size + x] = 0xFF000000u
+                    | ((uint)Math.Clamp((int)(r * shade + scale), 0, 255) << 16)
+                    | ((uint)Math.Clamp((int)(g * shade + scale), 0, 255) << 8)
+                    | (uint)Math.Clamp((int)(b * shade + scale * 0.8f), 0, 255);
             }
         }
         return tex;
@@ -4002,28 +4456,73 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
                         break;
                 }
 
-                float rayWave = MathF.Abs(MathF.Sin((fy - 0.5f) * 34f));
-                if (rayWave > 0.86f)
+                float fanY = (fy - 0.5f) * (1f + distFromRoot * 0.35f);
+                float primaryRay = MathF.Pow(MathF.Abs(MathF.Sin(fanY * 42f)), 6f);
+                float fineFilament = MathF.Pow(MathF.Abs(MathF.Sin(fanY * 84f + 0.6f)), 8f) * 0.55f;
+                float rayMask = Math.Clamp(primaryRay + fineFilament, 0f, 1f);
+                if (rayMask > 0.04f)
                 {
-                    float k = (1f - distFromRoot * 0.65f) * 0.42f;
+                    float k = rayMask * (1f - distFromRoot * 0.58f) * 0.44f;
                     if (variant is 4 or 5)
                     {
-                        // 琉璃金鲤与墨玉金龙：流金描边鳍脉
-                        r = r * (1f - k) + 250f * k;
-                        g = g * (1f - k) + 210f * k;
-                        b = b * (1f - k) + 102f * k;
+                        r = r * (1f - k) + 252f * k;
+                        g = g * (1f - k) + 216f * k;
+                        b = b * (1f - k) + 114f * k;
                     }
                     else
                     {
-                        r *= 1f - k * 0.25f; g *= 1f - k * 0.48f; b *= 1f - k * 0.52f;
+                        r *= 1f - k * 0.18f; g *= 1f - k * 0.34f; b *= 1f - k * 0.38f;
                     }
-                    a = MathF.Min(1f, a + 0.15f * (1f - distFromRoot));
+                    a = MathF.Min(1f, a + rayMask * 0.14f * (1f - distFromRoot * 0.7f));
+                }
+                float hem = MathF.Exp(-MathF.Pow((distFromRoot - 0.90f) / 0.08f, 2f));
+                if (hem > 0.05f)
+                {
+                    float hk = hem * 0.32f;
+                    if (variant is 4 or 5)
+                    {
+                        r = r * (1f - hk) + 255f * hk; g = g * (1f - hk) + 232f * hk; b = b * (1f - hk) + 168f * hk;
+                    }
+                    else
+                    {
+                        r = r * (1f - hk) + 252f * hk; g = g * (1f - hk) + 252f * hk; b = b * (1f - hk) + 255f * hk;
+                    }
+                    a = MathF.Min(0.95f, a + hem * 0.08f);
                 }
 
                 tex[y * size + x] = ((uint)Math.Clamp((int)(a * 255), 0, 255) << 24)
                     | ((uint)Math.Clamp((int)r, 0, 255) << 16)
                     | ((uint)Math.Clamp((int)g, 0, 255) << 8)
                     | (uint)Math.Clamp((int)b, 0, 255);
+            }
+        }
+        return tex;
+    }
+
+    static uint[] BuildPlantLeafTexture(int size, int variant)
+    {
+        var tex = new uint[size * size];
+        Vector3 rootCol = variant switch { 1 => new Vector3(36, 94, 72), 2 => new Vector3(28, 80, 62), _ => new Vector3(24, 74, 60) };
+        Vector3 midCol = variant switch { 1 => new Vector3(72, 152, 104), 2 => new Vector3(54, 128, 92), _ => new Vector3(46, 122, 92) };
+        Vector3 tipCol = variant switch { 1 => new Vector3(132, 198, 134), 2 => new Vector3(96, 168, 118), _ => new Vector3(94, 168, 124) };
+        for (int y = 0; y < size; y++)
+        {
+            float v = (float)y / Math.Max(1, size - 1);
+            float frac = 1f - v;
+            Vector3 baseCol = frac < 0.52f ? Vector3.Lerp(rootCol, midCol, frac / 0.52f) : Vector3.Lerp(midCol, tipCol, (frac - 0.52f) / 0.48f);
+            for (int x = 0; x < size; x++)
+            {
+                float u = (float)x / Math.Max(1, size - 1);
+                float distCenter = MathF.Abs(u - 0.5f) * 2f;
+                float midrib = MathF.Exp(-distCenter * distCenter * 38f) * (1f - frac * 0.35f);
+                float veins = variant == 2 ? MathF.Sin((frac * 16f - distCenter * 5.2f) * MathF.PI) * 0.5f + 0.5f : MathF.Sin(u * MathF.PI * 12f) * 0.5f + 0.5f;
+                float translucentEdge = MathF.Pow(distCenter, 2.2f) * (0.28f + frac * 0.42f);
+                Vector3 col = baseCol + new Vector3(16f, 26f, 14f) * midrib * 0.55f + new Vector3(10f, 18f, 10f) * (veins - 0.5f) * (variant == 2 ? 0.32f : 0.22f) + new Vector3(18f, 28f, 16f) * translucentEdge;
+                float grain = MathF.Sin(u * 19f + frac * 11f) * MathF.Cos(frac * 23f - u * 7f) * 4.5f;
+                tex[y * size + x] = 0xFF000000u
+                    | ((uint)Math.Clamp((int)(col.X + grain), 0, 255) << 16)
+                    | ((uint)Math.Clamp((int)(col.Y + grain * 1.2f), 0, 255) << 8)
+                    | (uint)Math.Clamp((int)(col.Z + grain * 0.8f), 0, 255);
             }
         }
         return tex;
@@ -4136,6 +4635,16 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         internal readonly uint SolidColor = solidColor;
     }
 
+    readonly struct RockCollider(float baseX, float y, float z, float rx, float ry, float rz)
+    {
+        internal readonly float BaseX = baseX;
+        internal readonly float Y = y;
+        internal readonly float Z = z;
+        internal readonly float Rx = rx;
+        internal readonly float Ry = ry;
+        internal readonly float Rz = rz;
+    }
+
     sealed class PlantBlade
     {
         internal required MeshData Mesh;
@@ -4143,7 +4652,9 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         internal Matrix4x4 World;
         internal float Height, Phase, SwayAmp;
         internal uint Color;
-            public float WakeBend;
+        internal int Variant;
+        internal bool IsBroadLeaf;
+        public float WakeBend;
     }
 
     sealed class BigKoiState
@@ -4153,7 +4664,12 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
         internal float BodyLen, BodyH, TailLen;
         internal Vector3 Pos, Vel, Dir, SmoothDir, FleeTarget, WanderTarget;
         internal KoiBehavior State = KoiBehavior.Cruise;
-        internal FoodPellet? FeedTarget;
+        internal FoodPellet? FeedTarget, BlockedFeedTarget;
+        internal float FeedStallTimer, BestMouthDistance = float.PositiveInfinity;
+        internal Vector3 ProgressAnchor, EscapeDirection;
+        internal float NoProgressTimer, EscapeTimer;
+        internal Vector3 OrbitAnchor;
+        internal float OrbitTurn, FeedCooldown, BreachRecoveryTimer, SideAvoidTimer, SideAvoidDirection;
         internal bool GoldTurnActive;
         internal float FleeEnergy, FleeBurstTimer, WanderTimer, GulpTimer, MouthOpen, EdgePauseTimer, EdgeTurnBoostTimer, EdgeCooldown, SurfaceRippleTimer;
         internal float WagPhase, WagAmp = 0.14f, Scale = 0f, TargetScale = 0f, YawRate, LastYaw, Yaw, Pitch, Roll, BubbleTimer, StardustTimer, SwimEffort, BodyBend;
@@ -4179,8 +4695,9 @@ internal sealed unsafe class Koi3DAquariumRenderer : IDisposable
 
     sealed class FoodPellet
     {
+        internal Koi3DFeedingBatch? Batch;
         internal Vector3 Pos, Vel;
-        internal bool InWater, Eaten;
+        internal bool InWater, Eaten, Floating;
         internal float SinkSpeed, WobblePhase, Radius, Age;
         internal int ColorVariant;
     }

@@ -58,8 +58,13 @@ namespace OffWorkWidget.WinUI
             checkNowButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             checkNowButton.Click += (_, __) =>
             {
-                if (updateService == null) return;
                 PopSpringElement(checkNowButton);
+                if (StoreEnvironment.IsPackaged)
+                {
+                    _ = Windows.System.Launcher.LaunchUriAsync(new Uri("ms-windows-store://updates"));
+                    return;
+                }
+                if (updateService == null) return;
                 _ = updateService.CheckForUpdatesManuallyAsync();
             };
             Grid.SetColumn(checkNowButton, 1);
@@ -373,7 +378,21 @@ namespace OffWorkWidget.WinUI
                 }
             }
 
-            if (updateService != null)
+            if (StoreEnvironment.IsPackaged)
+            {
+                summaryText.Text = updateService?.CurrentVersionDisplay ?? "Microsoft Store 版";
+                summaryText.Foreground = subInkBrush;
+                upToDateHint.Text = "已由 Microsoft Store 托管自动更新";
+                upToDateHint.Visibility = Visibility.Visible;
+                checkNowButton.Content = "商店更新";
+                checkNowButton.Visibility = Visibility.Visible;
+                checkNowButton.IsEnabled = true;
+                updateCard.Visibility = Visibility.Collapsed;
+                errorBanner.Visibility = Visibility.Collapsed;
+                if (headerUpdateButton != null)
+                    headerUpdateButton.Visibility = Visibility.Collapsed;
+            }
+            else if (updateService != null)
             {
                 ApplySnapshot(updateService.GetSnapshot());
                 void OnStateChanged(UpdateUiSnapshot snap)
