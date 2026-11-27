@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="pbg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#161b26"/>
+      <stop offset="100%" stop-color="#221e30"/>
+    </linearGradient>
+    <linearGradient id="ray1" x1="14" y1="6" x2="36" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#7dd3fc" stop-opacity="0.05"/>
+      <stop offset="50%" stop-color="#7dd3fc" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#c4b5fd" stop-opacity="0.05"/>
+    </linearGradient>
+    <linearGradient id="ray2" x1="30" y1="6" x2="52" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f9a8d4" stop-opacity="0.05"/>
+      <stop offset="50%" stop-color="#fde68a" stop-opacity="0.52"/>
+      <stop offset="100%" stop-color="#f9a8d4" stop-opacity="0.05"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#pbg)"/>
+  <polygon points="14,6 28,6 42,58 26,58" fill="url(#ray1)"/>
+  <polygon points="32,6 44,6 56,58 44,58" fill="url(#ray2)"/>
+  <circle cx="26" cy="24" r="2.2" fill="#e0f2fe"/>
+  <circle cx="42" cy="36" r="2" fill="#fef08a"/>
+  <circle cx="34" cy="44" r="1.6" fill="#fbcfe8"/>
+</svg>

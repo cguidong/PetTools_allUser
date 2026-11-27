@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <radialGradient id="atmo" cx="50%" cy="50%" r="50%">
+      <stop offset="72%" stop-color="#38bdf8" stop-opacity="0"/>
+      <stop offset="88%" stop-color="#38bdf8" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="ocean" cx="35%" cy="32%" r="68%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="48%" stop-color="#0369a1"/>
+      <stop offset="82%" stop-color="#0c2a4a"/>
+      <stop offset="100%" stop-color="#050d1a"/>
+    </radialGradient>
+    <clipPath id="globe">
+      <circle cx="32" cy="32" r="22"/>
+    </clipPath>
+  </defs>
+  <circle cx="32" cy="32" r="28" fill="url(#atmo)"/>
+  <circle cx="32" cy="32" r="22" fill="url(#ocean)"/>
+  <g clip-path="url(#globe)">
+    <path d="M18 20 C24 16, 33 17, 37 22 C40 26, 36 33, 31 35 C27 37, 23 42, 20 40 C16 37, 14 25, 18 20 Z" fill="#22c55e" opacity="0.72"/>
+    <path d="M38 18 C45 19, 52 25, 50 32 C48 37, 41 36, 39 31 C37 27, 35 21, 38 18 Z" fill="#16a34a" opacity="0.58"/>
+    <path d="M12 29 C21 26, 32 28, 43 24" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" fill="none" opacity="0.55"/>
+    <path d="M22 41 C31 39, 40 42, 50 38" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" fill="none" opacity="0.4"/>
+    <circle cx="44" cy="36" r="1.1" fill="#fbbf24" opacity="0.9"/>
+    <circle cx="47" cy="33" r="0.9" fill="#fde047" opacity="0.85"/>
+    <circle cx="42" cy="40" r="0.8" fill="#fbbf24" opacity="0.8"/>
+    <circle cx="46" cy="39" r="0.7" fill="#fde047" opacity="0.75"/>
+  </g>
+  <circle cx="32" cy="32" r="22" fill="none" stroke="#7dd3fc" stroke-width="1.2" opacity="0.75"/>
+</svg>
