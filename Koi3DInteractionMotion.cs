@@ -7,6 +7,14 @@ namespace OffWorkWidget.WinUI;
 // Pure motion strategies: independent of Win32, application state and tank rendering.
 internal static class Koi3DInteractionMotion
 {
+    internal static Vector3 CursorReturnHeading(Vector3 position, Vector3 target, Vector3 fallback)
+    {
+        Vector3 delta = target - position;
+        if (float.IsFinite(delta.X) && float.IsFinite(delta.Y) && float.IsFinite(delta.Z) && delta.LengthSquared() > 0.0001f)
+            return Vector3.Normalize(delta);
+        return fallback.LengthSquared() > 0.0001f ? Vector3.Normalize(fallback) : -Vector3.UnitY;
+    }
+
     internal static bool IsInsideTank(float x, float y, float left, float top, float width, float height)
         => x >= left && x < left + width && y >= top && y < top + height;
     internal static (float X, float Y, float Pitch) EvaluateBreachArc(float progress, float startX, float startY, float spanX, float peakHeight)

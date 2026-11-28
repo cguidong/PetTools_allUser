@@ -13,6 +13,7 @@ internal sealed partial class Koi3DHungryFishWindow
     float returnDuration;
     Vector2 returnFrom, returnTo, returnVelocity;
     float returnNormX;
+    Vector2? returnCursorTarget;
 
     internal bool IsReturningToTank => state.IsReturning;
 
@@ -21,6 +22,7 @@ internal sealed partial class Koi3DHungryFishWindow
         if (IsReturningToTank) return true;
         if (!state.TryBeginReturn(followInitialized)) return false;
         returnInitialized = returnLanded = false;
+        returnCursorTarget = null;
         approachRequested = false;
         jumpStartSec = -1;
         return true;
@@ -37,6 +39,12 @@ internal sealed partial class Koi3DHungryFishWindow
             if (!tank.HungryFishAway) state.Reset();
             return;
         }
+        // Hovering into the tank is a return command even without a click.
+        // Keep the latest in-tank cursor position until the actual landing.
+        if (GetCursorPos(out POINT cursor) && Koi3DInteractionMotion.IsInsideTank(cursor.X, cursor.Y,
+            rect.X, rect.Y, rect.Width, rect.Height))
+            returnCursorTarget = new Vector2((cursor.X - rect.X) / Math.Max(1f, rect.Width),
+                (cursor.Y - rect.Y) / Math.Max(1f, rect.Height));
         if (!returnInitialized)
         {
             returnInitialized = true;
@@ -56,12 +64,17 @@ internal sealed partial class Koi3DHungryFishWindow
         if (t >= 1f)
         {
             returnLanded = true;
-            tank.CompleteBreachLanding(returnNormX, followFacing);
+            tank.CompleteBreachLanding(returnNormX, followFacing, returnCursorTarget);
             HideOverlay();
             return;
         }
         float speed = path.Velocity.Length();
-        if (MathF.Abs(path.Velocity.X) > 15f) followFacing = path.Velocity.X >= 0f ? 1 : -1;
+        if (t > 0.45f && returnCursorTarget is Vector2 target)
+        {
+            float dx = rect.X + target.X * rect.Width - path.Position.X;
+            if (MathF.Abs(dx) > 6f) followFacing = dx >= 0f ? 1 : -1;
+        }
+        else if (MathF.Abs(path.Velocity.X) > 15f) followFacing = path.Velocity.X >= 0f ? 1 : -1;
         float targetYaw = followFacing > 0 ? 0f : MathF.PI;
         float yawDiff = MathF.IEEERemainder(targetYaw - curYaw, MathF.Tau);
         curYaw += yawDiff * MathF.Min(1f, dt * 7.5f);

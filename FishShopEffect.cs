@@ -16,6 +16,8 @@ public sealed partial class MainWindow
     const double FishFrameInterval = 1d / 60;
     readonly List<SwimmingFish> shopFish = new();
     readonly List<(Ellipse Shape, Point Origin, double Age, double Reach)> fishRipples = new();
+    readonly Stack<Ellipse> fishRipplePool = new();
+    SolidColorBrush? fishRippleLightBrush, fishRippleDarkBrush;
     EffectParameters fishParameters;
     double lastFishFrame, nextFishFrame, fishRippleDelay, fishStartle, fishHuntDelay;
     SwimmingFish? fishPrey;
@@ -104,12 +106,12 @@ public sealed partial class MainWindow
         }
         lastFishFrame = elapsed.Elapsed.TotalSeconds;
         nextFishFrame = lastFishFrame + FishFrameInterval;
-        CompositionTarget.Rendering += AnimateFishEffect;
+        CompositionTarget.Rendering += ProtectEffectFrame(AnimateFishEffect);
     }
 
     void StopFishEffect()
     {
-        CompositionTarget.Rendering -= AnimateFishEffect;
+        CompositionTarget.Rendering -= ProtectEffectFrame(AnimateFishEffect);
         shopFish.Clear();
         fishRipples.Clear();
         fishPrey = null;
@@ -236,6 +238,7 @@ public sealed partial class MainWindow
             if (ripple.Age >= .85)
             {
                 ambientEffects.Children.Remove(ripple.Shape);
+                if (fishRipplePool.Count < 16) fishRipplePool.Push(ripple.Shape);
                 fishRipples.RemoveAt(i);
                 continue;
             }
@@ -259,9 +262,15 @@ public sealed partial class MainWindow
 
     void AddFishRipple(double x, double y, double reach)
     {
-        var tint = UsesDayEffectPalette() ? Windows.UI.Color.FromArgb(255, 2, 132, 199) :
-            Windows.UI.Color.FromArgb(255, 169, 225, 250);
-        var ring = new Ellipse { StrokeThickness = .8, Stroke = new SolidColorBrush(tint), IsHitTestVisible = false };
+        bool day = UsesDayEffectPalette();
+        var brush = day
+            ? (fishRippleLightBrush ??= new SolidColorBrush(Windows.UI.Color.FromArgb(255, 2, 132, 199)))
+            : (fishRippleDarkBrush ??= new SolidColorBrush(Windows.UI.Color.FromArgb(255, 169, 225, 250)));
+        var ring = fishRipplePool.Count > 0
+            ? fishRipplePool.Pop()
+            : new Ellipse { StrokeThickness = .8, IsHitTestVisible = false };
+        ring.Stroke = brush;
+        ring.Opacity = 0;
         ambientEffects.Children.Insert(0, ring);
         fishRipples.Add((ring, new Point(x, y), 0, reach));
     }

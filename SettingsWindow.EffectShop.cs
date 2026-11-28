@@ -22,6 +22,8 @@ namespace OffWorkWidget.WinUI
     {
         FrameworkElement BuildEffectShop()
         {
+            bool koiMutationPending = false;
+            bool shopActionPending = false;
             var details = new StackPanel { Spacing = 6 };
             var coinJarRow = new Grid { Margin = new Thickness(0, 0, 0, 6) };
             coinJarRow.ColumnDefinitions.Add(new ColumnDefinition());
@@ -41,6 +43,7 @@ namespace OffWorkWidget.WinUI
             var notice = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
             void SetNotice(string message)
             {
+                if (windowClosed) return;
                 notice.Text = message;
                 notice.Visibility = message.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             }
@@ -72,7 +75,13 @@ namespace OffWorkWidget.WinUI
             var parameterBodyStack = new StackPanel { Spacing = 0 };
             parameterBodyStack.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(0, 6, 0, 2) });
             parameterBodyStack.Children.Add(parameterSection);
-            var parameterBody = new Border { Child = parameterBodyStack, Padding = new Thickness(0, 0, 0, 2), VerticalAlignment = VerticalAlignment.Top };
+            var parameterInteraction = new ContentControl
+            {
+                Content = parameterBodyStack, IsTabStop = false,
+                HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                VerticalContentAlignment = VerticalAlignment.Top
+            };
+            var parameterBody = new Border { Child = parameterInteraction, Padding = new Thickness(0, 0, 0, 2), VerticalAlignment = VerticalAlignment.Top };
             var parameterHost = new Grid { Height = 0, Opacity = 0 };
             parameterHost.Children.Add(parameterBody);
             var parameterClip = new RectangleGeometry();
@@ -138,9 +147,43 @@ namespace OffWorkWidget.WinUI
             int displayedEffect = -1;
             Action? syncKoiGrowthRow = null;
             Action<int>? syncSinglePondVariant = null;
+            int pendingParamEffect = 0;
+            OffWorkWidget.EffectParameters? pendingParamValue = null;
+            Microsoft.UI.Dispatching.DispatcherQueueTimer? paramSaveTimer = null;
+            async void FlushPendingEffectParameters()
+            {
+                paramSaveTimer?.Stop();
+                if (pendingParamEffect == 0 || pendingParamValue is not OffWorkWidget.EffectParameters toSave) return;
+                int targetEffect = pendingParamEffect;
+                pendingParamEffect = 0;
+                pendingParamValue = null;
+                try { await privacy.WriteAsync(writer => writer.SetEffectParameters(targetEffect, toSave)); }
+                catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is InvalidOperationException)
+                {
+                    if (!windowClosed) SetNotice("保存失败，请稍后重试。");
+                }
+            }
+            void QueueEffectParameterSave(int targetEffect, OffWorkWidget.EffectParameters nextValue)
+            {
+                if (pendingParamEffect != 0 && pendingParamEffect != targetEffect)
+                    FlushPendingEffectParameters();
+                pendingParamEffect = targetEffect;
+                pendingParamValue = nextValue;
+                if (paramSaveTimer == null)
+                {
+                    paramSaveTimer = DispatcherQueue.CreateTimer();
+                    paramSaveTimer.Interval = TimeSpan.FromMilliseconds(150);
+                    paramSaveTimer.IsRepeating = false;
+                    paramSaveTimer.Tick += (_, __) => FlushPendingEffectParameters();
+                }
+                paramSaveTimer.Stop();
+                paramSaveTimer.Start();
+            }
+            Closed += (_, __) => FlushPendingEffectParameters();
             void RefreshParameters(int effect)
             {
                 if (effect == displayedEffect) return;
+                FlushPendingEffectParameters();
                 displayedEffect = effect;
                 if (parameterTitleBlock != null)
                 {
@@ -209,19 +252,9 @@ namespace OffWorkWidget.WinUI
                             readoutBinding.Sync(next);
                             return;
                         }
-                        try
-                        {
-                            privacy.SetEffectParameters(effect, changed);
-                            value = changed;
-                            readoutBinding.Sync(next);
-                        }
-                        catch (IOException)
-                        {
-                            SetNotice("保存失败，请稍后重试。");
-
-                            slider.Value = args.OldValue;
-                            readoutBinding.Sync(args.OldValue);
-                        }
+                        value = changed;
+                        readoutBinding.Sync(next);
+                        QueueEffectParameterSave(effect, changed);
                     };
                 }
                 if (effect == 25)
@@ -289,14 +322,14 @@ namespace OffWorkWidget.WinUI
                         btn4k.Label.Foreground = is4k ? inkBrush : subInkBrush;
                     }
                     SyncQualityCapsule(privacy.EarthTextureQuality);
-                    btn2k.Btn.Click += (_, __) =>
+                    btn2k.Btn.Click += async (_, __) =>
                     {
-                        try { privacy.SetEarthTextureQuality(0); SyncQualityCapsule(0); PopSoftPill(btn2k.Pill); }
+                        try { await privacy.WriteAsync(writer => writer.SetEarthTextureQuality(0)); if (windowClosed) return; SyncQualityCapsule(privacy.EarthTextureQuality); PopSoftPill(btn2k.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
-                    btn4k.Btn.Click += (_, __) =>
+                    btn4k.Btn.Click += async (_, __) =>
                     {
-                        try { privacy.SetEarthTextureQuality(1); SyncQualityCapsule(1); PopSoftPill(btn4k.Pill); }
+                        try { await privacy.WriteAsync(writer => writer.SetEarthTextureQuality(1)); if (windowClosed) return; SyncQualityCapsule(privacy.EarthTextureQuality); PopSoftPill(btn4k.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
 
@@ -340,14 +373,14 @@ namespace OffWorkWidget.WinUI
                         btnRealSolar.Label.Foreground = realSolar ? inkBrush : subInkBrush;
                     }
                     SyncSolarCapsule(privacy.EarthRealSolarSync);
-                    btnClassic.Btn.Click += (_, __) =>
+                    btnClassic.Btn.Click += async (_, __) =>
                     {
-                        try { privacy.SetEarthRealSolarSync(false); SyncSolarCapsule(false); PopSoftPill(btnClassic.Pill); }
+                        try { await privacy.WriteAsync(writer => writer.SetEarthRealSolarSync(false)); if (windowClosed) return; SyncSolarCapsule(privacy.EarthRealSolarSync); PopSoftPill(btnClassic.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
-                    btnRealSolar.Btn.Click += (_, __) =>
+                    btnRealSolar.Btn.Click += async (_, __) =>
                     {
-                        try { privacy.SetEarthRealSolarSync(true); SyncSolarCapsule(true); PopSoftPill(btnRealSolar.Pill); }
+                        try { await privacy.WriteAsync(writer => writer.SetEarthRealSolarSync(true)); if (windowClosed) return; SyncSolarCapsule(privacy.EarthRealSolarSync); PopSoftPill(btnRealSolar.Pill); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
                 }
@@ -548,16 +581,26 @@ namespace OffWorkWidget.WinUI
                         birthPreviewOpen = false;
                         birthPreviewReveal.SetShown(false, animate);
                     }
-                    void OpenBirthPreviewCard(bool adminForce = false, bool forceRare = false)
+                    async void OpenBirthPreviewCard(bool adminForce = false, bool forceRare = false)
                     {
+                        if (windowClosed || koiMutationPending) return;
+                        koiMutationPending = true; parameterInteraction.IsEnabled = false;
                         try
                         {
-                            var cand = privacy.PeekOrRollPendingKoi3DBirth(adminForce, forceRare);
+                            var cand = await privacy.WriteAsync(writer => writer.PeekOrRollPendingKoi3DBirth(adminForce, forceRare));
+                            if (windowClosed) return;
                             if (!cand.Ready) return;
                             if (cand.IsFullPond)
                             {
                                 CloseBirthPreview(animate: true);
-                                var outcome = privacy.ConfirmKoi3DBirth(out string _, out int rareVar, bypassPendingCheck: adminForce);
+                                var birth = await privacy.WriteAsync(writer =>
+                                {
+                                    var outcome = writer.ConfirmKoi3DBirth(out string _, out int variant, bypassPendingCheck: adminForce);
+                                    return (Outcome: outcome, Variant: variant);
+                                });
+                                if (windowClosed) return;
+                                var outcome = birth.Outcome;
+                                int rareVar = birth.Variant;
                                 if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
                                 {
                                     onKoiBirthConfirmed?.Invoke(outcome, rareVar);
@@ -638,11 +681,20 @@ namespace OffWorkWidget.WinUI
                             adoptBtn.Resources.SetResource("ButtonBackgroundPressed", cand.IsRare ? birthAmberBrush : accentBlue);
                             adoptBtn.Resources.SetResource("ButtonForegroundPointerOver", whiteFg);
                             adoptBtn.Resources.SetResource("ButtonForegroundPressed", whiteFg);
-                            adoptBtn.Click += (_, __) =>
+                            adoptBtn.Click += async (_, __) =>
                             {
+                                if (windowClosed || koiMutationPending) return;
+                                koiMutationPending = true; parameterInteraction.IsEnabled = false;
                                 try
                                 {
-                                    var outcome = privacy.ConfirmKoi3DBirth(out string _, out int rareVar, bypassPendingCheck: adminForce);
+                                    var birth = await privacy.WriteAsync(writer =>
+                                    {
+                                        var outcome = writer.ConfirmKoi3DBirth(out string _, out int variant, bypassPendingCheck: adminForce);
+                                        return (Outcome: outcome, Variant: variant);
+                                    });
+                                    if (windowClosed) return;
+                                    var outcome = birth.Outcome;
+                                    int rareVar = birth.Variant;
                                     CloseBirthPreview(animate: true);
                                     if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
                                     {
@@ -652,6 +704,7 @@ namespace OffWorkWidget.WinUI
                                     }
                                 }
                                 catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                                finally { koiMutationPending = false; if (!windowClosed) parameterInteraction.IsEnabled = true; }
                             };
                             Grid.SetColumn(adoptBtn, 0);
                             btnRow.Children.Add(adoptBtn);
@@ -666,16 +719,20 @@ namespace OffWorkWidget.WinUI
                             };
                             skipBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
                             skipBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
-                            skipBtn.Click += (_, __) =>
+                            skipBtn.Click += async (_, __) =>
                             {
+                                if (windowClosed || koiMutationPending) return;
+                                koiMutationPending = true; parameterInteraction.IsEnabled = false;
                                 try
                                 {
-                                    privacy.SkipPendingKoi3DBirth();
+                                    await privacy.WriteAsync(writer => writer.SkipPendingKoi3DBirth());
+                                    if (windowClosed) return;
                                     CloseBirthPreview(animate: true);
                                     lastPondDisplayedCount = -1;
                                     syncKoiGrowthRow?.Invoke();
                                 }
                                 catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                                finally { koiMutationPending = false; if (!windowClosed) parameterInteraction.IsEnabled = true; }
                             };
                             Grid.SetColumn(skipBtn, 1);
                             btnRow.Children.Add(skipBtn);
@@ -696,6 +753,7 @@ namespace OffWorkWidget.WinUI
                             birthPreviewReveal.SetShown(true, true);
                         }
                         catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                        finally { koiMutationPending = false; if (!windowClosed) parameterInteraction.IsEnabled = true; }
                     }
                     growthTagBtn.Click += (_, __) =>
                     {
@@ -864,11 +922,11 @@ namespace OffWorkWidget.WinUI
                         dotBtn.Resources.SetResource("ButtonBackgroundPointerOver", transparentBg);
                         dotBtn.Resources.SetResource("ButtonBackgroundPressed", transparentBg);
                         variantBtns[vi] = dotBtn;
-                        dotBtn.Click += (_, __) =>
+                        dotBtn.Click += async (_, __) =>
                         {
                             if (capturedVariant >= 4 && !privacy.IsKoi3DRareUnlocked(capturedVariant)) return;
                             PopSpringElement(dotBtn);
-                            try { privacy.SetKoi3DSingleVariant(capturedVariant); SyncVariantDots(capturedVariant); syncKoiGrowthRow?.Invoke(); syncSinglePondVariant?.Invoke(capturedVariant); }
+                            try { await privacy.WriteAsync(writer => writer.SetKoi3DSingleVariant(capturedVariant)); if (windowClosed) return; SyncVariantDots(capturedVariant); syncKoiGrowthRow?.Invoke(); syncSinglePondVariant?.Invoke(capturedVariant); }
                             catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                         };
                         if (vi == 4)
@@ -1085,11 +1143,13 @@ namespace OffWorkWidget.WinUI
                                     DispatcherQueue.TryEnqueue(() => { if (!windowClosed && editRow.Visibility == Visibility.Visible) { tb.Focus(FocusState.Programmatic); tb.SelectAll(); } });
                                 }
                             }
-                            void CommitSingleName()
+                            async void CommitSingleName()
                             {
                                 try
                                 {
-                                    privacy.SetKoi3DSingleName(tb.Text);
+                                    string name = tb.Text;
+                                    await privacy.WriteAsync(writer => writer.SetKoi3DSingleName(name));
+                                    if (windowClosed) return;
                                     syncKoiGrowthRow?.Invoke();
                                     savedName = (privacy.Koi3DSingleName ?? "").Trim();
                                     SetEditMode(editing: string.IsNullOrEmpty(savedName), focusInput: false);
@@ -1114,22 +1174,26 @@ namespace OffWorkWidget.WinUI
                             saveBtn.Click += (_, __) => CommitSingleName();
                             cancelBtn.Click += (_, __) => CancelSingleName();
                             renameBtn.Click += (_, __) => SetEditMode(editing: true, focusInput: true);
-                            clearBtn.Click += (_, __) =>
+                            clearBtn.Click += async (_, __) =>
                             {
-                                try { privacy.SetKoi3DSingleName(""); syncKoiGrowthRow?.Invoke(); SetEditMode(editing: true, focusInput: true); }
+                                try { await privacy.WriteAsync(writer => writer.SetKoi3DSingleName("")); if (windowClosed) return; syncKoiGrowthRow?.Invoke(); SetEditMode(editing: true, focusInput: true); }
                                 catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                             };
-                            void HandleSingleRelease()
+                            async void HandleSingleRelease()
                             {
+                                if (windowClosed || koiMutationPending) return;
+                                koiMutationPending = true; parameterInteraction.IsEnabled = false;
                                 try
                                 {
-                                    privacy.ReleaseSingleKoi3DFish();
+                                    await privacy.WriteAsync(writer => writer.ReleaseSingleKoi3DFish());
+                                    if (windowClosed) return;
                                     savedName = "";
                                     tb.Text = "";
                                     syncKoiGrowthRow?.Invoke();
                                     SetEditMode(editing: true, focusInput: false);
                                 }
                                 catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                                finally { koiMutationPending = false; if (!windowClosed) parameterInteraction.IsEnabled = true; }
                             }
                             viewReleaseBtn.Click += (_, __) => HandleSingleRelease();
                             editReleaseBtn.Click += (_, __) => HandleSingleRelease();
@@ -1293,11 +1357,20 @@ namespace OffWorkWidget.WinUI
                                 ToolTipService.SetToolTip(delBtn, "淘汰此鱼");
                                 delBtn.Resources.SetResource("ButtonBackgroundPointerOver", dangerRedHover);
                                 delBtn.Resources.SetResource("ButtonBackgroundPressed", dangerRedHover);
-                                delBtn.Click += (_, __) =>
+                                delBtn.Click += async (_, __) =>
                                 {
+                                    if (windowClosed || koiMutationPending) return;
+                                    koiMutationPending = true; parameterInteraction.IsEnabled = false;
                                     try
                                     {
-                                        if (privacy.AdminRemoveKoi3DFish(capturedIdx, out string msg))
+                                        var result = await privacy.WriteAsync(writer =>
+                                        {
+                                            bool removed = writer.AdminRemoveKoi3DFish(capturedIdx, out string message);
+                                            return (Removed: removed, Message: message);
+                                        });
+                                        if (windowClosed) return;
+                                        string msg = result.Message;
+                                        if (result.Removed)
                                         {
                                             syncKoiGrowthRow?.Invoke();
                                             refreshPondInlineContent?.Invoke();
@@ -1306,6 +1379,7 @@ namespace OffWorkWidget.WinUI
                                             SetNotice(msg);
                                     }
                                     catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                                    finally { koiMutationPending = false; if (!windowClosed) parameterInteraction.IsEnabled = true; }
                                 };
                                 actions.Children.Add(delBtn);
                             }
@@ -1338,11 +1412,20 @@ namespace OffWorkWidget.WinUI
                                 releaseBtn.Resources.SetResource("ButtonBackgroundPointerOver", dangerRedHover);
                                 releaseBtn.Resources.SetResource("ButtonBackgroundPressed", dangerRedHover);
                                 ToolTipService.SetToolTip(releaseBtn, "放生此鱼以腾出鱼池空间（至少保留 2 条）");
-                                releaseBtn.Click += (_, __) =>
+                                releaseBtn.Click += async (_, __) =>
                                 {
+                                    if (windowClosed || koiMutationPending) return;
+                                    koiMutationPending = true; parameterInteraction.IsEnabled = false;
                                     try
                                     {
-                                        if (privacy.ReleaseKoi3DFish(capturedIdx, out string msg))
+                                        var result = await privacy.WriteAsync(writer =>
+                                        {
+                                            bool released = writer.ReleaseKoi3DFish(capturedIdx, out string message);
+                                            return (Released: released, Message: message);
+                                        });
+                                        if (windowClosed) return;
+                                        string msg = result.Message;
+                                        if (result.Released)
                                         {
                                             lastPondDisplayedCount = -1;
                                             syncKoiGrowthRow?.Invoke();
@@ -1352,6 +1435,7 @@ namespace OffWorkWidget.WinUI
                                             SetNotice(msg);
                                     }
                                     catch (IOException) { SetNotice("操作失败，请稍后重试。"); }
+                                    finally { koiMutationPending = false; if (!windowClosed) parameterInteraction.IsEnabled = true; }
                                 };
                                 Grid.SetColumn(releaseBtn, 3);
                                 renameBar.Children.Add(releaseBtn);
@@ -1373,11 +1457,14 @@ namespace OffWorkWidget.WinUI
                                 nameBox.Text = curFishName;
                                 SetCardEditing(false);
                             }
-                            void SaveName()
+                            async void SaveName()
                             {
                                 try
                                 {
-                                    if (privacy.SetKoi3DBreedingFishName(capturedIdx, nameBox.Text))
+                                    string name = nameBox.Text;
+                                    bool saved = await privacy.WriteAsync(writer => writer.SetKoi3DBreedingFishName(capturedIdx, name));
+                                    if (windowClosed) return;
+                                    if (saved)
                                         syncKoiGrowthRow?.Invoke();
                                     curFishName = (nameBox.Text ?? "").Trim();
                                     if (curFishName.Length > 8) curFishName = curFishName.Substring(0, 8);
@@ -1529,23 +1616,25 @@ namespace OffWorkWidget.WinUI
                     }
                     syncKoiGrowthRow = () => SyncKoiGrowthRowCore(animateMode: false);
                     SyncKoiGrowthRowCore(animateMode: false);
-                    btnSingle.Btn.Click += (_, __) =>
+                    btnSingle.Btn.Click += async (_, __) =>
                     {
                         if (!privacy.Koi3DBreedingEnabled) return;
                         try
                         {
-                            privacy.SetKoi3DBreedingEnabled(false);
+                            await privacy.WriteAsync(writer => writer.SetKoi3DBreedingEnabled(false));
+                            if (windowClosed) return;
                             SyncKoiGrowthRowCore(animateMode: true);
                             if (pondInlineExpanded) SetPondInlineExpanded(true, animate: true);
                         }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
                     };
-                    btnBreed.Btn.Click += (_, __) =>
+                    btnBreed.Btn.Click += async (_, __) =>
                     {
                         if (privacy.Koi3DBreedingEnabled) return;
                         try
                         {
-                            privacy.SetKoi3DBreedingEnabled(true);
+                            await privacy.WriteAsync(writer => writer.SetKoi3DBreedingEnabled(true));
+                            if (windowClosed) return;
                             SyncKoiGrowthRowCore(animateMode: true);
                             if (pondInlineExpanded) SetPondInlineExpanded(true, animate: true);
                         }
@@ -1655,11 +1744,15 @@ namespace OffWorkWidget.WinUI
                     var hungryReveal = CreateKoiRowReveal(hungryOptions, privacy.Koi3DHungryInteractionEnabled);
                     paramStack.Children.Add(hungryReveal.Host);
 
-                    hungrySwitch.Toggled += (_, __) =>
+                    int hungrySaveRevision = 0;
+                    hungrySwitch.Toggled += async (_, __) =>
                     {
                         if (windowClosed) return;
-                        try { privacy.SetKoi3DHungryInteractionEnabled(hungrySwitch.IsOn); }
+                        int revision = ++hungrySaveRevision;
+                        bool enabled = hungrySwitch.IsOn;
+                        try { await privacy.WriteAsync(writer => writer.SetKoi3DHungryInteractionEnabled(enabled)); }
                         catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                        if (windowClosed || revision != hungrySaveRevision) return;
                         hungrySwitch.IsOn = privacy.Koi3DHungryInteractionEnabled;
                         hungryReveal.SetShown(hungrySwitch.IsOn, true);
                     };
@@ -1740,8 +1833,8 @@ namespace OffWorkWidget.WinUI
                         waterThumb.TranslationTransition = animate && animationSettings.AnimationsEnabled ? waterThumbSlide : null;
                         waterThumb.Translation = new System.Numerics.Vector3(isClassic ? (float)(lw + 2.0) : 0f, 0f, 0f);
                     }
-                    btnWaterNew.Btn.Click += (_, __) => { try { privacy.SetKoi3DWaterStyle(0); SyncWaterStyleCapsule(0, animate: true); } catch (IOException) { SetNotice("保存失败，请稍后重试。"); } };
-                    btnWaterClassic.Btn.Click += (_, __) => { try { privacy.SetKoi3DWaterStyle(1); SyncWaterStyleCapsule(1, animate: true); } catch (IOException) { SetNotice("保存失败，请稍后重试。"); } };
+                    btnWaterNew.Btn.Click += async (_, __) => { try { await privacy.WriteAsync(writer => writer.SetKoi3DWaterStyle(0)); if (!windowClosed) SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: true); } catch (IOException) { SetNotice("保存失败，请稍后重试。"); } };
+                    btnWaterClassic.Btn.Click += async (_, __) => { try { await privacy.WriteAsync(writer => writer.SetKoi3DWaterStyle(1)); if (!windowClosed) SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: true); } catch (IOException) { SetNotice("保存失败，请稍后重试。"); } };
                     waterPanel.Loaded += (_, __) => SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: false);
                     btnWaterNew.Btn.SizeChanged += (_, __) => SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: false);
                     btnWaterClassic.Btn.SizeChanged += (_, __) => SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: false);
@@ -1754,13 +1847,20 @@ namespace OffWorkWidget.WinUI
                         v => Math.Abs(v) < 0.05 ? "无风" : (v < 0 ? $"左 {Math.Abs(v):0.0}" : $"右 {v:0.0}"),
                         (p, n) => p with { Wind = n });
                 }
-                resetCurrentEffect = () =>
+                resetCurrentEffect = async () =>
                 {
+                    paramSaveTimer?.Stop();
+                    pendingParamEffect = 0;
+                    pendingParamValue = null;
                     try
                     {
-                        privacy.SetEffectParameters(effect, OffWorkWidget.EffectParameters.GetDefaults(effect));
-                        if (effect == 23) { privacy.SetKoi3DWaterStyle(0); privacy.SetKoi3DHungryInteractionEnabled(true); privacy.SetKoi3DHungryFollowHours(4); }
-                        if (effect == 25) { privacy.SetEarthTextureQuality(0); privacy.SetEarthRealSolarSync(false); }
+                        await privacy.WriteAsync(writer =>
+                        {
+                            writer.SetEffectParameters(effect, OffWorkWidget.EffectParameters.GetDefaults(effect));
+                            if (effect == 23) { writer.SetKoi3DWaterStyle(0); writer.SetKoi3DHungryInteractionEnabled(true); writer.SetKoi3DHungryFollowHours(4); }
+                            if (effect == 25) { writer.SetEarthTextureQuality(0); writer.SetEarthRealSolarSync(false); }
+                        });
+                        if (windowClosed || displayedEffect != effect) return;
                         displayedEffect = -1;
                         RefreshParameters(effect);
                     }
@@ -1874,7 +1974,7 @@ namespace OffWorkWidget.WinUI
                 AnimateUnlockReveal(null, null!);
             }
 
-            var chooser = BuildShopEffectSelector(effects, selectedIndex, index =>
+            var chooser = BuildShopEffectSelector(effects, selectedIndex, async index =>
             {
                 selectedIndex = index;
                 int effect = effects[index].Id;
@@ -1882,12 +1982,14 @@ namespace OffWorkWidget.WinUI
                 {
                     try
                     {
-                        if (privacy.SelectedEffect != effect) privacy.SelectEffect(effect);
+                        if (privacy.SelectedEffect != effect) await privacy.WriteAsync(writer => writer.SelectEffect(effect));
+                        if (windowClosed || selectedIndex != index) return;
                         previewShopEffect(null);
                         SetNotice("");
                     }
                     catch (IOException)
                     {
+                        if (windowClosed || selectedIndex != index) return;
                         previewShopEffect(effect == privacy.SelectedEffect ? null : effect);
                         SetNotice("保存失败，请稍后重试。");
                     }
@@ -1979,27 +2081,37 @@ namespace OffWorkWidget.WinUI
                 }
             }
 
-            action.Click += (_, __) =>
+            action.Click += async (_, __) =>
             {
+                if (windowClosed || shopActionPending) return;
+                shopActionPending = true;
                 var effect = effects[selectedIndex];
                 try
                 {
                     if (!privacy.EffectUnlocked(effect.Id))
                     {
-                        if (!privacy.UnlockEffect(effect.Id)) { SetNotice("金币不足，继续收集金币吧。"); return; }
-                        privacy.SelectEffect(effect.Id);
+                        bool unlocked = await privacy.WriteAsync(writer =>
+                        {
+                            if (!writer.UnlockEffect(effect.Id)) return false;
+                            writer.SelectEffect(effect.Id);
+                            return true;
+                        }, OffWorkWidget.PrivacyStore.Changes.Balance | OffWorkWidget.PrivacyStore.Changes.Unlocks | OffWorkWidget.PrivacyStore.Changes.Parameters);
+                        if (windowClosed) return;
+                        if (!unlocked) { SetNotice("金币不足，继续收集金币吧。"); return; }
                         previewShopEffect(null);
                         SetNotice(effect.Name + "已解锁并使用。");
                     }
                     else
                     {
-                        privacy.SelectEffect(effect.Id);
+                        await privacy.WriteAsync(writer => writer.SelectEffect(effect.Id));
+                        if (windowClosed) return;
                         previewShopEffect(null);
                         SetNotice("");
                     }
                     RefreshEffects();
                 }
                 catch (IOException) { SetNotice("保存失败，请稍后重试。"); }
+                finally { shopActionPending = false; }
             };
             void RefreshBalance()
             {
@@ -2132,10 +2244,24 @@ namespace OffWorkWidget.WinUI
             Canvas.SetZIndex(overlay, 100);
             void PositionOverlay()
             {
-                var at = selector.TransformToVisual(windowContent).TransformPoint(new Windows.Foundation.Point());
-                surface.Width = Math.Max(184, selector.ActualWidth);
-                Canvas.SetLeft(surface, at.X);
-                Canvas.SetTop(surface, at.Y + (selector.ActualHeight - surface.Height) / 2);
+                if (windowClosed || selector.XamlRoot == null || windowContent.XamlRoot == null) return;
+                try
+                {
+                    var at = selector.TransformToVisual(windowContent).TransformPoint(new Windows.Foundation.Point());
+                    double targetWidth = Math.Max(184, selector.ActualWidth);
+                    double targetLeft = at.X;
+                    double targetTop = at.Y + (selector.ActualHeight - surface.Height) / 2;
+                    if (double.IsNaN(surface.Width) || Math.Abs(surface.Width - targetWidth) > 0.5)
+                        surface.Width = targetWidth;
+                    double currentLeft = Canvas.GetLeft(surface);
+                    if (double.IsNaN(currentLeft) || Math.Abs(currentLeft - targetLeft) > 0.5)
+                        Canvas.SetLeft(surface, targetLeft);
+                    double currentTop = Canvas.GetTop(surface);
+                    if (double.IsNaN(currentTop) || Math.Abs(currentTop - targetTop) > 0.5)
+                        Canvas.SetTop(surface, targetTop);
+                }
+                catch (Exception ex) when (ex is ArgumentException || ex is COMException || ex is InvalidOperationException)
+                { }
             }
 
             var rowButtons = new List<Button>(effects.Length);
@@ -2420,7 +2546,7 @@ namespace OffWorkWidget.WinUI
                 }
                 viewer.Focus(FocusState.Programmatic);
             };
-            overlay.LayoutUpdated += (_, __) => { if (ready) PositionOverlay(); };
+            overlay.LayoutUpdated += (_, __) => { if (ready && !windowClosed) PositionOverlay(); };
             Closed += (_, __) => { ready = false; StopMotion(); };
             return selector;
         }

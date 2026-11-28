@@ -62,13 +62,19 @@ public sealed partial class SettingsWindow
             AutomationProperties.SetHelpText(slider,
                 $"未投喂 {Koi3DHungerPolicy.ReminderStartHours(hours):0.#} 小时开始跃水提醒，之后每 3–5 分钟随机跃水；{hours:0.#} 小时跟随鼠标。靠近鱼缸暂停跃水。");
         }
-        slider.ValueChanged += (_, __) =>
+        int saveRevision = 0;
+        bool syncingSlider = false;
+        slider.ValueChanged += async (_, __) =>
         {
-            if (windowClosed) return;
-            try { privacy.SetKoi3DHungryFollowHours(slider.Value); }
+            if (windowClosed || syncingSlider) return;
+            int revision = ++saveRevision;
+            double value = slider.Value;
+            try { await privacy.WriteAsync(writer => writer.SetKoi3DHungryFollowHours(value)); }
             catch (IOException) { showNotice("保存失败，请稍后重试。"); }
-            slider.Value = privacy.Koi3DHungryFollowHours;
-            Sync();
+            if (windowClosed || revision != saveRevision) return;
+            syncingSlider = true;
+            try { slider.Value = privacy.Koi3DHungryFollowHours; Sync(); }
+            finally { syncingSlider = false; }
         };
         Sync();
         return content;

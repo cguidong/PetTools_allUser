@@ -201,9 +201,10 @@ namespace OffWorkWidget.WinUI
                 coordinate.Text = IsPreviewCentered() ? "当前位置：屏幕居中" : $"当前位置：{p.X}，{p.Y}";
             }
             bool resizing = false;
-            appWindow.Changed += (_, e) =>
+            bool previewDragging = false;
+            long lastPreviewTextAt = 0;
+            void SyncPreviewSizeAndText()
             {
-                if (!e.DidPositionChange && !e.DidSizeChange) return;
                 if (!resizing)
                 {
                     var work = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
@@ -216,8 +217,23 @@ namespace OffWorkWidget.WinUI
                     }
                 }
                 RefreshPreview();
+            }
+            appWindow.Changed += (_, e) =>
+            {
+                if (!e.DidPositionChange && !e.DidSizeChange) return;
+                if (previewDragging && !e.DidSizeChange)
+                {
+                    long now = Environment.TickCount64;
+                    if (now - lastPreviewTextAt >= 33)
+                    {
+                        lastPreviewTextAt = now;
+                        var p = appWindow.Position;
+                        coordinate.Text = $"当前位置：{p.X}，{p.Y}";
+                    }
+                    return;
+                }
+                SyncPreviewSizeAndText();
             };
-            bool previewDragging = false;
             ScreenPoint dragStart = default;
             PointInt32 windowStart = default, lastPreviewPos = default;
             EventHandler<object>? previewDragTick = null;
@@ -226,6 +242,7 @@ namespace OffWorkWidget.WinUI
                 if (!previewDragging) return;
                 previewDragging = false;
                 if (previewDragTick != null) CompositionTarget.Rendering -= previewDragTick;
+                SyncPreviewSizeAndText();
             }
             previewDragTick = (_, __) =>
             {
@@ -707,17 +724,48 @@ namespace OffWorkWidget.WinUI
             labels.Children.Add(new TextBlock { Text = "开机启动", FontSize = 14, Foreground = inkBrush, TextWrapping = TextWrapping.Wrap });
             var hint = new TextBlock { Text = "登录后自动显示挂件", FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap };
             labels.Children.Add(hint);
-            bool canRead = true;
-            try { startupInitiallyEnabled = StartupRegistration.IsEnabled(); }
-            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
-            { canRead = false; hint.Text = "无法读取启动项，请检查系统权限后重试。"; }
+            bool canRead = !StoreEnvironment.IsPackaged;
+            if (!StoreEnvironment.IsPackaged)
+            {
+                try { startupInitiallyEnabled = StartupRegistration.IsEnabled(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+                { canRead = false; hint.Text = "无法读取启动项，请检查系统权限后重试。"; }
+            }
             startup = CreateGreenSwitch(startupInitiallyEnabled);
             startup.IsEnabled = canRead;
+            if (StoreEnvironment.IsPackaged)
+            {
+                _ = LoadPackagedStartupStateAsync(hint);
+            }
             startup.VerticalAlignment = VerticalAlignment.Center;
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(startup, "开机启动");
             row.Children.Add(labels);
             Grid.SetColumn(startup, 1); row.Children.Add(startup);
             return row;
+        }
+
+        async Task LoadPackagedStartupStateAsync(TextBlock hint)
+        {
+            try
+            {
+                bool enabled = await StartupRegistration.IsEnabledAsync();
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (windowClosed || startup == null) return;
+                    startupInitiallyEnabled = enabled;
+                    startup.IsOn = enabled;
+                    startup.IsEnabled = true;
+                });
+            }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (windowClosed || startup == null) return;
+                    startup.IsEnabled = false;
+                    hint.Text = "无法读取启动项，请检查系统权限后重试。";
+                });
+            }
         }
     }
 }

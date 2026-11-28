@@ -113,6 +113,7 @@ public sealed partial class MainWindow
         dragAnchorX = point.Position.X / PhysicalScale;
         dragAnchorY = point.Position.Y / PhysicalScale;
         lastDragVelSampleAt = elapsed.ElapsedMilliseconds;
+        lastDragVelSampleSec = elapsed.Elapsed.TotalSeconds;
         lastDragPosition = initialWindowPos;
         initialCursor = pressCursor;
         e.Handled = true;
@@ -210,12 +211,14 @@ public sealed partial class MainWindow
             if (moveMs >= 4) GlassProfile.Event($"drag-move {moveMs:F1}ms");
         }
         long velNow = elapsed.ElapsedMilliseconds;
+        double velNowSec = elapsed.Elapsed.TotalSeconds;
         double velScale = dragDpi / 96.0 * PhysicalScale;
         (dragVelX, dragVelY) = WidgetDragPhysics.SmoothVelocity(
             dragVelX, dragVelY,
             position.X - lastDragPosition.X, position.Y - lastDragPosition.Y,
-            velScale, (velNow - lastDragVelSampleAt) / 1000.0);
+            velScale, Math.Max(0.002, velNowSec - lastDragVelSampleSec));
         lastDragVelSampleAt = velNow;
+        lastDragVelSampleSec = velNowSec;
         lastDragPosition = position;
         dragMoved = true;
         if (firstMove)
@@ -298,6 +301,9 @@ public sealed partial class MainWindow
         renderEraseMonitor.WindowMessageReceived += OnPetEnterKeyMessage;
     }
 
+    bool viewportUpdatePending;
+    double lastDragVelSampleSec;
+    double hoverEffectStartMs, hoverEffectReadyMs;
     void OnEraseBackground(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
         if (disposed) return;
@@ -308,7 +314,15 @@ public sealed partial class MainWindow
             args.Result = DefSubclassProc(args.Message.Hwnd, args.Message.MessageId, args.Message.WParam, args.Message.LParam);
             args.Handled = true;
             ClearTransparentHostBackground();
-            UpdateRenderViewport();
+            if (!viewportUpdatePending)
+            {
+                viewportUpdatePending = true;
+                DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, () =>
+                {
+                    viewportUpdatePending = false;
+                    if (!disposed && !exiting) UpdateRenderViewport();
+                });
+            }
             return;
         }
         if (args.Message.MessageId != 0x0014 /* WM_ERASEBKGND */) return;
@@ -1094,6 +1108,7 @@ public sealed partial class MainWindow
     {
         hoverEffectStyle = HoverEffects.Normalize(style);
         hoverEffectStartTick = startTick;
+        hoverEffectStartMs = elapsed.Elapsed.TotalMilliseconds - Math.Max(0L, Environment.TickCount64 - startTick);
         hoverEffectReady = false;
         hoverBloomStoryboard?.Stop();
         UpdateHoverEffectTheme();
@@ -1145,6 +1160,7 @@ public sealed partial class MainWindow
         if (!hoverEffectVisible || hoverEffectReady) return;
         hoverEffectReady = true;
         hoverEffectReadyAt = Environment.TickCount64;
+        hoverEffectReadyMs = elapsed.Elapsed.TotalMilliseconds;
         UpdateHoverEffectTheme();
         ApplyHoverEffectStyle(true);
         if (hoverRipple1 != null) { hoverRipple1.Opacity = 0; if (hoverRipple1Scale != null) hoverRipple1Scale.ScaleX = hoverRipple1Scale.ScaleY = .9; }
@@ -1179,13 +1195,14 @@ public sealed partial class MainWindow
             hoverEffectTransform.TranslateX = point.X - 60;
             hoverEffectTransform.TranslateY = point.Y - 60;
         }
-        long now = Environment.TickCount64;
+        double nowMs = elapsed.Elapsed.TotalMilliseconds;
+        double hoverElapsedMs = Math.Max(0, nowMs - hoverEffectStartMs);
         UpdateHoverEffectTheme();
-        hoverEffectRoot.Opacity = Math.Min(1, Math.Max(0, (now - hoverEffectStartTick) / 180.0));
+        hoverEffectRoot.Opacity = Math.Min(1, hoverElapsedMs / 180.0);
         string style = hoverEffectStyle;
         if (!hoverEffectReady)
         {
-            double progress = Math.Clamp((now - hoverEffectStartTick) / (double)(HoverDragDelaySeconds * 1000), 0, 1);
+            double progress = Math.Clamp(hoverElapsedMs / (HoverDragDelaySeconds * 1000.0), 0, 1);
             if (style == HoverEffects.Halo)
             {
                 if (hoverHaloVisual != null) hoverHaloVisual.Opacity = .12 + .4 * progress;
@@ -1210,7 +1227,7 @@ public sealed partial class MainWindow
         }
         else
         {
-            double readyElapsed = now - hoverEffectReadyAt;
+            double readyElapsed = Math.Max(0, nowMs - hoverEffectReadyMs);
 
             double appear = 1 - Math.Pow(1 - Math.Clamp(readyElapsed / 340.0, 0, 1), 3);
             double breath = .5 + .5 * Math.Sin(readyElapsed / 2600.0 * Math.PI * 2);

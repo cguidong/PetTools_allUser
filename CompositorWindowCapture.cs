@@ -301,7 +301,7 @@ internal static class CompositorWindowCapture
             }
             catch (Exception ex) { Fail(ex); }
         }
-        void Fail(Exception error)
+        void Fail(Exception error, bool deferRelease = false)
         {
             // A denied/unsupported source must not recreate D3D devices every sampling tick.
             lock (gate)
@@ -321,7 +321,7 @@ internal static class CompositorWindowCapture
             Volatile.Write(ref closed, true);
             Volatile.Write(ref lastError, error.Message);
             if (GlassProfile.Enabled) GlassProfile.Event("source-fail " + ClassName(Handle) + " " + error.GetType().Name);
-            Dispose("failure-" + error.GetType().Name);
+            Dispose("failure-" + error.GetType().Name, deferRelease);
         }
         internal bool IsStarting => !Volatile.Read(ref disposed) && !Volatile.Read(ref closed) &&
             Environment.TickCount64 - createdAt < 500;
@@ -428,10 +428,11 @@ internal static class CompositorWindowCapture
         }
 
         void ItemClosed(GraphicsCaptureItem sender, object args)
-        { Volatile.Write(ref closed, true); Dispose("item-closed"); }
+        { Volatile.Write(ref closed, true); Dispose("item-closed", deferRelease: true); }
 
         void FrameArrived(Direct3D11CaptureFramePool sender, object args)
         {
+            Exception? failedEx = null;
             lock (sync)
             {
                 if (disposed) return;
@@ -453,8 +454,9 @@ internal static class CompositorWindowCapture
                         _ = Task.Run(ReadFramesAsync);
                     }
                 }
-                catch (Exception ex) { Fail(ex); }
+                catch (Exception ex) { failedEx = ex; }
             }
+            if (failedEx != null) Fail(failedEx, deferRelease: true);
         }
 
         async Task ReadFramesAsync()
@@ -612,8 +614,9 @@ internal static class CompositorWindowCapture
             SetCaptureRate(false);
         }
         public void Dispose() => Dispose("unspecified");
-        internal void Dispose(string reason)
+        internal void Dispose(string reason, bool deferRelease = false)
         {
+            Action? releaseAction = null;
             lock (sync)
             {
                 if (disposed) return;
@@ -623,22 +626,43 @@ internal static class CompositorWindowCapture
                 var oldGpu = Interlocked.Exchange(ref latestGpu, null);
                 oldGpu?.Dispose();
                 if (latest != null) { Interlocked.Add(ref cachedPixels, -latest.PixelCount); latest.Dispose(); latest = null; }
-                if (!inFlight) ReleaseResources();
+                if (!inFlight) releaseAction = DetachResourcesLocked();
             }
+            if (releaseAction != null)
+            {
+                if (deferRelease) _ = ThreadPool.QueueUserWorkItem(_ => releaseAction());
+                else releaseAction();
+            }
+        }
+
+        Action? DetachResourcesLocked()
+        {
+            var localItem = item;
+            var localPool = pool;
+            var localSession = session;
+            var localCrop = crop;
+            var localDevice = ownsDevice ? device : null;
+            session = null; pool = null; device = null; item = null; crop = null;
+            if (localItem == null && localPool == null && localSession == null && localCrop == null && localDevice == null)
+                return null;
+            return () =>
+            {
+                if (localItem != null) { try { localItem.Closed -= ItemClosed; } catch { } }
+                if (localPool != null) { try { localPool.FrameArrived -= FrameArrived; } catch { } }
+                if (localSession != null) Trace("session-close");
+                try { localSession?.Dispose(); } catch { }
+                try { localPool?.Dispose(); } catch { }
+                try { localCrop?.Dispose(); } catch { }
+                try { localDevice?.Dispose(); } catch { }
+                if (localItem != null) { try { ((IWinRTObject)localItem).NativeObject.Dispose(); } catch { } }
+            };
         }
 
         void ReleaseResources()
         {
-            if (item != null) { try { item.Closed -= ItemClosed; } catch { } }
-            if (pool != null) { try { pool.FrameArrived -= FrameArrived; } catch { } }
-            if (session != null) Trace("session-close");
-            try { session?.Dispose(); } catch { }
-
-            try { pool?.Dispose(); } catch { }
-            try { crop?.Dispose(); } catch { }
-            if (ownsDevice) { try { device?.Dispose(); } catch { } }
-            if (item != null) { try { ((IWinRTObject)item).NativeObject.Dispose(); } catch { } }
-            session = null; pool = null; device = null; item = null; crop = null;
+            var releaseAction = DetachResourcesLocked();
+            if (releaseAction != null)
+                _ = ThreadPool.QueueUserWorkItem(_ => releaseAction());
         }
     }
 

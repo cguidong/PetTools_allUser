@@ -25,7 +25,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
     int hungryAppearanceVariant;
     float hungryAppearanceScale = 0.85f;
     int HungryFishIndex => Math.Clamp(hungryFishIndex, 0, Math.Max(0, bigKois.Count - 1));
-    (float NormX, float DirX)? pendingBreachLand;
+    (float NormX, float DirX, Vector2? CursorTarget)? pendingBreachLand;
     float returnMinNormX = 0.20f, returnMaxNormX = 0.80f, returnCenterNormY = 0.22f, returnWaterNormY = 0.13f;
 
     public bool HungryFishAway => hungryFishAway;
@@ -201,18 +201,18 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         return false;
     }
 
-    public void CompleteBreachLanding(float normX, float dirX)
+    public void CompleteBreachLanding(float normX, float dirX, Vector2? cursorTarget = null)
     {
         lock (inputLock)
         {
             breachApproachVersion++;
             breachApproachActive = false;
             breachLaunchReady = false;
-            pendingBreachLand = (Math.Clamp(normX, 0.14f, 0.86f), dirX >= 0f ? 1f : -1f);
+            pendingBreachLand = (Math.Clamp(normX, 0.14f, 0.86f), dirX >= 0f ? 1f : -1f, cursorTarget);
         }
     }
 
-    void ApplyBreachLanding(float normX, float dirX)
+    void ApplyBreachLanding(float normX, float dirX, Vector2? cursorTarget)
     {
         if (bigKois.Count == 0) return;
         var koi = bigKois[HungryFishIndex];
@@ -225,10 +225,45 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         koi.Roll = 0f;
         koi.Dir = koi.SmoothDir = new Vector3(dirX * MathF.Cos(koi.Pitch), MathF.Sin(koi.Pitch), 0f);
         GetSafeTankBounds(z, koi.SmoothDir, koi.BodyLen * 0.5f * scale, koi.TailLen * scale, 0.38f * scale,
-            out float maxX, out _, out float maxY, out _, out _);
+            out float maxX, out float minY, out float maxY, out _, out _);
         worldX = Math.Clamp(worldX, -maxX, maxX);
         koi.Pos = new Vector3(worldX, maxY - 0.02f, z);
         koi.Vel = new Vector3(dirX * 1.15f, -1.65f, -0.18f);
+        koi.CursorReturnTarget = null;
+        if (cursorTarget is Vector2 cursor && float.IsFinite(cursor.X) && float.IsFinite(cursor.Y))
+        {
+            GetCameraRay(Math.Clamp(cursor.X, 0f, 1f) * 2f - 1f, 1f - Math.Clamp(cursor.Y, 0f, 1f) * 2f,
+                out Vector3 cursorOrigin, out Vector3 cursorRay);
+            if (MathF.Abs(cursorRay.Z) > 0.001f)
+            {
+                float distance = (z - cursorOrigin.Z) / cursorRay.Z;
+                if (distance > 0f && float.IsFinite(distance))
+                {
+                    Vector3 target = cursorOrigin + cursorRay * distance;
+                    target = new Vector3(Math.Clamp(target.X, -maxX, maxX),
+                        Math.Clamp(target.Y, minY, MathF.Max(minY, maxY - 0.15f)), z);
+                    Vector3 heading = Koi3DInteractionMotion.CursorReturnHeading(koi.Pos, target, koi.SmoothDir);
+                    koi.Vel = heading * 1.75f;
+                    ClampPositionToTank(ref koi.Pos, ref koi.Vel, heading,
+                        koi.BodyLen * 0.5f * scale, koi.TailLen * scale, 0.38f * scale);
+                    // A steeper dive changes body clearance. Keep the target
+                    // below that adjusted entry position, including top-edge hovers.
+                    GetSafeTankBounds(z, heading, koi.BodyLen * 0.5f * scale, koi.TailLen * scale, 0.38f * scale,
+                        out float entryMaxX, out float entryMinY, out float entryMaxY, out _, out _);
+                    target = new Vector3(Math.Clamp(target.X, -entryMaxX, entryMaxX),
+                        Math.Clamp(target.Y, entryMinY, MathF.Max(entryMinY, entryMaxY - 0.15f)), z);
+                    koi.CursorReturnTarget = target;
+                    heading = Koi3DInteractionMotion.CursorReturnHeading(koi.Pos, target, heading);
+                    koi.Yaw = MathF.Atan2(-heading.Z, heading.X);
+                    koi.Pitch = MathF.Asin(Math.Clamp(heading.Y, -0.94f, 0.94f));
+                    koi.Dir = koi.SmoothDir = new Vector3(MathF.Cos(koi.Yaw) * MathF.Cos(koi.Pitch),
+                        MathF.Sin(koi.Pitch), -MathF.Sin(koi.Yaw) * MathF.Cos(koi.Pitch));
+                    koi.Vel = heading * 1.75f;
+                    koi.LastYaw = koi.Yaw;
+                    koi.YawRate = 0f;
+                }
+            }
+        }
         koi.State = KoiBehavior.Cruise;
         koi.FeedTarget = null;
         koi.FeedCooldown = 2f;
@@ -237,6 +272,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         koi.EdgeCooldown = 1.6f;
         koi.SwimEffort = 1.4f;
         koi.WanderTarget = new Vector3(Math.Clamp(worldX + dirX * 1.6f, -maxX * 0.8f, maxX * 0.8f), -0.45f, -0.35f);
+        if (koi.CursorReturnTarget is Vector3 cursorWorld) koi.WanderTarget = cursorWorld;
         koi.WanderTimer = 2.6f;
         koi.OrbitTurn = koi.NoProgressTimer = 0f;
         koi.ProgressAnchor = koi.OrbitAnchor = koi.Pos;

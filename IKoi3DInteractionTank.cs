@@ -1,4 +1,5 @@
 #nullable enable
+using System.Numerics;
 namespace OffWorkWidget.WinUI;
 
 internal enum Koi3DExitIntent { BreachJump, FollowCursor }
@@ -12,7 +13,7 @@ internal interface IKoi3DInteractionTank
     void RequestBreachApproach(Koi3DExitIntent intent = Koi3DExitIntent.BreachJump);
     void CancelBreachApproach();
     bool TryConsumeBreachLaunch(out float normX, out float dirX, out float normY, out float waterNormY);
-    void CompleteBreachLanding(float normX, float dirX);
+    void CompleteBreachLanding(float normX, float dirX, Vector2? cursorTarget = null);
     void GetBreachSurfaceBounds(out float minX, out float maxX);
     void PrepareCursorReturn(float preferredNormX, out float normX, out float normY);
 }

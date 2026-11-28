@@ -82,18 +82,15 @@ public sealed partial class MainWindow
         // Leave WM_INPUT unhandled so the original window procedure can clean it up.
     }
 
-    void FlushActivityCoins(bool closing = false)
+    void FlushActivityCoins()
     {
-        if (!closing && (disposed || exiting)) return;
-        if (activityBatch != null && (closing || activityBatch.IsCompleted))
+        if (disposed || exiting) return;
+        if (activityBatch != null && activityBatch.IsCompleted)
         {
             try
             {
-                if (!closing || activityBatch.Wait(400))
-                {
-                    emittedCoins = Math.Max(emittedCoins, activityBatch.GetAwaiter().GetResult());
-                    if (!closing) privacy.NotifyBalanceChanged();
-                }
+                emittedCoins = Math.Max(emittedCoins, activityBatch.GetAwaiter().GetResult());
+                privacy.NotifyBalanceChanged();
             }
             catch (ObjectDisposedException) { }
             catch (Exception error)
@@ -109,30 +106,39 @@ public sealed partial class MainWindow
         }
         long now = elapsed.ElapsedMilliseconds;
         long flushInterval = settingsWindow != null ? 1_500 : 30_000;
-        if (!closing && nextActivityFlush > now + flushInterval)
+        if (nextActivityFlush > now + flushInterval)
             nextActivityFlush = now + flushInterval;
-        if (!closing && now < nextActivityFlush) return;
+        if (now < nextActivityFlush) return;
         nextActivityFlush = now + flushInterval;
         if (pendingActivityCoins == 0 || activityBatch != null) return;
-        if (closing)
-        {
-            try { privacy.AddCoins(pendingActivityCoins); }
-            catch (IOException error) { App.RecordEvent("Activity coins exit save failed: " + error.GetType().Name); }
-            return;
-        }
-
         int count = activityBatchCount = pendingActivityCoins;
         pendingActivityCoins = 0;
-        activityBatch = Task.Run(() =>
-        {
-            using var store = new PrivacyStore(Path.Combine(dataFolder, "privacy.db"), 0);
-            return store.AddCoins(count);
-        });
+        activityBatch = privacy.WriteAsync(store => store.AddCoins(count), PrivacyStore.Changes.None);
         activityBatch.ContinueWith(_ =>
         {
             if (!disposed && !exiting)
                 DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) FlushActivityCoins(); });
         }, TaskScheduler.Default);
+    }
+
+    async Task FlushActivityCoinsForExitAsync()
+    {
+        if (activityBatch != null)
+        {
+            try { emittedCoins = Math.Max(emittedCoins, await activityBatch); }
+            catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error))
+            {
+                pendingActivityCoins = (int)Math.Min(int.MaxValue, (long)pendingActivityCoins + activityBatchCount);
+                App.RecordFailure(error);
+            }
+            activityBatch = null;
+            activityBatchCount = 0;
+        }
+        int count = pendingActivityCoins;
+        pendingActivityCoins = 0;
+        if (count == 0) return;
+        try { await privacy.WriteAsync(store => store.AddCoins(count), PrivacyStore.Changes.None); }
+        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error)) { App.RecordFailure(error); }
     }
 
     void EarnFromWidgetClick(Windows.Foundation.Point point)

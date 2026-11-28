@@ -233,7 +233,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         workerThread = new Thread(WorkerLoop)
         {
             IsBackground = true,
-            Priority = ThreadPriority.BelowNormal,
+            Priority = ThreadPriority.Normal,
             Name = "Koi3DAquariumWorker"
         };
         workerThread.Start();
@@ -699,7 +699,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             ((double Scale, int Variant, int Gender)[] Fish, float Familiarity)? pendingColony = null;
             int celebrationLevel = 0;
             int pingFishIndex = -1;
-            (float NormX, float DirX)? landReq = null;
+            (float NormX, float DirX, Vector2? CursorTarget)? landReq = null;
 
             lock (inputLock)
             {
@@ -764,7 +764,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             }
             if (celebrationLevel > 0) TriggerCelebration(celebrationLevel);
             if (pingFishIndex >= 0) TriggerPingFish(pingFishIndex);
-            if (landReq.HasValue) ApplyBreachLanding(landReq.Value.NormX, landReq.Value.DirX);
+            if (landReq.HasValue) ApplyBreachLanding(landReq.Value.NormX, landReq.Value.DirX, landReq.Value.CursorTarget);
             if (doClick && ProcessClick(clickNx, clickNy)) onFoodDropped?.Invoke();
 
             float speedMul = (float)Math.Clamp(parameters.Speed, 0.3, 2.2);
@@ -1278,6 +1278,14 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             koi.TailLen * koiScale, 0.38f * koiScale);
         koi.FeedCooldown = MathF.Max(0f, koi.FeedCooldown - dt);
         koi.BreachRecoveryTimer = MathF.Max(0f, koi.BreachRecoveryTimer - dt);
+        if (koi.BreachRecoveryTimer <= 0f) koi.CursorReturnTarget = null;
+        if (koi.CursorReturnTarget is Vector3 reachedTarget && Vector3.DistanceSquared(koi.Pos, reachedTarget) < 0.16f)
+        {
+            // A top-edge hover can produce a nearby safe target. Once reached,
+            // resume swimming instead of overshooting and turning back upward.
+            koi.CursorReturnTarget = null;
+            koi.BreachRecoveryTimer = 0f;
+        }
         koi.EscapeTimer = breachApproachActive ? 0f : MathF.Max(0f, koi.EscapeTimer - dt);
         if (Vector3.DistanceSquared(koi.Pos, koi.ProgressAnchor) > 0.22f * 0.22f)
         {
@@ -1339,7 +1347,9 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
 
         if (koi.BreachRecoveryTimer > 0f)
         {
-            desired = SafeNormalize(new Vector3(MathF.Cos(koi.Yaw) * 0.65f, -0.70f, -0.15f), -Vector3.UnitY);
+            desired = koi.CursorReturnTarget is Vector3 returnTarget
+                ? Koi3DInteractionMotion.CursorReturnHeading(koi.Pos, returnTarget, koi.SmoothDir)
+                : SafeNormalize(new Vector3(MathF.Cos(koi.Yaw) * 0.65f, -0.70f, -0.15f), -Vector3.UnitY);
             targetSpeed = 1.65f;
             steerResp = 4.2f;
         }
@@ -1704,7 +1714,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         while (yaw > MathF.PI) yaw -= MathF.Tau;
         while (yaw < -MathF.PI) yaw += MathF.Tau;
 
-        float pitchLimit = koi.BreachRecoveryTimer > 0f ? 0.48f : 0.28f;
+        float pitchLimit = koi.BreachRecoveryTimer > 0f ? (koi.CursorReturnTarget.HasValue ? 0.94f : 0.48f) : 0.28f;
         float targetPitch = MathF.Asin(Math.Clamp(koi.Dir.Y, -pitchLimit, pitchLimit));
         float maxPitchStep = (koi.State == KoiBehavior.Flee ? 1.8f : 0.95f) * dt;
         float pitchStep = Math.Clamp((targetPitch - koi.Pitch) * MathF.Min(1f, dt * 3.0f), -maxPitchStep, maxPitchStep);
@@ -2474,8 +2484,6 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     {
         bool opaqueTank = tankOpacity >= 100;
         bool classicWater = waterStyle == 1;
-        byte[] activeBg = classicWater ? (light ? bgLightClassic : bgDarkClassic) : (light ? bgLight : bgDark);
-        Buffer.BlockCopy(activeBg, 0, workBuffer, 0, workBuffer.Length);
         Array.Fill(zBuffer, float.PositiveInfinity);
 
         Vector3 keyDir = Vector3.Normalize(new Vector3(0.32f, 0.86f, 0.48f));
@@ -2487,19 +2495,28 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         const float lightRestRockFogDensity = 0.022f;
         const float lightRestSceneryFogDensity = 0.018f;
 
-        DrawGodRays(light);
-        DrawTexturedMesh(floorMesh, Matrix4x4.CreateTranslation(0f, FloorY - 0.12f, 0f), substrateTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: light ? 0.14f : 0.28f);
-        DrawKoiFloorShadow(light);
-        // Smoothly scale ONLY the water wall/floor opacity from 0..100% while keeping koi, rocks, plants & bubbles razor-sharp!
-        if (!opaqueTank)
+        float tankT = Math.Clamp(tankOpacity / 100f, 0f, 1f);
+        byte bgAlpha = opaqueTank ? (byte)255 : (byte)Math.Clamp((int)MathF.Round(tankT * tankT * 255f), 0, 255);
+        if (bgAlpha == 0)
         {
-            float t = Math.Clamp(tankOpacity / 100f, 0f, 1f);
-            // Smooth perceptual curve so 0% is pure clear glass and 80-95% stays crisp without milky haze
-            byte bgAlpha = (byte)Math.Clamp((int)MathF.Round(t * t * 255f), 0, 255);
-            fixed (byte* fbBg = workBuffer)
+            // 0% water opacity fast path: skip hidden water wall/floor/god-ray rasterization completely
+            Array.Clear(workBuffer, 0, workBuffer.Length);
+        }
+        else
+        {
+            byte[] activeBg = classicWater ? (light ? bgLightClassic : bgDarkClassic) : (light ? bgLight : bgDark);
+            Buffer.BlockCopy(activeBg, 0, workBuffer, 0, workBuffer.Length);
+            DrawGodRays(light);
+            DrawTexturedMesh(floorMesh, Matrix4x4.CreateTranslation(0f, FloorY - 0.12f, 0f), substrateTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: light ? 0.14f : 0.28f);
+            DrawKoiFloorShadow(light);
+            // Smoothly scale ONLY the water wall/floor opacity from 0..100% while keeping koi, rocks, plants & bubbles razor-sharp!
+            if (!opaqueTank)
             {
-                int totalBytes = width * height * 4;
-                for (int idx = 3; idx < totalBytes; idx += 4) fbBg[idx] = bgAlpha;
+                fixed (byte* fbBg = workBuffer)
+                {
+                    int totalBytes = width * height * 4;
+                    for (int idx = 3; idx < totalBytes; idx += 4) fbBg[idx] = bgAlpha;
+                }
             }
         }
 
@@ -4033,10 +4050,10 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             ? (light ? new Vector3(178, 198, 194) : new Vector3(28, 55, 61))
             : (light ? new Vector3(204, 227, 238) : new Vector3(24, 62, 78));
         Vector3 cMid = classic
-            ? (light ? new Vector3(146, 172, 168) : new Vector3(14, 34, 40))
+            ? (light ? new Vector3(157, 183, 179) : new Vector3(14, 34, 40))
             : (light ? new Vector3(184, 214, 228) : new Vector3(11, 35, 50));
         Vector3 cBot = classic
-            ? (light ? new Vector3(106, 134, 132) : new Vector3(6, 17, 21))
+            ? (light ? new Vector3(122, 150, 148) : new Vector3(6, 17, 21))
             : (light ? new Vector3(146, 182, 198) : new Vector3(5, 16, 27));
 
         for (int y = 0; y < h; y++)
@@ -4052,7 +4069,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
                 float m1 = MathF.Exp(-((fx - 0.57f) * (fx - 0.57f) / 0.16f + (fy - 0.22f) * (fy - 0.22f) / 0.18f));
                 float m2 = MathF.Exp(-((fx - 0.22f) * (fx - 0.22f) / 0.12f + (fy - 0.72f) * (fy - 0.72f) / 0.14f));
                 Vector3 col = light
-                    ? Vector3.Lerp(baseCol, classic ? new Vector3(110, 134, 134) : new Vector3(162, 198, 214), m1 * 0.09f + m2 * 0.07f)
+                    ? Vector3.Lerp(baseCol, classic ? new Vector3(124, 148, 148) : new Vector3(162, 198, 214), m1 * 0.09f + m2 * 0.07f)
                     : Vector3.Lerp(baseCol, classic ? new Vector3(110, 178, 172) : new Vector3(68, 152, 178), m1 * 0.15f + m2 * 0.07f);
 
                 // Subtle diagonal Tyndall underwater god rays from upper-right water surface (zero runtime cost).
@@ -4663,6 +4680,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         internal required Vector3[] BodyOrig, TailOrig, DorsalOrig, PecOrig;
         internal float BodyLen, BodyH, TailLen;
         internal Vector3 Pos, Vel, Dir, SmoothDir, FleeTarget, WanderTarget;
+        internal Vector3? CursorReturnTarget;
         internal KoiBehavior State = KoiBehavior.Cruise;
         internal FoodPellet? FeedTarget, BlockedFeedTarget;
         internal float FeedStallTimer, BestMouthDistance = float.PositiveInfinity;

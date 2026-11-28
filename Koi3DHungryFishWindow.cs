@@ -3,6 +3,7 @@ using System;
 using System.Diagnostics;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Windows.Graphics;
 
 namespace OffWorkWidget.WinUI;
@@ -35,6 +36,7 @@ internal sealed partial class Koi3DHungryFishWindow
 
     bool isShown;
     bool shutdown;
+    bool layerRaiseQueued;
     // 3D Koi animation state
     float wagPhase;
     float curYaw;
@@ -50,7 +52,15 @@ internal sealed partial class Koi3DHungryFishWindow
         public bool Active;
     }
     readonly SplashDrop[] drops = new SplashDrop[22];
+    readonly SplashDrop[] workerDrops = new SplashDrop[22];
+    readonly byte[] frameBufA = new byte[BufW * BufH * 4];
+    readonly byte[] frameBufB = new byte[BufW * BufH * 4];
+    readonly object soloRenderGate = new();
     byte[]? edgeMask;
+    byte[]? readyFrame;
+    byte[]? presentedFrame;
+    bool useBufA = true;
+    int renderInFlight;
 
     internal Koi3DHungryFishWindow()
     {
@@ -114,12 +124,62 @@ internal sealed partial class Koi3DHungryFishWindow
 
     void PresentFrame(int dstX, int dstY, int variant, float wagAmp, float swimEffort, float scale, bool lightTheme, float alpha)
     {
-        if (soloRenderer == null || hwnd == IntPtr.Zero || dibBits == IntPtr.Zero) return;
-        byte[] bgra = soloRenderer.RenderTransparentSoloKoi(
-            variant, wagPhase, wagAmp, curBend, swimEffort, curYaw, curPitch, curRoll, scale, lightTheme, alpha);
-        SoftenSilhouetteEdges(bgra);
-        RenderDropsOntoBuffer(bgra, lightTheme);
-        Marshal.Copy(bgra, 0, dibBits, bgra.Length);
+        var renderer = soloRenderer;
+        if (renderer == null || hwnd == IntPtr.Zero || dibBits == IntPtr.Zero || shutdown) return;
+
+        byte[]? frameToPresent = Interlocked.Exchange(ref readyFrame, null);
+        if (frameToPresent == null && presentedFrame == null)
+        {
+            // Render first frame synchronously so the overlay never flashes blank on initial show.
+            lock (soloRenderGate)
+            {
+                if (shutdown || soloRenderer == null) return;
+                byte[] src = soloRenderer.RenderTransparentSoloKoi(
+                    variant, wagPhase, wagAmp, curBend, swimEffort, curYaw, curPitch, curRoll, scale, lightTheme, alpha);
+                SoftenSilhouetteEdges(src);
+                RenderDropsOntoBuffer(src, lightTheme);
+                frameToPresent = frameBufA;
+                Buffer.BlockCopy(src, 0, frameToPresent, 0, Math.Min(src.Length, frameToPresent.Length));
+            }
+        }
+        else if (Interlocked.CompareExchange(ref renderInFlight, 1, 0) == 0)
+        {
+            float pWagPhase = wagPhase, pCurBend = curBend, pCurYaw = curYaw, pCurPitch = curPitch, pCurRoll = curRoll;
+            Array.Copy(drops, workerDrops, drops.Length);
+            byte[] targetBuf = useBufA ? frameBufB : frameBufA;
+            useBufA = !useBufA;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                try
+                {
+                    lock (soloRenderGate)
+                    {
+                        if (shutdown || soloRenderer == null) return;
+                        byte[] src = soloRenderer.RenderTransparentSoloKoi(
+                            variant, pWagPhase, wagAmp, pCurBend, swimEffort, pCurYaw, pCurPitch, pCurRoll, scale, lightTheme, alpha);
+                        SoftenSilhouetteEdges(src);
+                        RenderDropsOntoBuffer(src, lightTheme, workerDrops);
+                        Buffer.BlockCopy(src, 0, targetBuf, 0, Math.Min(src.Length, targetBuf.Length));
+                        Volatile.Write(ref readyFrame, targetBuf);
+                    }
+                }
+                catch { }
+                finally
+                {
+                    Interlocked.Exchange(ref renderInFlight, 0);
+                }
+            });
+        }
+
+        if (frameToPresent != null)
+        {
+            presentedFrame = frameToPresent;
+            Marshal.Copy(frameToPresent, 0, dibBits, frameToPresent.Length);
+        }
+        else if (presentedFrame == null)
+        {
+            return;
+        }
 
         var ptDst = new POINT { X = dstX, Y = dstY };
         var ptSrc = new POINT { X = 0, Y = 0 };
@@ -138,6 +198,43 @@ internal sealed partial class Koi3DHungryFishWindow
             SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, dstX, dstY, BufW, BufH, 0x0010 | 0x0040 /* SWP_NOACTIVATE | SWP_SHOWWINDOW */);
             isShown = true;
         }
+        KeepAboveActiveAppWindow();
+    }
+
+    bool IsBehindActiveAppWindow()
+    {
+        if (shutdown || !isShown || hwnd == IntPtr.Zero) return false;
+        IntPtr active = GetForegroundWindow();
+        if (active == IntPtr.Zero || active == hwnd) return false;
+        GetWindowThreadProcessId(active, out uint processId);
+        if (processId != (uint)Environment.ProcessId) return false;
+        // TOPMOST is a band, not a permanent position: activating Settings can
+        // move it ahead of an already visible fish in that same band.
+        int inspected = 0;
+        // Other threads may reorder windows while this chain is traversed.
+        // Bound the work even if the observed chain changes beneath us.
+        for (IntPtr above = GetWindow(hwnd, 3 /* GW_HWNDPREV */);
+             above != IntPtr.Zero && inspected++ < 128; above = GetWindow(above, 3))
+            if (above == active) return true;
+        return false;
+    }
+
+    void KeepAboveActiveAppWindow()
+    {
+        if (layerRaiseQueued || !IsBehindActiveAppWindow()) return;
+        var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
+        if (queue == null) return;
+        layerRaiseQueued = true;
+        // Defer native stacking changes until the XAML render callback returns.
+        // Recheck after dispatch: the overlay may have hidden or shut down, or
+        // the user may have switched to another application in the meantime.
+        if (!queue.TryEnqueue(() =>
+        {
+            layerRaiseQueued = false;
+            if (!IsBehindActiveAppWindow()) return;
+            SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0,
+                0x0013 /* SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE */);
+        })) layerRaiseQueued = false;
     }
 
     void EmitSplashBurst(float cx, float cy, int count, bool upward, bool gold)
@@ -179,12 +276,13 @@ internal sealed partial class Koi3DHungryFishWindow
         }
     }
 
-    void RenderDropsOntoBuffer(byte[] bgra, bool lightTheme)
+    void RenderDropsOntoBuffer(byte[] bgra, bool lightTheme, SplashDrop[]? dropSource = null)
     {
-        for (int i = 0; i < drops.Length; i++)
+        var list = dropSource ?? drops;
+        for (int i = 0; i < list.Length; i++)
         {
-            if (!drops[i].Active) continue;
-            var d = drops[i];
+            if (!list[i].Active) continue;
+            var d = list[i];
             float fade = 1f - d.Age / d.Life;
             float alpha = fade * fade * (d.GoldTint ? 0.82f : 0.74f);
             int rPx = Math.Max(1, (int)MathF.Ceiling(d.Radius));
@@ -295,8 +393,18 @@ internal sealed partial class Koi3DHungryFishWindow
         dibBmp = IntPtr.Zero;
         memDc = IntPtr.Zero;
         dibBits = IntPtr.Zero;
-        try { soloRenderer?.Dispose(); } catch { }
+        var toDispose = soloRenderer;
         soloRenderer = null;
+        if (toDispose != null)
+        {
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                lock (soloRenderGate)
+                {
+                    try { toDispose.Dispose(); } catch { }
+                }
+            });
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
@@ -346,6 +454,9 @@ internal sealed partial class Koi3DHungryFishWindow
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint processId);
     [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(
         IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
         IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);

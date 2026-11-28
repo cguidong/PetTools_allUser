@@ -67,6 +67,70 @@ namespace OffWorkWidget
 
     public sealed class PrivacyStore : IDisposable
     {
+        [Flags]
+        internal enum Changes { None = 0, Balance = 1, Unlocks = 2, Parameters = 4 }
+        readonly object writeQueueGate = new();
+        Task writeQueueTail = Task.CompletedTask;
+        readonly string databasePath;
+        internal event Action<Exception>? BackgroundWriteFailed;
+
+        // Each queued operation owns its connection: a SQLite busy wait must
+        // never hold the foreground connection or its native connection mutex.
+        internal async Task<T> WriteAsync<T>(Func<PrivacyStore, T> operation, Changes changes = Changes.Parameters)
+        {
+            if (databasePath == ":memory:") return operation(this);
+            Task<T> pending;
+            lock (writeQueueGate)
+            {
+                if (db == IntPtr.Zero) throw new ObjectDisposedException(nameof(PrivacyStore));
+                pending = writeQueueTail.ContinueWith(_ =>
+                {
+                    using var writer = new PrivacyStore(databasePath, 0);
+                    return operation(writer);
+                }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                // A failed operation is observed but does not poison later work.
+                writeQueueTail = pending.ContinueWith(done => { _ = done.Exception; },
+                    CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+            T result;
+            try { result = await pending; }
+            catch (Exception error) when (OffWorkWidget.WinUI.FeatureFaultBoundary.IsRecoverable(error) && error is not OperationCanceledException)
+            {
+                BackgroundWriteFailed?.Invoke(error);
+                throw new IOException("数据库后台保存失败，请稍后重试。", error);
+            }
+            if (db != IntPtr.Zero)
+            {
+                if ((changes & Changes.Parameters) != 0)
+                {
+                    koi3DHungryInteractionEnabled = null;
+                    koi3DHungryFollowHours = null;
+                    NotifyWriteSubscribers(EffectParametersChanged);
+                }
+                if ((changes & Changes.Balance) != 0) NotifyWriteSubscribers(BalanceChanged);
+                if ((changes & Changes.Unlocks) != 0) NotifyWriteSubscribers(EffectUnlockedChanged);
+            }
+            return result;
+        }
+
+        internal Task WriteAsync(Action<PrivacyStore> operation, Changes changes = Changes.Parameters)
+            => WriteAsync(writer => { operation(writer); return true; }, changes);
+
+        internal Task DrainWritesAsync()
+        {
+            lock (writeQueueGate) return writeQueueTail;
+        }
+
+        void NotifyWriteSubscribers(Action? subscribers)
+        {
+            if (subscribers == null) return;
+            foreach (Action subscriber in subscribers.GetInvocationList())
+            {
+                try { subscriber(); }
+                catch (Exception error) when (OffWorkWidget.WinUI.FeatureFaultBoundary.IsRecoverable(error))
+                { BackgroundWriteFailed?.Invoke(error); }
+            }
+        }
         const int Rounds = 210000;
         const string MetaMasterKeyRow = "__yp_mk_v2";
         const string MetaValuePrefix = "v2:";
@@ -76,6 +140,7 @@ namespace OffWorkWidget
         static readonly byte[] MetaKeyEntropy = Encoding.UTF8.GetBytes("OffWorkWidget.meta.key.v2");
         public PrivacyStore(string path, decimal initialSalary)
         {
+            databasePath = path == ":memory:" ? path : Path.GetFullPath(path);
             try
             {
                 if (path != ":memory:" && Path.GetDirectoryName(Path.GetFullPath(path)) is string directory)
@@ -93,6 +158,7 @@ namespace OffWorkWidget
                 if (Read() == null) Execute("INSERT OR IGNORE INTO privacy(id,salt,hash,rounds,salary) VALUES(1,'','','',?)", Seal(initialSalary));
                 LoadSalary(); // A damaged database must not fall back to an unlocked default.
                 RefundRetiredEffects();
+                _ = Koi3DLastFeedUtc; // Initialize once here, never on an animation's first read.
             }
             catch { Dispose(); throw; }
         }
@@ -291,11 +357,7 @@ namespace OffWorkWidget
 
         internal void RecordKoi3DFeedInteraction()
         {
-            try
-            {
-                WriteMeta("koi3d_last_feed_utc", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
-            }
-            catch { }
+            WriteMeta("koi3d_last_feed_utc", DateTimeOffset.UtcNow.ToUnixTimeSeconds().ToString(CultureInfo.InvariantCulture));
         }
 
         internal void AdminSetKoi3DHungryHours(double hours)
@@ -1376,15 +1438,18 @@ namespace OffWorkWidget
             var row = ReadRequired();
             cancellationToken.ThrowIfCancellationRequested();
             bool verified = await Task.Run(() => VerifyRow(password, row), cancellationToken);
-            Execute("BEGIN IMMEDIATE");
-            try
+            return await WriteAsync(writer =>
             {
-                EnsurePasswordState(row, cancellationToken);
-                WriteMetaInt("unlock_failures", verified ? 0 : Math.Min(UnlockFailures, 998) + 1);
-                Execute("COMMIT");
-                return verified;
-            }
-            catch { TryRollback(); throw; }
+                writer.Execute("BEGIN IMMEDIATE");
+                try
+                {
+                    writer.EnsurePasswordState(row, cancellationToken);
+                    writer.WriteMetaInt("unlock_failures", verified ? 0 : Math.Min(writer.UnlockFailures, 998) + 1);
+                    writer.Execute("COMMIT");
+                    return verified;
+                }
+                catch { writer.TryRollback(); throw; }
+            }, Changes.None);
         }
         public async Task SetInitialPasswordAsync(string password, CancellationToken cancellationToken = default)
         {
@@ -1414,7 +1479,7 @@ namespace OffWorkWidget
             try
             {
                 hash = await Task.Run(() => Derive(password, salt, Rounds), cancellationToken);
-                CommitPassword(salt, hash, resetSalary, original, cancellationToken);
+                await WriteAsync(writer => writer.CommitPassword(salt, hash, resetSalary, original, cancellationToken), Changes.None);
             }
             finally
             {

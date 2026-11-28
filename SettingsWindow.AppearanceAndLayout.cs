@@ -617,6 +617,43 @@ namespace OffWorkWidget.WinUI
             }
 
             bool draggingPill = false;
+            double? pendingPillX = null;
+            bool pillFrameQueued = false;
+            void FlushPendingPill(object? s, object a)
+            {
+                CompositionTarget.Rendering -= FlushPendingPill;
+                pillFrameQueued = false;
+                if (windowClosed) { pendingPillX = null; return; }
+                if (pendingPillX is double x)
+                {
+                    pendingPillX = null;
+                    ApplyPointerOpacity(x);
+                }
+            }
+            void QueuePointerOpacity(double localX)
+            {
+                pendingPillX = localX;
+                if (!pillFrameQueued)
+                {
+                    pillFrameQueued = true;
+                    CompositionTarget.Rendering += FlushPendingPill;
+                }
+            }
+            void EndPillDrag()
+            {
+                draggingPill = false;
+                if (pillFrameQueued)
+                {
+                    CompositionTarget.Rendering -= FlushPendingPill;
+                    pillFrameQueued = false;
+                }
+                if (!windowClosed && pendingPillX is double x)
+                {
+                    pendingPillX = null;
+                    ApplyPointerOpacity(x);
+                }
+            }
+            Closed += (_, __) => EndPillDrag();
             pillTrack.SizeChanged += (_, __) => SyncIdleVisuals(emitPreview: false);
             pillTrack.PointerPressed += (_, e) =>
             {
@@ -628,18 +665,18 @@ namespace OffWorkWidget.WinUI
             pillTrack.PointerMoved += (_, e) =>
             {
                 if (!draggingPill) return;
-                ApplyPointerOpacity(e.GetCurrentPoint(pillTrack).Position.X);
+                QueuePointerOpacity(e.GetCurrentPoint(pillTrack).Position.X);
                 e.Handled = true;
             };
             pillTrack.PointerReleased += (_, e) =>
             {
                 if (!draggingPill) return;
-                draggingPill = false;
                 pillTrack.ReleasePointerCapture(e.Pointer);
+                EndPillDrag();
                 e.Handled = true;
             };
-            pillTrack.PointerCaptureLost += (_, __) => draggingPill = false;
-            pillTrack.PointerCanceled += (_, __) => draggingPill = false;
+            pillTrack.PointerCaptureLost += (_, __) => EndPillDrag();
+            pillTrack.PointerCanceled += (_, __) => EndPillDrag();
 
             void CommitReadoutInput()
             {

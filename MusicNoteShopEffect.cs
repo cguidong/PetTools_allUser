@@ -83,7 +83,7 @@ public sealed partial class MainWindow
 
         musicLastFrame = elapsed.Elapsed.TotalSeconds;
         musicNextFrame = musicLastFrame;
-        CompositionTarget.Rendering += AnimateMusicNoteEffect;
+        CompositionTarget.Rendering += ProtectEffectFrame(AnimateMusicNoteEffect);
     }
 
     void NotifyMusicTypingImpulse(int keyCount)
@@ -105,7 +105,7 @@ public sealed partial class MainWindow
     {
         if (!musicActive && musicAudioMonitor == null && musicBars.Count == 0 && musicNotes.Count == 0) return;
         musicActive = false;
-        CompositionTarget.Rendering -= AnimateMusicNoteEffect;
+        CompositionTarget.Rendering -= ProtectEffectFrame(AnimateMusicNoteEffect);
 
         foreach (var bar in musicBars) ambientEffects.Children.Remove(bar);
         musicBars.Clear();
@@ -250,7 +250,7 @@ public sealed partial class MainWindow
         musicSpawnCooldown -= dt;
         double countScale = 14.0 / Math.Max(4, musicParameters.Count);
         double spawnInterval = Math.Clamp((0.46 - rate * 0.14) * countScale, 0.035, 0.50);
-        if (!isDragging && musicSpawnCooldown <= 0 && musicNotes.Count < musicParameters.Count)
+        if (musicSpawnCooldown <= 0 && musicNotes.Count < musicParameters.Count)
         {
             int peakIdx = Random.Shared.Next(MusicBarCount);
             if (hasAudio || typingActive)

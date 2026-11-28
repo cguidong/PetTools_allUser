@@ -21,6 +21,8 @@ internal sealed class PetAnimationPlayer : IDisposable
     readonly WriteableBitmap bitmap;
     readonly Stream pixels;
     readonly Stopwatch clock = new();
+    readonly FeatureFaultBoundary renderSafety;
+    readonly EventHandler<object> safeRender;
     int frame;
     bool playing, hoverPlayback, armed = true, outside = true, disposed;
     bool triggeredLoop, returning, blended;
@@ -38,6 +40,14 @@ internal sealed class PetAnimationPlayer : IDisposable
         this.count = count; this.fps = fps; frameBytes = checked(width * height * 4);
         bitmap = new WriteableBitmap(width, height);
         pixels = bitmap.PixelBuffer.AsStream();
+        renderSafety = new FeatureFaultBoundary(error =>
+        {
+            Stop();
+            App.RecordEvent("protection: pet animation stopped for this player");
+            App.RecordFailure(error);
+        });
+        EventHandler<object> renderFrame = Render;
+        safeRender = (sender, args) => renderSafety.TryRun(renderFrame, sender, args);
     }
 
     internal static async Task<PetAnimationPlayer> LoadAsync(Image target, string path, CancellationToken cancellationToken = default)
@@ -121,7 +131,7 @@ internal sealed class PetAnimationPlayer : IDisposable
 
     internal void PlayOnce()
     {
-        if (disposed) return;
+        if (disposed || renderSafety.IsOpen) return;
         fadeFrom = null; fadeMs = 0;
         if (playing) Stop();
         armed = false; StartPlayback(false);
@@ -129,7 +139,7 @@ internal sealed class PetAnimationPlayer : IDisposable
 
     internal void PlayOnceFrom(byte[]? fromFrame, int fadeMilliseconds)
     {
-        if (disposed) return;
+        if (disposed || renderSafety.IsOpen) return;
         if (fromFrame == null || fromFrame.Length != frameBytes || fadeMilliseconds <= 0)
         {
             PlayOnce();
@@ -145,7 +155,7 @@ internal sealed class PetAnimationPlayer : IDisposable
         frame = 0; blended = true;
         clock.Restart();
         playing = true; hoverPlayback = false;
-        CompositionTarget.Rendering += Render;
+        CompositionTarget.Rendering += safeRender;
         GlassProfile.Event("pet-animation-fade-start");
     }
 
@@ -170,14 +180,14 @@ internal sealed class PetAnimationPlayer : IDisposable
 
     internal void StartTriggeredLoop(byte[] from, byte[] idle, Action completed)
     {
-        if (disposed) return;
+        if (disposed || renderSafety.IsOpen) return;
         if (from.Length != frameBytes || idle.Length != frameBytes) throw new ArgumentException("Pet transition dimensions differ.");
         Stop();
         triggeredLoop = playing = true;
         transitionFrom = from; returnFrame = idle; loopCompleted = completed;
         lastTriggerAt = transitionAt = 0;
         target.Source = bitmap; ShowBlend(from, 0, frames, 0, 0); clock.Restart();
-        CompositionTarget.Rendering += Render;
+        CompositionTarget.Rendering += safeRender;
         GlassProfile.Event("pet-coin-animation-start");
     }
 
@@ -217,9 +227,10 @@ internal sealed class PetAnimationPlayer : IDisposable
 
     void StartPlayback(bool hover)
     {
+        if (disposed || renderSafety.IsOpen) return;
         hoverPlayback = hover;
         playing = true; target.Source = bitmap; ShowFrame(0); clock.Restart();
-        CompositionTarget.Rendering += Render;
+        CompositionTarget.Rendering += safeRender;
         GlassProfile.Event(hover ? "pet-animation-start" : "pet-reminder-animation-start");
     }
 
@@ -314,7 +325,7 @@ internal sealed class PetAnimationPlayer : IDisposable
 
     internal void Stop()
     {
-        if (playing) CompositionTarget.Rendering -= Render;
+        if (playing) CompositionTarget.Rendering -= safeRender;
         playing = false; hoverPlayback = false; armed = false; clock.Stop();
         triggeredLoop = returning = false;
         transitionFrom = returnFrame = null; loopCompleted = null;

@@ -193,8 +193,10 @@ internal sealed class WidgetMenuWindow : Window
 
     internal void Shutdown()
     {
+        if (closed) return;
         shuttingDown = true;
-        Close();
+        closed = true;
+        try { Close(); } catch { }
     }
 
     void OnKeyDown(object sender, KeyRoutedEventArgs args)

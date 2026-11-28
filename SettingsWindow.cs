@@ -462,8 +462,9 @@ namespace OffWorkWidget.WinUI
 
             Closed += (_, __) =>
             {
+                windowClosed = true;
                 positionPreview?.Close();
-                windowClosed = true; scrollRailTimer?.Stop();
+                scrollRailTimer?.Stop();
                 pendingAppearanceMode = null;
                 themeFadeStoryboard?.Stop(); themeFadeStoryboard = null;
                 themeFadeActive = false; themeFadeImage.Source = null;
@@ -1127,40 +1128,68 @@ namespace OffWorkWidget.WinUI
             var closeBtn = CreateHeaderIconButton("\uE711", "关闭设置", () => CloseSettings());
             right.Children.Add(headerUpdateButton); right.Children.Add(autoAppearanceButton); right.Children.Add(dayAppearanceButton); right.Children.Add(nightAppearanceButton); right.Children.Add(closeBtn);
             header.Children.Add(right);
-            SetTitleBar(header);
-            void UpdateDragRegion()
+            // Non-modal VSync header drag: avoids Win32 SC_MOVE modal loop so shared UI-thread
+            // MainWindow 2D/3D effects keep rendering smoothly while dragging SettingsWindow.
+            bool headerDragging = false;
+            ScreenPoint headerDragStart = default;
+            PointInt32 headerWindowStart = default, headerLastPos = default;
+            EventHandler<object>? headerDragTick = null;
+            void StopHeaderDrag()
             {
-                if (windowClosed || root.XamlRoot == null || header.ActualHeight <= 0 || right.ActualWidth <= 0) return;
-                double dpi = root.XamlRoot.RasterizationScale;
-                var origin = header.TransformToVisual(root).TransformPoint(default);
-                var buttons = right.TransformToVisual(root).TransformPoint(default);
-                // Windows handles caption dragging; the header buttons remain client input.
-                native.TitleBar.SetDragRectangles(new[] { new RectInt32(
-                    (int)Math.Ceiling(origin.X * dpi), (int)Math.Ceiling(origin.Y * dpi),
-                    Math.Max(0, (int)Math.Floor((buttons.X - origin.X) * dpi)),
-                    (int)Math.Floor(header.ActualHeight * dpi)) });
-                Microsoft.UI.Input.InputNonClientPointerSource.GetForWindowId(native.Id).SetRegionRects(
-                    Microsoft.UI.Input.NonClientRegionKind.Passthrough, new[] { new RectInt32(
-                        (int)Math.Floor(buttons.X * dpi), (int)Math.Floor(buttons.Y * dpi),
-                        (int)Math.Ceiling((buttons.X + right.ActualWidth) * dpi) - (int)Math.Floor(buttons.X * dpi),
-                        (int)Math.Ceiling((buttons.Y + right.ActualHeight) * dpi) - (int)Math.Floor(buttons.Y * dpi)) });
+                if (!headerDragging) return;
+                headerDragging = false;
+                if (headerDragTick != null) CompositionTarget.Rendering -= headerDragTick;
+                // The VSync callback can observe mouse-up before PointerReleased arrives.
+                // Releasing capture there synchronously raises PointerCaptureLost while
+                // WinUI is rendering, causing CXcpDispatcher::CheckReentrancy to fail-fast.
+                // End the drag immediately, but release capture after rendering unwinds.
+                // A queued release must not cancel a new drag or touch a closed window.
+                if (!windowClosed)
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (windowClosed || headerDragging) return;
+                        try { header.ReleasePointerCaptures(); }
+                        catch (Exception error) when (error is COMException || error is InvalidOperationException)
+                        { App.RecordFailure(error); }
+                    });
             }
-            header.SizeChanged += (_, __) => UpdateDragRegion();
-            right.SizeChanged += (_, __) => UpdateDragRegion();
-            XamlRoot? dragRoot = null;
-            void OnDragRootChanged(XamlRoot sender, XamlRootChangedEventArgs args) => UpdateDragRegion();
-            header.Loaded += (_, __) =>
+            headerDragTick = (_, __) =>
             {
-                if (dragRoot != null) dragRoot.Changed -= OnDragRootChanged;
-                dragRoot = root.XamlRoot;
-                dragRoot.Changed += OnDragRootChanged;
-                UpdateDragRegion();
+                if (windowClosed || !headerDragging) { StopHeaderDrag(); return; }
+                if ((GetAsyncKeyState(1) & 0x8000) == 0) { StopHeaderDrag(); return; }
+                if (GetCursorPos(out var pt))
+                {
+                    int nx = headerWindowStart.X + pt.X - headerDragStart.X;
+                    int ny = headerWindowStart.Y + pt.Y - headerDragStart.Y;
+                    if (nx != headerLastPos.X || ny != headerLastPos.Y)
+                    {
+                        headerLastPos = new PointInt32(nx, ny);
+                        SetWindowPos(hwnd, IntPtr.Zero, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+                    }
+                }
             };
-            header.Unloaded += (_, __) =>
+            header.PointerPressed += (_, e) =>
             {
-                if (dragRoot != null) dragRoot.Changed -= OnDragRootChanged;
-                dragRoot = null;
+                if (windowClosed || !e.GetCurrentPoint(header).Properties.IsLeftButtonPressed) return;
+                for (var src = e.OriginalSource as DependencyObject; src != null && src != header; src = VisualTreeHelper.GetParent(src))
+                    if (src is Button) return;
+                if (!GetCursorPos(out headerDragStart)) return;
+                headerWindowStart = headerLastPos = native.Position;
+                try { header.CapturePointer(e.Pointer); } catch { }
+                if (!headerDragging)
+                {
+                    headerDragging = true;
+                    CompositionTarget.Rendering += headerDragTick;
+                }
+                e.Handled = true;
             };
+            header.PointerReleased += (_, __) => StopHeaderDrag();
+            header.PointerCanceled += (_, __) => StopHeaderDrag();
+            header.PointerCaptureLost += (_, __) =>
+            {
+                if (headerDragging && (GetAsyncKeyState(1) & 0x8000) == 0) StopHeaderDrag();
+            };
+            Closed += (_, __) => StopHeaderDrag();
 
             toolbar = new Border { Child = header, BorderBrush = dividerBrush };
             Canvas.SetZIndex(toolbar, 2);
@@ -2457,6 +2486,7 @@ namespace OffWorkWidget.WinUI
         {
             if (!scaleDragValue.HasValue) return;
             scaleDragValue = null;
+            if (windowClosed) return;
             UpdateScaleRuler();
             previewScale?.Invoke(scale.Value);
         }
@@ -2673,11 +2703,22 @@ namespace OffWorkWidget.WinUI
             };
             changePwd.Click += async (_, __) =>
             {
-                if (privacyPromptOpen) return;
+                if (privacyPromptOpen || windowClosed) return;
                 privacyPromptOpen = true;
-                try { if (!await PrivacyPrompts.ChangeAsync(root.XamlRoot, privacy, root.ActualTheme)) LockSalaryEditor(); }
-                catch (Exception ex) { error.Text = ex.Message; error.Visibility = Visibility.Visible; }
-                finally { ReconcilePrivacyAfterDialog(); privacyPromptOpen = false; }
+                try
+                {
+                    bool changed = await PrivacyPrompts.ChangeAsync(root.XamlRoot, privacy, root.ActualTheme);
+                    if (!windowClosed && !changed) LockSalaryEditor();
+                }
+                catch (Exception ex)
+                {
+                    if (!windowClosed) { error.Text = ex.Message; error.Visibility = Visibility.Visible; }
+                }
+                finally
+                {
+                    if (!windowClosed) ReconcilePrivacyAfterDialog();
+                    privacyPromptOpen = false;
+                }
             };
             pwdBtns.Children.Add(changePwd);
 
@@ -2696,19 +2737,26 @@ namespace OffWorkWidget.WinUI
             }
             forgotPwd.Click += async (_, __) =>
             {
-                if (privacyPromptOpen) return;
+                if (privacyPromptOpen || windowClosed) return;
                 privacyPromptOpen = true;
                 try
                 {
-                    if (await PrivacyPrompts.ResetAsync(root.XamlRoot, privacy, root.ActualTheme))
+                    if (await PrivacyPrompts.ResetAsync(root.XamlRoot, privacy, root.ActualTheme) && !windowClosed)
                     {
                         current.Salary = privacy.LoadSalary();
                         hideSalary();
                         LockSalaryEditor();
                     }
                 }
-                catch (Exception ex) { error.Text = ex.Message; error.Visibility = Visibility.Visible; }
-                finally { ReconcilePrivacyAfterDialog(); privacyPromptOpen = false; }
+                catch (Exception ex)
+                {
+                    if (!windowClosed) { error.Text = ex.Message; error.Visibility = Visibility.Visible; }
+                }
+                finally
+                {
+                    if (!windowClosed) ReconcilePrivacyAfterDialog();
+                    privacyPromptOpen = false;
+                }
             };
             Grid.SetColumn(forgotPwd, 1); pwdBtns.Children.Add(forgotPwd);
             panel.Children.Add(pwdBtns);
@@ -3442,8 +3490,20 @@ namespace OffWorkWidget.WinUI
             }
         }
 
-        void Save(object sender, RoutedEventArgs args)
+        internal void ReportNonFatalFailure(string? message)
         {
+            if (windowClosed || string.IsNullOrEmpty(message)) return;
+            error.Text = message;
+            error.Visibility = Visibility.Visible;
+        }
+
+        bool savingSettings;
+        async void Save(object sender, RoutedEventArgs args)
+        {
+            if (savingSettings || windowClosed) return;
+            savingSettings = true;
+            try
+            {
             error.Visibility = Visibility.Collapsed;
             if (!ReconcilePrivacyAfterDialog()) return;
 
@@ -3626,27 +3686,43 @@ namespace OffWorkWidget.WinUI
             try
             {
                 OffWorkWidget.Logic.Validate(next);
+                if (next.Salary != current.Salary)
+                    await privacy.WriteAsync(writer => writer.SaveSalary(next.Salary), OffWorkWidget.PrivacyStore.Changes.None);
+                if (windowClosed) return;
                 saveSettings(next);
                 if (startup.IsEnabled && startup.IsOn != startupInitiallyEnabled)
                 {
+                    bool desiredStartup = startup.IsOn;
                     try
                     {
-                        StartupRegistration.SetEnabled(startup.IsOn);
-                        startupInitiallyEnabled = startup.IsOn;
+                        await StartupRegistration.SetEnabledAsync(desiredStartup);
+                        if (windowClosed) return;
+                        startupInitiallyEnabled = desiredStartup;
                     }
                     catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)
                     {
-                        error.Text = "其他设置已保存，但开机启动设置失败：" + ex.Message;
-                        error.Visibility = Visibility.Visible;
+                        if (!windowClosed)
+                        {
+                            error.Text = "其他设置已保存，但开机启动设置失败：" + ex.Message;
+                            error.Visibility = Visibility.Visible;
+                        }
                         return;
                     }
                 }
-                CloseSettings();
+                if (!windowClosed) CloseSettings();
             }
             catch (Exception ex)
             {
-                error.Text = "未保存：" + ex.Message;
-                error.Visibility = Visibility.Visible;
+                if (!windowClosed)
+                {
+                    error.Text = "未保存：" + ex.Message;
+                    error.Visibility = Visibility.Visible;
+                }
+            }
+            }
+            finally
+            {
+                savingSettings = false;
             }
         }
 

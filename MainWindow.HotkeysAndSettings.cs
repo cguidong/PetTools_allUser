@@ -34,7 +34,7 @@ public sealed partial class MainWindow
         settings.StealthClockMode = nextStealth;
         RunStealthTransition(prevW);
         if (settingsBuild == null) settingsWindow?.RefreshStealthClockMode(settings.StealthClockMode);
-        Save(true);
+        Save(false);
     }
 
     const int StealthHotkeyId = 0x5950;
@@ -112,7 +112,7 @@ public sealed partial class MainWindow
         ApplyMouseClickThrough();
         UpdateHoverDragMonitor();
         if (settingsBuild == null) settingsWindow?.RefreshMouseClickThrough(settings.MouseClickThrough);
-        Save(true);
+        Save(false);
     }
 
     void ShowWidget()
@@ -238,8 +238,20 @@ public sealed partial class MainWindow
                 {
                     using (var writer = new StreamWriter(temp, false, new System.Text.UTF8Encoding(true)))
                         new XmlSerializer(typeof(Settings)).Serialize(writer, snapshot);
-                    if (File.Exists(path)) File.Replace(temp, path, null);
-                    else File.Move(temp, path);
+                    int maxAttempts = throwOnFailure ? 1 : 3;
+                    for (int attempt = 1; ; attempt++)
+                    {
+                        try
+                        {
+                            if (File.Exists(path)) File.Replace(temp, path, null);
+                            else File.Move(temp, path);
+                            break;
+                        }
+                        catch (Exception ioEx) when ((ioEx is IOException || ioEx is UnauthorizedAccessException) && attempt < maxAttempts)
+                        {
+                            Thread.Sleep(60);
+                        }
+                    }
                 }
                 finally
                 {
@@ -265,10 +277,20 @@ public sealed partial class MainWindow
         else _ = Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, revision));
     }
 
-    void Exit()
+    async void Exit()
     {
         if (exiting) return; exiting = true;
         Diag("exit reason=" + exitReason);
+        timer?.Stop(); walkTimer?.Stop(); settingsBuildTimer?.Stop();
+        try
+        {
+            // Closing Settings flushes its debounced parameter writes. Drain
+            // those and activity coins asynchronously before teardown starts.
+            settingsWindow?.Close();
+            await FlushActivityCoinsForExitAsync();
+            await privacy.DrainWritesAsync();
+        }
+        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error)) { App.RecordFailure(error); }
         // XAML/capture teardown must never leave a ghost process behind.
         var watchdog = new Thread(() =>
         {

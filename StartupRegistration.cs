@@ -16,7 +16,7 @@ internal static class StartupRegistration
     {
         if (StoreEnvironment.IsPackaged)
         {
-            var task = GetStoreStartupTask();
+            var task = GetStoreStartupTaskAsync().GetAwaiter().GetResult();
             return task.State is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
         }
 
@@ -25,11 +25,21 @@ internal static class StartupRegistration
             && string.Equals(command, Command(), StringComparison.OrdinalIgnoreCase);
     }
 
-    static StartupTask GetStoreStartupTask()
+    internal static async Task<bool> IsEnabledAsync()
+    {
+        if (StoreEnvironment.IsPackaged)
+        {
+            var task = await GetStoreStartupTaskAsync().ConfigureAwait(false);
+            return task.State is StartupTaskState.Enabled or StartupTaskState.EnabledByPolicy;
+        }
+        return IsEnabled();
+    }
+
+    static async Task<StartupTask> GetStoreStartupTaskAsync()
     {
         try
         {
-            return Task.Run(() => StartupTask.GetAsync(StoreTaskId).AsTask()).GetAwaiter().GetResult();
+            return await StartupTask.GetAsync(StoreTaskId).AsTask().ConfigureAwait(false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -61,12 +71,17 @@ internal static class StartupRegistration
 
     internal static void SetEnabled(bool enabled)
     {
+        SetEnabledAsync(enabled).GetAwaiter().GetResult();
+    }
+
+    internal static async Task SetEnabledAsync(bool enabled)
+    {
         if (StoreEnvironment.IsPackaged)
         {
-            var task = GetStoreStartupTask();
+            var task = await GetStoreStartupTaskAsync().ConfigureAwait(false);
             if (enabled)
             {
-                var state = Task.Run(() => task.RequestEnableAsync().AsTask()).GetAwaiter().GetResult();
+                var state = await task.RequestEnableAsync().AsTask().ConfigureAwait(false);
                 if (state == StartupTaskState.DisabledByUser)
                     throw new IOException("已在系统“设置 → 应用 → 启动”中禁用，请前往系统设置重新开启。");
                 if (state == StartupTaskState.DisabledByPolicy)

@@ -26,7 +26,7 @@ public sealed partial class MainWindow
     PathFigure? groundOutline;
     int referenceEffect;
     EffectParameters referenceParameters;
-    double referenceFrame, groundFrame;
+    double referenceFrame, referenceNextFrame, groundFrame;
     Point previousReferencePointer;
     bool referencePointerInside, referenceLight;
 
@@ -73,13 +73,13 @@ public sealed partial class MainWindow
         int count = parameters.Count;
         for (int i = 0; i < count; i++)
             referenceParticles.Add(NewReferenceParticle(width, height, initial: true));
-        CompositionTarget.Rendering += RenderReferenceEffect;
+        CompositionTarget.Rendering += ProtectEffectFrame(RenderReferenceEffect);
     }
 
     void StopReferenceEffect()
     {
         if (referenceEffect == 0) return;
-        CompositionTarget.Rendering -= RenderReferenceEffect;
+        CompositionTarget.Rendering -= ProtectEffectFrame(RenderReferenceEffect);
         referenceEffect = 0;
         referenceParticles.Clear();
         settledParticles.Clear();
@@ -144,13 +144,15 @@ public sealed partial class MainWindow
         if (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)
         {
             referenceFrame = elapsed.Elapsed.TotalSeconds;
+            referenceNextFrame = referenceFrame;
             return;
         }
         double now = elapsed.Elapsed.TotalSeconds;
-        double dt = now - referenceFrame;
-        if (dt < (batterySaverLowFps ? 1d / 30 : 1d / 60)) return;
-        dt = Math.Min(.045, dt);
+        if (now + 0.0015 < referenceNextFrame) return;
+        double dt = Math.Clamp(now - referenceFrame, 0.001, .045);
         referenceFrame = now;
+        double interval = batterySaverLowFps ? (1d / 30) : (1d / 60);
+        referenceNextFrame = Math.Max(referenceNextFrame + interval, now + interval * 0.5);
 
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;
         if (width < 32 || height < 32) return;

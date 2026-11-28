@@ -137,8 +137,10 @@ internal sealed class TrayMenuWindow : Window
 
     internal void SetClickThrough(bool enabled)
     {
+        if (closed) return;
         string label = enabled ? "关闭鼠标穿透" : "开启鼠标穿透";
-        ((TextBlock)((Grid)clickThroughItem.Content).Children[1]).Text = label;
+        if (clickThroughItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
+            text.Text = label;
         AutomationProperties.SetName(clickThroughItem, label);
     }
 
@@ -186,8 +188,10 @@ internal sealed class TrayMenuWindow : Window
 
     internal void Shutdown()
     {
+        if (closed) return;
         shuttingDown = true;
-        Close();
+        closed = true;
+        try { Close(); } catch { }
     }
 
     void OnKeyDown(object sender, KeyRoutedEventArgs args)

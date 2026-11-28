@@ -29,6 +29,10 @@ public sealed partial class MainWindow
     {
         CompositionTarget.Rendering -= TrackCoinLayer;
         trackingCoins = false;
+        if (coinPopupWindow != IntPtr.Zero && popupSubclass != null)
+        {
+            try { RemoveWindowSubclass(coinPopupWindow, popupSubclass, (UIntPtr)1); } catch { }
+        }
         coinPopup.IsOpen = false;
         coinPopupWindow = IntPtr.Zero;
         foreach (var story in coinStories.ToArray()) story.Stop();
@@ -186,8 +190,16 @@ public sealed partial class MainWindow
 
     void ShowAmbientShopEffect(bool celebration = false)
     {
+        if (EffectSafety.IsOpen) return;
+        try { ShowAmbientShopEffectCore(celebration); }
+        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error))
+        { EffectSafety.Fail(error); }
+    }
+
+    void ShowAmbientShopEffectCore(bool celebration)
+    {
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
-        if (!celebration && (isDragging || layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)) return;
+        if (!celebration && (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)) return;
         int selectedEffect = celebration ? 17 : shopEffectPreview ?? privacy.SelectedEffect;
         bool selectionChanged = ambientEffectKind != selectedEffect;
         bool preview = !celebration && ambientPreviewPending && ambientEffectKind == selectedEffect;
@@ -370,11 +382,12 @@ public sealed partial class MainWindow
             storyboard.Seek(TimeSpan.FromMilliseconds(380 / parameters.Speed));
     }
 
-    void EmitCoin(Point origin, int amount)
+    async void EmitCoin(Point origin, int amount)
     {
         if (EffectiveStealthMode || emittedCoins == int.MaxValue) return;
-        try { emittedCoins = privacy.AddCoins(amount); }
+        try { emittedCoins = Math.Max(emittedCoins, await privacy.WriteAsync(writer => writer.AddCoins(amount), PrivacyStore.Changes.Balance)); }
         catch (IOException ex) { App.RecordEvent("coin save failed: " + ex.Message); return; }
+        if (disposed || exiting) return;
         GlassProfile.Event("coin-emit");
         if (!uiSettings.AnimationsEnabled) return;
         if (EffectivePetId == "polar-bear")

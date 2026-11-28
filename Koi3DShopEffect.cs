@@ -24,6 +24,8 @@ public sealed partial class MainWindow
     Koi3DHungryFishWindow? koi3DHungryWindow;
     DateTimeOffset koi3DLastFeedUtcCached = DateTimeOffset.MinValue;
     long koi3DLastFeedCheckedAt;
+    int koi3DFeedWritesPending;
+    bool koi3DHungerEvaluationPending;
     int koi3DHungryVariant;
     float koi3DHungryScale = 0.85f;
     long koi3DHungryVariantCheckedAt;
@@ -87,7 +89,7 @@ public sealed partial class MainWindow
     {
         bool unlockedLive = privacy.EffectUnlocked(Koi3DShopEffect) && !shopEffectPreview.HasValue;
         if (!unlockedLive) return new[] { (0.50, privacy.Koi3DSingleVariant, 0) };
-        try { privacy.EvaluateKoi3DHunger(settings); } catch (IOException) { }
+        EvaluateKoiHungerInBackground();
         return ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
     }
 
@@ -165,12 +167,22 @@ public sealed partial class MainWindow
         koi3DLastCheckedDay = today;
         bool unlockedLive = privacy.EffectUnlocked(Koi3DShopEffect) && !shopEffectPreview.HasValue;
         if (!unlockedLive) return;
+        EvaluateKoiHungerInBackground();
+    }
+
+    async void EvaluateKoiHungerInBackground()
+    {
+        if (koi3DHungerEvaluationPending || disposed || exiting) return;
+        koi3DHungerEvaluationPending = true;
+        var snapshot = CloneSettings(settings);
         try
         {
-            if (privacy.EvaluateKoi3DHunger(settings))
+            bool changed = await privacy.WriteAsync(writer => writer.EvaluateKoi3DHunger(snapshot), PrivacyStore.Changes.None);
+            if (changed && !disposed && !exiting && koi3DRenderer != null)
                 koi3DRenderer.UpdateColony(ApplyCompactColonyScale(privacy.GetKoi3DActiveColony()), Koi3DSingleFishFamiliarity);
         }
-        catch (IOException) { }
+        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error)) { App.RecordFailure(error); }
+        finally { koi3DHungerEvaluationPending = false; }
     }
 
     void StartKoi3DEffect(EffectParameters parameters, double width, double height)
@@ -224,7 +236,7 @@ public sealed partial class MainWindow
         koi3DLastFrame = elapsed.Elapsed.TotalSeconds;
         koi3DNextFrame = koi3DLastFrame;
         koi3DRenderer.RequestFrame(0.016f, false, 0f, 0f, UsesDayEffectPalette(), koi3DParameters);
-        CompositionTarget.Rendering += AnimateKoi3DEffect;
+        CompositionTarget.Rendering += ProtectEffectFrame(AnimateKoi3DEffect);
     }
 
     void StopKoi3DEffect()
@@ -232,7 +244,7 @@ public sealed partial class MainWindow
         CancelPendingKoi3DClick();
         if (koi3DRenderer == null && koi3DImage == null) return;
         nextAmbientEffectAt = 0;
-        CompositionTarget.Rendering -= AnimateKoi3DEffect;
+        CompositionTarget.Rendering -= ProtectEffectFrame(AnimateKoi3DEffect);
         if (koi3DImage != null)
         {
             ambientEffects.Children.Remove(koi3DImage);
@@ -270,7 +282,6 @@ public sealed partial class MainWindow
             {
                 if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
                 koi3DLastFeedUtcCached = DateTimeOffset.UtcNow;
-                privacy.RecordKoi3DFeedInteraction();
                 if (koi3DHungryWindow?.IsReturningToTank != true)
                 {
                     renderer.CancelBreachApproach();
@@ -283,35 +294,40 @@ public sealed partial class MainWindow
                         koi3DHungryWindow = null;
                     }
                 }
-                if (needDailyFeed) QueueKoi3DDailyFeed(renderer);
+                QueueKoi3DFeed(renderer, needDailyFeed);
             });
         };
         renderer.EnqueueClick(nx, ny, onFoodDropped);
     }
 
-    void QueueKoi3DDailyFeed(Koi3DAquariumRenderer renderer)
+    async void QueueKoi3DFeed(Koi3DAquariumRenderer renderer, bool needDailyFeed)
     {
-        void Apply()
+        if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
+        var snapshot = CloneSettings(settings);
+        int todayDay = DateTime.Today.DayOfYear;
+        koi3DFeedWritesPending++;
+        try
         {
-            if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
-            int todayDay = DateTime.Today.DayOfYear;
-            if (koi3DFedDayCache == todayDay) return;
-            try
+            var result = await privacy.WriteAsync(writer =>
             {
-                bool recorded = privacy.TryRecordKoi3DDailyFeed(out bool bornNewFish, settings);
-                koi3DFedDayCache = todayDay;
-                if (recorded)
-                {
-                    var colony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
-                    koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
-                    renderer.UpdateColony(colony, Koi3DSingleFishFamiliarity);
-                    renderer.EnqueueCelebration(bornNewFish);
-                }
+                writer.RecordKoi3DFeedInteraction();
+                bool born = false;
+                bool recorded = needDailyFeed && writer.TryRecordKoi3DDailyFeed(out born, snapshot);
+                return (Recorded: recorded, Born: born, LastFeed: writer.Koi3DLastFeedUtc);
+            }, PrivacyStore.Changes.Parameters);
+            if (disposed || exiting) return;
+            koi3DLastFeedUtcCached = result.LastFeed;
+            if (needDailyFeed) koi3DFedDayCache = todayDay;
+            if (result.Recorded && koi3DRenderer == renderer)
+            {
+                var colony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
+                koi3DParameters = koi3DParameters with { Size = colony[0].Scale };
+                renderer.UpdateColony(colony, Koi3DSingleFishFamiliarity);
+                renderer.EnqueueCelebration(result.Born);
             }
-            catch (IOException) { koi3DFedDayCache = -1; }
         }
-        if (DispatcherQueue.HasThreadAccess) Apply();
-        else DispatcherQueue.TryEnqueue(Apply);
+        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error)) { koi3DFedDayCache = -1; App.RecordFailure(error); }
+        finally { koi3DFeedWritesPending--; }
     }
 
     void AnimateKoi3DEffect(object? sender, object args)
@@ -326,7 +342,7 @@ public sealed partial class MainWindow
 
         if (koi3DRenderer.HasFailed)
         {
-            StopKoi3DEffect();
+            EffectSafety.Fail(new InvalidOperationException("锦鲤后台渲染异常，已暂停特效；原始异常已记录。"));
             return;
         }
 
@@ -343,8 +359,11 @@ public sealed partial class MainWindow
         // Opaque water suspends the glass render callback that normally reveals the preview host.
         if (koi3DPausedGlass && scalePreviewRevealPending) UpdateScalePreviewBounds(rendering: true);
 
-        // The worker keeps rendering at a fixed resolution while the card resizes.
-        koi3DRenderer.TryPresentOnUiThread();
+        // Stagger the 1.27MB Koi3D WriteableBitmap upload by 1 VSync frame (~6.9ms at 144Hz) when
+        // DesktopGlassSource just uploaded a multi-MB drag atlas in the same UI frame, preventing
+        // double-texture upload hitches during ultra-fast drag at 0% water opacity.
+        if (!isDragging || !desktopSource.UploadedAtlasThisFrame)
+            koi3DRenderer.TryPresentOnUiThread();
 
         double now = elapsed.Elapsed.TotalSeconds;
         if (now < koi3DNextFrame) return;
@@ -396,7 +415,11 @@ public sealed partial class MainWindow
     {
         // Hungry interaction is independent of widget click-through; the overlay itself remains click-through.
         // Shut down completely when interaction is disabled or the effect is unavailable.
-        if (disposed || exiting || smoke || !privacy.Koi3DHungryInteractionEnabled || !privacy.EffectUnlocked(Koi3DShopEffect))
+        bool hungryEnabled;
+        try { hungryEnabled = !disposed && !exiting && !smoke && privacy.Koi3DHungryInteractionEnabled && privacy.EffectUnlocked(Koi3DShopEffect); }
+        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is InvalidOperationException)
+        { return; }
+        if (!hungryEnabled)
         {
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
@@ -416,13 +439,19 @@ public sealed partial class MainWindow
             return;
         }
         long nowMs = elapsed.ElapsedMilliseconds;
-        if (koi3DLastFeedUtcCached == DateTimeOffset.MinValue || nowMs - koi3DLastFeedCheckedAt >= 1500)
+        double followHours;
+        try
         {
-            koi3DLastFeedCheckedAt = nowMs;
-            koi3DLastFeedUtcCached = privacy.Koi3DLastFeedUtc;
+            if (koi3DFeedWritesPending == 0 && (koi3DLastFeedUtcCached == DateTimeOffset.MinValue || nowMs - koi3DLastFeedCheckedAt >= 1500))
+            {
+                koi3DLastFeedCheckedAt = nowMs;
+                koi3DLastFeedUtcCached = privacy.Koi3DLastFeedUtc;
+            }
+            followHours = privacy.Koi3DHungryFollowHours;
         }
+        catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is InvalidOperationException)
+        { return; }
         double hungryHours = (DateTimeOffset.UtcNow - koi3DLastFeedUtcCached).TotalHours;
-        double followHours = privacy.Koi3DHungryFollowHours;
         var mode = Koi3DHungerPolicy.ModeAt(hungryHours, followHours);
         if (mode == Koi3DHungryMode.None || koi3DHungryWindow?.IsReturningToTank == true)
         {
@@ -447,17 +476,22 @@ public sealed partial class MainWindow
         if (nowMs - koi3DHungryVariantCheckedAt >= 1500)
         {
             koi3DHungryVariantCheckedAt = nowMs;
-            var activeColony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
-            if (activeColony.Length > 0)
+            try
             {
-                koi3DHungryVariant = activeColony[0].Variant;
-                koi3DHungryScale = (float)Math.Clamp(activeColony[0].Scale, 0.42, 1.65);
+                var activeColony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
+                if (activeColony.Length > 0)
+                {
+                    koi3DHungryVariant = activeColony[0].Variant;
+                    koi3DHungryScale = (float)Math.Clamp(activeColony[0].Scale, 0.42, 1.65);
+                }
+                else
+                {
+                    koi3DHungryVariant = privacy.Koi3DSingleVariant;
+                    koi3DHungryScale = (float)Math.Clamp(privacy.Koi3DGrowthScale, 0.42, 1.65);
+                }
             }
-            else
-            {
-                koi3DHungryVariant = privacy.Koi3DSingleVariant;
-                koi3DHungryScale = (float)Math.Clamp(privacy.Koi3DGrowthScale, 0.42, 1.65);
-            }
+            catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is InvalidOperationException)
+            { }
         }
         koi3DRenderer?.GetHungryFishAppearance(out koi3DHungryVariant, out koi3DHungryScale);
         // The interaction state owns exit/landing: hovering over the tank keeps the fish inside.

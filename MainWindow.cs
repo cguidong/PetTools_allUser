@@ -264,7 +264,7 @@ public sealed partial class MainWindow : Window
     WelcomeGuideWindow? welcomeGuideWindow;
     System.Collections.Generic.IEnumerator<object?>? settingsBuild;
     DispatcherQueueTimer? settingsBuildTimer;
-    bool settingsOpenRequested, settingsShown;
+    bool settingsOpenRequested, settingsShown, settingsBuildFailed;
     Window? reminderPopup;
     Action<int>? refreshReminderPopup;
     Mutex? instance;
@@ -361,11 +361,12 @@ public sealed partial class MainWindow : Window
         calendar = new ChinaHolidayCalendar(Path.Combine(dataFolder, "holidays"));
         settings.Calendar = calendar;
         privacy = new PrivacyStore(Path.Combine(dataFolder, "privacy.db"), settings.Salary);
+        privacy.BackgroundWriteFailed += App.RecordFailure;
         privacy.EffectParametersChanged += QueueAmbientPreview;
         updateService = new AppUpdateService(
             dataFolder,
             settings,
-            () => DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Save(true); }),
+            () => DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Save(false); }),
             () => DispatcherQueue.TryEnqueue(() => { exitReason = "in-app-update"; Exit(); }));
         if (!smoke && !StoreEnvironment.IsPackaged) updateService.StartBackgroundSchedule();
         settings.Salary = privacy.LoadSalary(); settings.HideAmount = true;
@@ -574,7 +575,7 @@ public sealed partial class MainWindow : Window
                 UpdateAppearance();
                 CheckKoi3DMidnightHunger();
             }
-            if (!isDragging && elapsed.ElapsedMilliseconds >= nextAmbientEffectAt)
+            if (!windowSleepPaused && elapsed.ElapsedMilliseconds >= nextAmbientEffectAt)
             {
                 nextAmbientEffectAt = elapsed.ElapsedMilliseconds + Random.Shared.Next(2500, 4501);
                 ShowAmbientShopEffect();
@@ -1242,7 +1243,7 @@ public sealed partial class MainWindow : Window
     {
         int count = statsDotShapes.Count;
         if (count == 0) return;
-        double scale = PhysicalScale, dpi = GetDpiForWindow(hwnd) / 96.0;
+        double scale = PhysicalScale, dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         double Size(double logical) => Math.Round(logical * scale * dpi) / dpi;
         double size = count > 8 ? 3.4 : count > 5 ? 4.4 : 5.2;
         double gap = count > 8 ? 3.0 : 4.8;
@@ -1264,7 +1265,7 @@ public sealed partial class MainWindow : Window
             return false;
         }
         statsDotBreathingHintPlayed = true;
-        privacy.MarkStatsDotBreathingHintShown();
+        MarkStatsHintInBackground();
 
         statsDotHoverStory?.Stop();
         var story = new Storyboard();
@@ -2121,7 +2122,7 @@ public sealed partial class MainWindow : Window
     {
         if (disposed || exiting || !petTransitionActive) { StopPetTransition(); return; }
         double scale = PhysicalScale;
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         double t = uiSettings.AnimationsEnabled ? Math.Clamp(petTransClock.Elapsed.TotalMilliseconds / 240.0, 0, 1) : 1;
         // Cubic ease-out for silky Apple-style settle
         double eased = 1 - Math.Pow(1 - t, 3);
@@ -2192,7 +2193,7 @@ public sealed partial class MainWindow : Window
     {
         if (disposed || exiting || !stealthTransitionActive) { StopStealthTransition(); return; }
         double scale = PhysicalScale;
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         if (stealthTransWaitingBackdrop)
         {
             int targetWpx = (int)Math.Ceiling(stealthTransTargetW * dpi * scale);
@@ -2254,7 +2255,7 @@ public sealed partial class MainWindow : Window
             stealthTransTargetW = targetW;
             if (stealthTransTargetW > stealthTransStartW && desktopSource.TryGetHostRenderBounds(out int sx, out int sy, out _, out _))
             {
-                double sDpi = GetDpiForWindow(hwnd) / 96.0;
+                double sDpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
                 int targetWpx = (int)Math.Ceiling(stealthTransTargetW * sDpi * PhysicalScale);
                 int targetHpx = (int)Math.Ceiling(WidgetLogicalHeight * sDpi * PhysicalScale);
                 desktopSource.UpdateVisualBounds(sx, sy, Math.Max(1, targetWpx - scalePreviewInsetWidth), Math.Max(1, targetHpx - scalePreviewInsetHeight));
@@ -2309,7 +2310,7 @@ public sealed partial class MainWindow : Window
             }
             petTransStartW = prevW;
             petTransTargetW = targetW;
-            double pDpi = GetDpiForWindow(hwnd) / 96.0;
+            double pDpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
             int startWpx = (int)Math.Ceiling(petTransStartW * pDpi * scale);
             int targetWpx = (int)Math.Ceiling(petTransTargetW * pDpi * scale);
             int targetHpx = (int)Math.Ceiling(WidgetLogicalHeight * pDpi * scale);
@@ -2417,7 +2418,7 @@ public sealed partial class MainWindow : Window
             }
             petTransStartW = prevW;
             petTransTargetW = WidgetLogicalWidth;
-            double pDpi = GetDpiForWindow(hwnd) / 96.0;
+            double pDpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
             int startWpx = (int)Math.Ceiling(petTransStartW * pDpi * scale);
             int targetWpx = (int)Math.Ceiling(petTransTargetW * pDpi * scale);
             int targetHpx = (int)Math.Ceiling(WidgetLogicalHeight * pDpi * scale);
@@ -2483,12 +2484,12 @@ public sealed partial class MainWindow : Window
         ambientEffectScale.ScaleX = ambientEffectScale.ScaleY = scale;
         glass.Brush.BlurAmount = 0;
         surface.HorizontalAlignment = HorizontalAlignment.Left; surface.VerticalAlignment = VerticalAlignment.Top;
-        pixelScale = GetDpiForWindow(hwnd) / 96.0 * scale;
+        pixelScale = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0 * scale;
         int winW = (int)Math.Ceiling(WidgetLogicalWidth * pixelScale);
         int winH = (int)Math.Ceiling(WidgetLogicalHeight * pixelScale);
         // Resolve the target XAML geometry before resizing the native surface.
         // A native resize can present before the next XAML layout/render pass.
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         if (scalePreviewHostActive)
             UpdateScalePreviewViewport(winW, winH);
         else
@@ -2607,7 +2608,7 @@ public sealed partial class MainWindow : Window
             {
                 settings.WelcomeHintDismissed = true;
                 settings.WelcomeHintDismissedVersion = 4;
-                Save(true);
+                Save(false);
             }
         });
         welcomeGuideWindow = guide;
@@ -2689,7 +2690,7 @@ public sealed partial class MainWindow : Window
         try
         {
             // Reserve rounding headroom; keep this host until the preview closes.
-            double dpi = GetDpiForWindow(hwnd) / 96.0;
+            double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
             native.Resize(new SizeInt32((int)Math.Ceiling((Math.Max(368, shownWidgetWidth) + 96) * 1.5 * ScaleReference * dpi),
                 (int)Math.Ceiling(WidgetLogicalHeight * 1.5 * ScaleReference * dpi)));
             ClearTransparentHostBackground();
@@ -2719,9 +2720,9 @@ public sealed partial class MainWindow : Window
         {
             int boundW = scalePreviewWidth;
             if (petTransitionActive && petTransTargetW > petTransStartW)
-                boundW = Math.Max(boundW, (int)Math.Ceiling(petTransTargetW * (GetDpiForWindow(hwnd) / 96.0) * PhysicalScale));
+                boundW = Math.Max(boundW, (int)Math.Ceiling(petTransTargetW * (Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0) * PhysicalScale));
             if (stealthTransitionActive && stealthTransTargetW > stealthTransStartW)
-                boundW = Math.Max(boundW, (int)Math.Ceiling(stealthTransTargetW * (GetDpiForWindow(hwnd) / 96.0) * PhysicalScale));
+                boundW = Math.Max(boundW, (int)Math.Ceiling(stealthTransTargetW * (Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0) * PhysicalScale));
             desktopSource.UpdateVisualBounds(x, y, Math.Max(1, boundW - scalePreviewInsetWidth),
                 Math.Max(1, scalePreviewHeight - scalePreviewInsetHeight));
         }
@@ -2744,7 +2745,7 @@ public sealed partial class MainWindow : Window
             }
             finally { preparingScalePreviewHost = false; }
         }
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         int renderWidth = Math.Max(1, width - scalePreviewInsetWidth);
         int renderHeight = Math.Max(1, height - scalePreviewInsetHeight);
         if (scalePreviewWidth == width && scalePreviewHeight == height &&
@@ -2766,7 +2767,7 @@ public sealed partial class MainWindow : Window
 
     void ApplyTypography()
     {
-        double scale = PhysicalScale, dpi = GetDpiForWindow(hwnd) / 96.0;
+        double scale = PhysicalScale, dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         double Size(double logical) => Math.Round(logical * scale * dpi) / dpi;
         card.UseLayoutRounding = true;
         coinScoreBadge.UseLayoutRounding = true;
@@ -2886,7 +2887,7 @@ public sealed partial class MainWindow : Window
     void FitCaptionToColumn()
     {
         if (card.Child is not Grid body || string.IsNullOrEmpty(caption.Text)) return;
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         double preferred = Math.Round(15 * PhysicalScale * dpi) / dpi;
         double available = card.Width - body.Margin.Left - body.Margin.Right - body.ColumnDefinitions[1].Width.Value - body.ColumnSpacing - 2 / dpi;
         if (coinScoreBadge.Visibility == Visibility.Visible && coinScoreBadge.ActualWidth > 0)
@@ -2907,7 +2908,7 @@ public sealed partial class MainWindow : Window
     void FitCountdownToColumn()
     {
         if (card.Child is not Grid body || string.IsNullOrEmpty(countdown.Text)) return;
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         double preferred = Math.Round(31 * PhysicalScale * dpi) / dpi;
         double available = card.Width - body.Margin.Left - body.Margin.Right - body.ColumnDefinitions[1].Width.Value - body.ColumnSpacing - 4 / dpi;
         if (available <= 0) return;
@@ -2942,14 +2943,14 @@ public sealed partial class MainWindow : Window
                 page.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
                 widest = Math.Max(widest, page.DesiredSize.Width);
             }
-            double needed = Math.Ceiling((widest + 2 / (GetDpiForWindow(hwnd) / 96.0)) * 3 / PhysicalScale + 144);
+            double needed = Math.Ceiling((widest + 2 / (Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0)) * 3 / PhysicalScale + 144);
             shownWidgetWidth = Math.Clamp(Math.Max(368, needed), 368, 396);
         }
         else
         {
             shownWidgetWidth = 368;
         }
-        double scale = GetDpiForWindow(hwnd) / 96.0 * PhysicalScale;
+        double scale = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0 * PhysicalScale;
         var size = new SizeInt32((int)Math.Ceiling(WidgetLogicalWidth * scale), (int)Math.Ceiling(WidgetLogicalHeight * scale));
         if (layoutTransitionActive)
         {
@@ -2963,7 +2964,7 @@ public sealed partial class MainWindow : Window
         }
         if (native.Size.Width != size.Width || native.Size.Height != size.Height)
         {
-            double dpi = GetDpiForWindow(hwnd) / 96.0;
+            double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
             int insetW = 0, insetH = 0;
             if (desktopSource.TryGetHostRenderBounds(out _, out _, out int previousW, out int previousH))
             {
@@ -2984,7 +2985,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         double scale = PhysicalScale;
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         pixelScale = dpi * scale;
         if (desktopSource.TryGetRenderBounds(out _, out _, out int renderW, out int renderH))
         {
@@ -3055,8 +3056,8 @@ public sealed partial class MainWindow : Window
                 if (desktopSource.TryGetHostRenderBounds(out int childX, out int childY, out int childWidth, out int childHeight))
                 {
                     left = childX - native.Position.X; top = childY - native.Position.Y;
-                    width = Math.Min(childWidth, (int)Math.Ceiling(surface.Width * GetDpiForWindow(hwnd) / 96.0));
-                    height = Math.Min(childHeight, (int)Math.Ceiling(surface.Height * GetDpiForWindow(hwnd) / 96.0));
+                    width = Math.Min(childWidth, (int)Math.Ceiling(surface.Width * Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0));
+                    height = Math.Min(childHeight, (int)Math.Ceiling(surface.Height * Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0));
                 }
             }
             // Keep the preview host region stable; composition owns the changing outline.
@@ -4034,7 +4035,7 @@ public sealed partial class MainWindow : Window
         if (caption.ActualWidth <= 0 || countdown.ActualWidth <= 0) return;
         var a = caption.TransformToVisual(surface).TransformPoint(new Point(0, 0));
         var b = countdown.TransformToVisual(surface).TransformPoint(new Point(0, 0));
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         double left = Math.Min(a.X, b.X), top = Math.Min(a.Y, b.Y);
         double right = Math.Max(a.X + caption.ActualWidth, b.X + countdown.ActualWidth);
         double bottom = Math.Max(a.Y + caption.ActualHeight, b.Y + countdown.ActualHeight);
@@ -4195,7 +4196,7 @@ public sealed partial class MainWindow : Window
         if (scalePreviewHostActive)
         {
             EndScalePreviewHost();
-            double curDpi = GetDpiForWindow(hwnd) / 96.0;
+            double curDpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
             int curW = (int)Math.Ceiling(WidgetLogicalWidth * curDpi * PhysicalScale);
             int curH = (int)Math.Ceiling(WidgetLogicalHeight * curDpi * PhysicalScale);
             EnsureRenderEraseMonitor();
@@ -4314,7 +4315,7 @@ public sealed partial class MainWindow : Window
             layoutHostX = x;
             SetWindowPos(hwnd, IntPtr.Zero, x, native.Position.Y, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
         }
-        double dpi = GetDpiForWindow(hwnd) / 96.0;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         int renderWidth = Math.Max(1, width - layoutInsetWidth);
         int renderHeight = Math.Max(1, layoutTargetHeight - layoutInsetHeight);
         bool sizeChanged = surface.Width != renderWidth / dpi || surface.Height != renderHeight / dpi;
@@ -4497,7 +4498,7 @@ public sealed partial class MainWindow : Window
             native.Move(new PointInt32(x, y));
             settings.X = x;
             settings.Y = y;
-            Save(true);
+            Save(false);
         }
     }
 
@@ -4547,8 +4548,8 @@ public sealed partial class MainWindow : Window
     void PrepareSettingsWindow()
     {
         if (settingsWindow != null || exiting || disposed) return;
+        settingsBuildFailed = false;
         settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => {
-            if (next.Salary != settings.Salary) privacy.SaveSalary(next.Salary);
             bool petChanged = NormalizePet(next.PetId) != NormalizePet(settings.PetId) || previewPetId != null;
             AppUpdateService.CopyUpdateState(settings, next);
             settings = next;
@@ -4565,6 +4566,7 @@ public sealed partial class MainWindow : Window
             settingsWindow = null;
             settingsOpenRequested = false;
             settingsShown = false;
+            if (disposed || exiting) return;
             SetShopEffectPreview(null);
             if (previewPetId != null && !disposed && !exiting)
             {
@@ -4588,10 +4590,15 @@ public sealed partial class MainWindow : Window
                 ApplyWidgetSize();
                 Refresh();
             }
-            _ = Task.Delay(1500).ContinueWith(_ =>
+            // A failed build must wait for a manual retry rather than repeatedly
+            // constructing the same broken settings window in the background.
+            if (!settingsBuildFailed) _ = Task.Delay(1500).ContinueWith(_ =>
             {
-                if (!disposed && !exiting)
-                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, PrepareSettingsWindow);
+                if (!disposed && !exiting && !settingsBuildFailed)
+                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                    {
+                        if (!disposed && !exiting && !settingsBuildFailed) PrepareSettingsWindow();
+                    });
             }, TaskScheduler.Default);
         };
         settingsBuild = settingsWindow.BuildContent();
@@ -4606,7 +4613,34 @@ public sealed partial class MainWindow : Window
 
     void AdvanceSettingsBuild()
     {
-        if (settingsBuild == null || settingsBuild.MoveNext()) return;
+        if (disposed || exiting || settingsWindow == null || settingsBuild == null)
+        {
+            settingsBuildTimer?.Stop();
+            settingsBuild?.Dispose();
+            settingsBuild = null;
+            return;
+        }
+        try
+        {
+            if (settingsBuild.MoveNext()) return;
+        }
+        catch (Exception ex)
+        {
+            App.RecordFailure(ex);
+            settingsBuildFailed = true;
+            settingsBuildTimer?.Stop();
+            var failedBuild = settingsBuild;
+            settingsBuild = null;
+            var failedWindow = settingsWindow;
+            settingsWindow = null;
+            settingsOpenRequested = false;
+            settingsShown = false;
+            try { failedBuild?.Dispose(); }
+            catch (Exception cleanupError) { App.RecordFailure(cleanupError); }
+            try { failedWindow?.Close(); }
+            catch (Exception cleanupError) { App.RecordFailure(cleanupError); }
+            return;
+        }
         settingsBuild.Dispose();
         settingsBuild = null;
         settingsBuildTimer?.Stop();
@@ -4625,6 +4659,7 @@ public sealed partial class MainWindow : Window
             settingsWindow.RefreshStealthClockMode(settings.StealthClockMode);
         }
         settingsWindow.BringToFront();
+        settingsWindow.ReportNonFatalFailure(protectedFeatureMessage);
         GlassProfile.Event("settings-activated");
     }
 
@@ -4679,6 +4714,7 @@ public sealed partial class MainWindow : Window
         if (clickThrough != style) SetWindowLongPtr(coinPopupWindow, -20, new IntPtr(clickThrough));
         popupSubclass ??= (h, msg, wParam, lParam, id, data) =>
         {
+            if (disposed || exiting) return DefSubclassProcCursor(h, msg, wParam, lParam);
             if (msg == 0x0084 /* WM_NCHITTEST */) return new IntPtr(-1); // HTTRANSPARENT
             if (msg == 0x0020 /* WM_SETCURSOR */ && (unchecked((long)lParam) & 0xFFFF) == 1 &&
                 TryGetHoverPoint(out Point point) && IsCursorOverHandArea(point))
@@ -4706,7 +4742,7 @@ public sealed partial class MainWindow : Window
         petAnimationLoads.Dispose();
         activityInput?.Dispose();
         privacy.EffectUnlockedChanged -= RefreshActivityShopState;
-        FlushActivityCoins(closing: true);
+        // Exit already drained queued activity writes before native teardown.
         coinBankTimer?.Stop();
         appearancePreviewWakeTimer?.Stop();
         hoverDragArmed = false;
@@ -4779,6 +4815,7 @@ public sealed partial class MainWindow : Window
     [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] static extern IntPtr SetWindowLongPtr(IntPtr window, int index, IntPtr value);
     delegate IntPtr SUBCLASSPROC(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam, UIntPtr id, UIntPtr data);
     [DllImport("comctl32.dll")] static extern bool SetWindowSubclass(IntPtr hwnd, SUBCLASSPROC callback, UIntPtr id, UIntPtr data);
+    [DllImport("comctl32.dll")] static extern bool RemoveWindowSubclass(IntPtr hwnd, SUBCLASSPROC callback, UIntPtr id);
     [DllImport("comctl32.dll", EntryPoint = "DefSubclassProc")] static extern IntPtr DefSubclassProcCursor(IntPtr hwnd, uint message, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Win32Point point);
     [DllImport("user32.dll")] static extern IntPtr GetAncestor(IntPtr hwnd, uint flags);

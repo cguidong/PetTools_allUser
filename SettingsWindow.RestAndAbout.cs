@@ -259,6 +259,9 @@ namespace OffWorkWidget.WinUI
 
             void ApplySnapshot(UpdateUiSnapshot snap)
             {
+                // Unsubscribing cannot cancel a notification already queued by
+                // the update worker. Never update controls after Closed.
+                if (windowClosed) return;
                 verValue.Text = "当前版本 " + snap.CurrentVersion;
                 currentLogPath = snap.FailureLogPath;
 
@@ -397,6 +400,7 @@ namespace OffWorkWidget.WinUI
                 ApplySnapshot(updateService.GetSnapshot());
                 void OnStateChanged(UpdateUiSnapshot snap)
                 {
+                    if (windowClosed) return;
                     try { DispatcherQueue.TryEnqueue(() => ApplySnapshot(snap)); } catch { }
                 }
                 updateService.StateChanged += OnStateChanged;

@@ -11,7 +11,8 @@ internal static class WidgetDragPhysics
 {
     public const double MaxAxisVelocityDipPerSec = 1400.0;
     public const double VelocitySmoothingAlpha = 0.5;
-    public const double MinVelocityDtSec = 0.004;
+    public const double VelocitySmoothingRate = 42.0; // Matches ~0.503 alpha at 60Hz, uniform across 1-240Hz
+    public const double MinVelocityDtSec = 0.002;
 
     public static (double VelX, double VelY) SmoothVelocity(
         double prevVelX, double prevVelY,
@@ -22,8 +23,9 @@ internal static class WidgetDragPhysics
         double denom = Math.Max(0.01, velScale * dt);
         double instVx = Math.Clamp(dxPx / denom, -MaxAxisVelocityDipPerSec, MaxAxisVelocityDipPerSec);
         double instVy = Math.Clamp(dyPx / denom, -MaxAxisVelocityDipPerSec, MaxAxisVelocityDipPerSec);
-        double nextVx = prevVelX * (1.0 - VelocitySmoothingAlpha) + instVx * VelocitySmoothingAlpha;
-        double nextVy = prevVelY * (1.0 - VelocitySmoothingAlpha) + instVy * VelocitySmoothingAlpha;
+        double alpha = 1.0 - Math.Exp(-Math.Min(0.1, dt) * VelocitySmoothingRate);
+        double nextVx = prevVelX * (1.0 - alpha) + instVx * alpha;
+        double nextVy = prevVelY * (1.0 - alpha) + instVy * alpha;
         return (nextVx, nextVy);
     }
 

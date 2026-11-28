@@ -131,14 +131,14 @@ public sealed partial class MainWindow
 
         redesignedLastFrame = elapsed.Elapsed.TotalSeconds;
         redesignedNextFrame = redesignedLastFrame;
-        CompositionTarget.Rendering += AnimateRedesignedEffect;
+        CompositionTarget.Rendering += ProtectEffectFrame(AnimateRedesignedEffect);
     }
 
     void StopRedesignedEffect()
     {
         if (redesignedEffect == 0 && redesignedElements.Count == 0) return;
         redesignedEffect = 0;
-        CompositionTarget.Rendering -= AnimateRedesignedEffect;
+        CompositionTarget.Rendering -= ProtectEffectFrame(AnimateRedesignedEffect);
         foreach (var el in redesignedElements) ambientEffects.Children.Remove(el);
         redesignedElements.Clear();
         constNodes.Clear(); constLines.Clear();
@@ -561,17 +561,23 @@ public sealed partial class MainWindow
         double[] amps = { 13, 17, 11 };
         for (int i = 0; i < auroraRibbons.Count; i++)
         {
-            var pts = new PointCollection();
             const int steps = 16;
+            const int total = steps + 3;
+            var pts = auroraRibbons[i].Points;
+            if (pts == null || pts.Count != total)
+            {
+                pts = new PointCollection();
+                for (int k = 0; k < total; k++) pts.Add(default);
+                auroraRibbons[i].Points = pts;
+            }
             for (int s = 0; s <= steps; s++)
             {
                 double x = w * s / steps;
                 double y = baseYs[i] + redesignedFocusY * 10.0 + Math.Sin(x * 0.022 + now * speeds[i] * speed + i * 1.7 + redesignedFocusX * 1.4) * (amps[i] + Math.Abs(redesignedFocusX) * 5.0);
-                pts.Add(new Point(x, y));
+                pts[s] = new Point(x, y);
             }
-            pts.Add(new Point(w, 0));
-            pts.Add(new Point(0, 0));
-            auroraRibbons[i].Points = pts;
+            pts[steps + 1] = new Point(w, 0);
+            pts[steps + 2] = new Point(0, 0);
             auroraRibbons[i].Opacity = op;
         }
     }
@@ -610,16 +616,22 @@ public sealed partial class MainWindow
     {
         for (int b = 0; b < sandCurves.Count; b++)
         {
-            var pts = new PointCollection();
             const int steps = 20;
+            const int total = steps + 1;
+            var pts = sandCurves[b].Points;
+            if (pts == null || pts.Count != total)
+            {
+                pts = new PointCollection();
+                for (int k = 0; k < total; k++) pts.Add(default);
+                sandCurves[b].Points = pts;
+            }
             for (int s = 0; s <= steps; s++)
             {
                 double u = s / (double)steps;
                 double x = u * w;
                 double y = h * (0.74 - u * 0.48) + Math.Sin(u * 5.2 + now * 0.85 * speed + b * 2.4) * 14.0;
-                pts.Add(new Point(x, y));
+                pts[s] = new Point(x, y);
             }
-            sandCurves[b].Points = pts;
             sandCurves[b].Opacity = op;
         }
         foreach (var d in sandDots)
@@ -649,7 +661,7 @@ public sealed partial class MainWindow
     void StepFireworks(double now, double dt, double w, double h, double speed, double op, bool light, Point pointer, bool inside)
     {
         fwCooldown -= dt * speed;
-        if (!isDragging && fwCooldown <= 0 && fwRockets.Count < 2 && fwSparks.Count < 48)
+        if (fwCooldown <= 0 && fwRockets.Count < 2 && fwSparks.Count < 48)
         {
             fwCooldown = 0.92;
             double x = inside
@@ -723,12 +735,16 @@ public sealed partial class MainWindow
         {
             double shift = Math.Sin(now * 0.55 * speed + i * 2.1) * 26.0 + redesignedFocusX * 28.0;
             double bx = w * (0.20 + i * 0.28) + shift;
-            var pts = new PointCollection
+            var pts = prismRays[i].Points;
+            if (pts == null || pts.Count != 4)
             {
-                new Point(bx - 18, 0), new Point(bx + 22, 0),
-                new Point(bx + 82, h), new Point(bx + 32, h)
-            };
-            prismRays[i].Points = pts;
+                pts = new PointCollection { default, default, default, default };
+                prismRays[i].Points = pts;
+            }
+            pts[0] = new Point(bx - 18, 0);
+            pts[1] = new Point(bx + 22, 0);
+            pts[2] = new Point(bx + 82, h);
+            pts[3] = new Point(bx + 32, h);
             prismRays[i].Opacity = op;
         }
         foreach (var m in prismMotes)
