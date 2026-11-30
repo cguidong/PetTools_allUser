@@ -19,15 +19,12 @@ namespace OffWorkWidget
         internal event Action? EffectUnlockedChanged;
         internal void NotifyBalanceChanged() => BalanceChanged?.Invoke();
         public int SelectedEffect => ReadMetaInt("effect_selected");
-        static int ShopPrice(int effect) => effect switch
-        {
-            1 => 100, 2 or 8 => 150, 3 or 5 or 7 or 12 or 14 or 15 => 300, 9 or 11 => 500, 10 => 200, 16 => 1000, 17 => 260, 19 => 520, 20 => 600, 21 => 640, 22 => 780, 13 or 23 or 25 or 26 => 2000, 24 => 880, _ => 0
-        };
-        public static int EffectPrice(int effect) => ShopPrice(effect) is > 0 and var price ? price : throw new ArgumentOutOfRangeException(nameof(effect));
+        static int ShopPrice(int effect) => EffectCatalog.TryGetPrice(effect);
+        public static int EffectPrice(int effect) => EffectCatalog.GetPrice(effect);
         internal bool AllShopEffectsUnlocked()
         {
-            for (int effect = 1; effect <= 26; effect++)
-                if (ShopPrice(effect) > 0 && !EffectUnlocked(effect)) return false;
+            foreach (var item in EffectCatalog.All)
+                if (item.Price > 0 && !EffectUnlocked(item.Id)) return false;
             return true;
         }
 

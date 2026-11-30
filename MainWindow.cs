@@ -27,6 +27,7 @@ public sealed partial class MainWindow : Window
 {
     Settings settings = new Settings();
     readonly WidgetPresentationState presentation = new();
+    readonly WidgetTransitionCoordinator transitionCoordinator = new();
     double? previewScale { get => presentation.PreviewScale; set => presentation.PreviewScale = value; }
     bool scalePreviewHostActive, preparingScalePreviewHost, scalePreviewSettled, scalePreviewRevealPending;
     bool IsScalePreviewAnimating => scalePreviewHostActive && !scalePreviewSettled;

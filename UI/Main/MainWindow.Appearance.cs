@@ -197,7 +197,7 @@ public sealed partial class MainWindow
     {
         if (lightness >= 0.5 || koi3DRenderer != null) return false;
         int activeEff = shopEffectPreview ?? privacy.SelectedEffect;
-        if (activeEff is not (25 or 26)) return false;
+        if (!EffectCatalog.UsesCelestialLightHeading(activeEff)) return false;
         if (!shopEffectPreview.HasValue && !privacy.EffectUnlocked(activeEff)) return false;
         return privacy.GetEffectParameters(activeEff).Opacity >= 40;
     }

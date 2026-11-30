@@ -71,7 +71,7 @@ namespace OffWorkWidget.WinUI
                 CharacterSpacing = 25, Foreground = subInkBrush,
                 Margin = new Thickness(8, first ? 2 : 12, 0, 5)
             };
-            customGoalModeEnabled = current.CustomGoalEnabled;
+            customGoalSection = new CustomGoalSection(current, palette, bridge, CreateCardBorder, HideTextBoxClearButton);
 
             // Top dual-mode switcher: 下班倒计时 | 目标倒计时
             var modeTrack = new Border
@@ -150,7 +150,7 @@ namespace OffWorkWidget.WinUI
 
             goalModeSection = new StackPanel();
             goalModeSection.Children.Add(SectionCaption("目标", first: true));
-            goalModeSection.Children.Add(BuildCustomGoalCard());
+            goalModeSection.Children.Add(customGoalSection.BuildView());
             form.Children.Add(goalModeSection);
 
             void RevealSection(StackPanel panel, bool show, bool animate)
@@ -191,7 +191,7 @@ namespace OffWorkWidget.WinUI
             double lastModeHostWidth = double.NaN;
             void UpdateTopModeThumb(bool animate)
             {
-                bool isGoal = customGoalModeEnabled;
+                bool isGoal = customGoalSection.Enabled;
                 if (workModeBtn.Content is TextBlock wt) wt.Foreground = !isGoal ? inkBrush : subInkBrush;
                 if (goalModeBtn.Content is TextBlock gt) gt.Foreground = isGoal ? inkBrush : subInkBrush;
                 double w = modeHost.ActualWidth;
@@ -233,7 +233,7 @@ namespace OffWorkWidget.WinUI
             }
             void SyncTopModeUi(bool animate)
             {
-                bool isGoal = customGoalModeEnabled;
+                bool isGoal = customGoalSection.Enabled;
                 UpdateTopModeThumb(animate);
                 RevealSection(workModeSection, !isGoal, animate);
                 RevealSection(goalModeSection, isGoal, animate);
@@ -241,10 +241,10 @@ namespace OffWorkWidget.WinUI
             void SelectTopMode(int choice)
             {
                 bool nextGoal = choice == 1;
-                if (customGoalModeEnabled == nextGoal) return;
-                customGoalModeEnabled = nextGoal;
+                if (customGoalSection.Enabled == nextGoal) return;
+                customGoalSection.Enabled = nextGoal;
                 SyncTopModeUi(animate: true);
-                emitCustomGoalPreviewAction?.Invoke();
+                customGoalSection.EmitPreview();
             }
             workModeBtn.Click += (_, __) => SelectTopMode(0);
             goalModeBtn.Click += (_, __) => SelectTopMode(1);
@@ -319,24 +319,9 @@ namespace OffWorkWidget.WinUI
             };
             SyncTopModeUi(animate: false);
         }
-        readonly ShopEffectOption[] effects =
-        {
-            new(0, "默认", "preview-none.svg"), new(1, "星图连线", "preview-star.svg"),
-            new(2, "星轨光环", "preview-orbit.svg"), new(3, "雪花飘落", "snow-crystal.png"),
-            new(5, "落叶飘飘", "maple-red.png"), new(7, "樱花飞舞", "sakura-pink.png"),
-            new(8, "萤火微光", "firefly-lime.png"), new(9, "极光流光", "aurora-wave.png"),
-            new(10, "细雨微澜", "rain-drop.png"), new(11, "流星划夜", "preview-meteor-streak.png"),
-            new(12, "流沙星河", "preview-stardust-river.svg"), new(13, "炽岩陨环", "preview-magma-ring.svg"),
-            new(14, "鎏金碎箔", "gold-flake.png"), new(15, "赛博数雨", "preview-matrix.svg"),
-            new(16, "游鱼水纹", "fish-koi-0.png"),
-            new(17, "锦簇烟火", "preview-firework.svg"),
-            new(19, "引力旋涡", "preview-vortex.svg"), new(20, "蝶舞花影", "butterfly.png"),
-            new(21, "纸鹤乘风", "origami.png"), new(22, "棱镜光斑", "preview-prism.svg"),
-            new(23, "工笔锦鲤", "preview-fish3d.svg"),
-            new(24, "霓虹声浪", "preview-music-wave.svg"),
-            new(25, "蔚蓝地球", "preview-earth3d.svg"),
-            new(26, "静谧月球", "preview-moon3d.svg")
-        };
+        readonly ShopEffectOption[] effects = OffWorkWidget.EffectCatalog.All
+            .Select(d => new ShopEffectOption(d.Id, d.Name, d.Asset))
+            .ToArray();
 
 
 

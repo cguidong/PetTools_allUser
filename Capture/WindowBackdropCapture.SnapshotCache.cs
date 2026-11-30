@@ -26,7 +26,7 @@ internal static partial class WindowBackdropCapture
     }
     private static readonly object snapshotLock = new object();
     private static readonly Dictionary<IntPtr, WindowSnapshot> snapshots = new();
-    private static readonly Dictionary<IntPtr, long> hungPrintUntil = new();
+    private static readonly SourceCircuitBreaker printBreaker = new SourceCircuitBreaker(maxEntries: 64, baseCooldownMs: 2000, maxCooldownMs: 10000);
     private const int SnapshotPixelBudget = 12_000_000;
 
 

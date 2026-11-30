@@ -277,19 +277,12 @@ namespace OffWorkWidget.WinUI
                 StealthHotkey = stealthHotkeyValue,
                 WelcomeHintDismissed = current.WelcomeHintDismissed,
                 WelcomeHintDismissedVersion = current.WelcomeHintDismissedVersion,
-                CustomGoalEnabled = customGoalModeEnabled,
-                CustomGoalName = (customGoalNameBox?.Text ?? "").Trim(),
-                CustomGoalDate = customGoalDatePicker?.Date is DateTimeOffset gd ? gd.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "",
-                CustomGoalStartDate = customGoalModeEnabled
-                    ? (string.Equals(current.CustomGoalDate, customGoalDatePicker?.Date is DateTimeOffset gd2 ? gd2.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "", StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(current.CustomGoalStartDate)
-                        ? current.CustomGoalStartDate
-                        : DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture))
-                    : (current.CustomGoalStartDate ?? ""),
                 HoverDragSeconds = Math.Clamp(hoverDragSeconds.SelectedIndex + 1, 1, 3),
                 HoverEffect = hoverEffect,
                 X = current.X,
                 Y = current.Y
             };
+            customGoalSection.CollectDraft(next);
 
             try
             {

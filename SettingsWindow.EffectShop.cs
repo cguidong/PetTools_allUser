@@ -186,13 +186,9 @@ namespace OffWorkWidget.WinUI
                 displayedEffect = effect;
                 if (parameterTitleBlock != null)
                 {
-                    parameterTitleBlock.Text = effect switch
-                    {
-                        23 => "锦鲤设置",
-                        25 => "地球设置",
-                        26 => "月球设置",
-                        _ => "特效设置"
-                    };
+                    parameterTitleBlock.Text = OffWorkWidget.EffectCatalog.TryGet(effect, out var titleDesc)
+                        ? titleDesc.ParameterSectionTitle
+                        : "特效设置";
                 }
                 syncKoiGrowthRow = null;
                 syncSinglePondVariant = null;
@@ -384,16 +380,16 @@ namespace OffWorkWidget.WinUI
                     };
                 }
 
-                if (effect is not (9 or 23 or 25 or 26))
+                var descriptor = OffWorkWidget.EffectCatalog.Get(effect);
+                if (descriptor.HasCountSlider)
                 {
-                    var (minCount, maxCount) = OffWorkWidget.EffectParameters.GetCountRange(effect);
-                    AddSlider("数量", minCount, maxCount, 1, Math.Clamp(value.Count, minCount, maxCount), v => v.ToString("0", CultureInfo.InvariantCulture), (p, n) => p with { Count = (int)n });
+                    AddSlider("数量", descriptor.MinCount, descriptor.MaxCount, 1, Math.Clamp(value.Count, descriptor.MinCount, descriptor.MaxCount), v => v.ToString("0", CultureInfo.InvariantCulture), (p, n) => p with { Count = (int)n });
                 }
-                if (effect != 23)
+                if (descriptor.HasSpeedSlider)
                     AddSlider("速度", .3, 2.2, .1, value.Speed, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Speed = n });
-                if (effect == 23)
+                if (effect == OffWorkWidget.EffectCatalog.Koi3DId)
                     BuildKoi3DColonyParameters(paramStack, trackInactive, parameterInteraction, ref rowCount, SetNotice);
-                if (effect is not (9 or 23))
+                if (descriptor.HasSizeSlider)
                     AddSlider("大小", .5, 1.8, .1, value.Size, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Size = n });
                 if (effect == 23)
                 {
@@ -471,8 +467,8 @@ namespace OffWorkWidget.WinUI
                     btnWaterClassic.Btn.SizeChanged += (_, __) => SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: false);
                     SyncWaterStyleCapsule(privacy.Koi3DWaterStyle, animate: false);
                 }
-                AddSlider(effect == 23 ? "水体浓度" : "透明度", effect == 23 ? 0 : 20, 100, 1, Math.Clamp(value.Opacity, effect == 23 ? 0 : 20, 100), v => v.ToString("0", CultureInfo.InvariantCulture) + "%", (p, n) => p with { Opacity = (int)n });
-                if (effect is not (1 or 2 or 9 or 11 or 12 or 13 or 16 or 17 or 19 or 20 or 22 or 23 or 25 or 26))
+                AddSlider(descriptor.OpacityLabel, descriptor.MinOpacity, 100, 1, Math.Clamp(value.Opacity, descriptor.MinOpacity, 100), v => v.ToString("0", CultureInfo.InvariantCulture) + "%", (p, n) => p with { Opacity = (int)n });
+                if (descriptor.HasWindSlider)
                 {
                     AddSlider("风力", -1.5, 1.5, .1, value.Wind,
                         v => Math.Abs(v) < 0.05 ? "无风" : (v < 0 ? $"左 {Math.Abs(v):0.0}" : $"右 {v:0.0}"),

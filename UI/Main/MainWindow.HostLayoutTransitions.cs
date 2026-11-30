@@ -36,6 +36,8 @@ public sealed partial class MainWindow
 
     void BeginScalePreviewHost()
     {
+        if (transitionCoordinator.IsActive(WidgetHostTransitionKind.SalaryLayout))
+            transitionCoordinator.AbortActive();
         EnsureRenderEraseMonitor();
         if (!desktopSource.TryGetHostRenderBounds(out int x, out int y, out int width, out int height)) return;
         scalePreviewInsetX = x - native.Position.X; scalePreviewInsetY = y - native.Position.Y;
@@ -157,6 +159,7 @@ public sealed partial class MainWindow
             GlassProfile.Event($"layout-toggle show={settings.ShowSalaryLayout} startProgress={layoutStartProgress:F3} startWidth={layoutStartWidth} target={layoutTargetWidth}");
         if (layoutTransitionActive)
         {
+            transitionCoordinator.Begin(WidgetHostTransitionKind.SalaryLayout, CompleteLayoutTransition);
             var area = DisplayArea.GetFromPoint(new PointInt32(layoutStartX + layoutStartWidth / 2, native.Position.Y + native.Size.Height / 2), DisplayAreaFallback.Nearest).WorkArea;
             layoutTargetX = Math.Clamp(layoutStartX, area.X, Math.Max(area.X, area.X + area.Width - layoutTargetWidth));
             settings.X = layoutTargetX;
@@ -365,6 +368,7 @@ public sealed partial class MainWindow
 
     void CompleteLayoutTransition()
     {
+        transitionCoordinator.Complete(WidgetHostTransitionKind.SalaryLayout);
         if (GlassProfile.Enabled)
             GlassProfile.Event($"layout-complete frames={layoutFrameCount} elapsed={layoutTransitionClock.Elapsed.TotalMilliseconds:F1} progress={layoutProgress:F3}");
         layoutTransitionActive = false; layoutTransitionClock.Stop(); CompositionTarget.Rendering -= AnimateLayoutTransition;

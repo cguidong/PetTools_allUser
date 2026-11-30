@@ -40,20 +40,15 @@ internal static partial class WindowBackdropCapture
     private static bool TryPrintWindowSafe(IntPtr window, IntPtr dc)
     {
         long now = Environment.TickCount64;
-        lock (snapshotLock)
-        {
-            if (hungPrintUntil.TryGetValue(window, out long until) && now < until) return false;
-        }
+        if (printBreaker.IsOpen(window, now)) return false;
         if (SendMessageTimeoutW(window, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 50, out _) == IntPtr.Zero)
         {
-            lock (snapshotLock)
-            {
-                if (hungPrintUntil.Count >= 64) hungPrintUntil.Clear();
-                hungPrintUntil[window] = now + 2000;
-            }
+            printBreaker.RecordFailure(window, now);
             return false;
         }
-        return PrintWindow(window, dc, 2) || PrintWindow(window, dc, 0);
+        bool ok = PrintWindow(window, dc, 2) || PrintWindow(window, dc, 0);
+        if (ok) printBreaker.RecordSuccess(window);
+        return ok;
     }
 
     [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);

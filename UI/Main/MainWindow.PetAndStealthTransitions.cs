@@ -96,6 +96,7 @@ public sealed partial class MainWindow
 
     void StopPetTransition()
     {
+        transitionCoordinator.Complete(WidgetHostTransitionKind.PetSwitch);
         if (!petTransitionActive) return;
         petTransitionActive = false;
         petTransUseShift = false;
@@ -168,6 +169,7 @@ public sealed partial class MainWindow
 
     void StopStealthTransition()
     {
+        transitionCoordinator.Complete(WidgetHostTransitionKind.StealthSwitch);
         if (!stealthTransitionActive) return;
         stealthTransitionActive = false;
         stealthTransClock.Stop();
@@ -254,6 +256,7 @@ public sealed partial class MainWindow
                 desktopSource.Capture();
             }
             stealthTransWaitingBackdrop = stealthTransTargetW > stealthTransStartW;
+            transitionCoordinator.Begin(WidgetHostTransitionKind.StealthSwitch, StopStealthTransition);
             stealthTransitionActive = true;
             stealthTransClock.Restart();
             CompositionTarget.Rendering += AnimateStealthTransition;
@@ -323,6 +326,7 @@ public sealed partial class MainWindow
             caption.HorizontalAlignment = HorizontalAlignment.Center;
             countdown.HorizontalAlignment = HorizontalAlignment.Center;
             stats.Margin = new Thickness(0);
+            transitionCoordinator.Begin(WidgetHostTransitionKind.PetSwitch, StopPetTransition);
             petTransitionActive = true;
             petTransClock.Restart();
             CompositionTarget.Rendering += AnimatePetTransition;
@@ -431,6 +435,7 @@ public sealed partial class MainWindow
             caption.HorizontalAlignment = HorizontalAlignment.Center;
             countdown.HorizontalAlignment = HorizontalAlignment.Center;
             stats.Margin = new Thickness(0);
+            transitionCoordinator.Begin(WidgetHostTransitionKind.PetSwitch, StopPetTransition);
             petTransitionActive = true;
             petTransClock.Restart();
             CompositionTarget.Rendering += AnimatePetTransition;
