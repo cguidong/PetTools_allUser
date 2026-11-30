@@ -34,6 +34,7 @@ internal sealed class ActiveAcrylicBackdrop : SystemBackdrop
     {
         base.OnTargetDisconnected(target);
         controller?.RemoveSystemBackdropTarget(target);
+        controller?.Dispose();
         controller = null;
         configuration = null;
     }

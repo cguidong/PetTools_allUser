@@ -34,9 +34,14 @@ internal sealed partial class Koi3DHungryFishWindow
         if (returnLanded)
         {
             HideOverlay();
-            // Keep this state until the worker applies the queued landing, so the
-            // normal idle branch cannot cancel the landing on the next UI frame.
-            if (!tank.HungryFishAway) state.Reset();
+            // Keep this state until the worker applies the queued landing, with a 1.5s
+            // safety timeout so sleep/effect-switch cannot wedge the return state machine.
+            if (!tank.HungryFishAway || (returnLandedAtSec >= 0 && now - returnLandedAtSec >= 1.5))
+            {
+                if (tank.HungryFishAway) tank.SetHungryFishAway(false);
+                returnLandedAtSec = -1;
+                state.Reset();
+            }
             return;
         }
         // Hovering into the tank is a return command even without a click.
@@ -64,6 +69,7 @@ internal sealed partial class Koi3DHungryFishWindow
         if (t >= 1f)
         {
             returnLanded = true;
+            returnLandedAtSec = now;
             tank.CompleteBreachLanding(returnNormX, followFacing, returnCursorTarget);
             HideOverlay();
             return;

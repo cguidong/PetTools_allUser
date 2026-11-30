@@ -401,7 +401,7 @@ public sealed partial class MainWindow
 
     void AnimateRedesignedEffect(object? sender, object args)
     {
-        if (windowSleepPaused) return;
+        if (windowSleepPaused || minimalIdleActive) return;
         if (disposed || exiting || redesignedEffect == 0 || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -414,8 +414,10 @@ public sealed partial class MainWindow
         }
 
         double now = elapsed.Elapsed.TotalSeconds;
-        double targetInterval = batterySaverLowFps ? (1d / 30) : (1d / 60);
-        if (now < redesignedNextFrame) return;
+        double targetInterval = (isDragging && dragMoved && redesignedEffect is not (13 or 25 or 26))
+            ? (1d / 30)
+            : (batterySaverLowFps ? (1d / 30) : (1d / 60));
+        if (now + 0.0015 < redesignedNextFrame) return;
         double dt = Math.Clamp(now - redesignedLastFrame, 0.001, 0.05);
         redesignedLastFrame = now;
         redesignedNextFrame = Math.Max(redesignedNextFrame + targetInterval, now + targetInterval * 0.5);
@@ -665,7 +667,7 @@ public sealed partial class MainWindow
         {
             fwCooldown = 0.92;
             double x = inside
-                ? Math.Clamp(pointer.X + (Random.Shared.NextDouble() - 0.5) * 44.0, 22, w - 22)
+                ? Math.Clamp(pointer.X + (Random.Shared.NextDouble() - 0.5) * 44.0, 22, Math.Max(22, w - 22))
                 : (Random.Shared.NextDouble() < 0.5
                     ? (w * 0.14 + Random.Shared.NextDouble() * w * 0.22)
                     : (w * 0.64 + Random.Shared.NextDouble() * w * 0.22));
@@ -934,9 +936,17 @@ public sealed partial class MainWindow
         AddRedesigned(magmaImage);
     }
 
+    double lastDragHeavyEffectSec = -1;
+
     void StepMagmaAsteroidRing(double now, double dt, double w, double h, double speed, double op, bool light, Point pointer, bool inside)
     {
         if (magmaRenderer == null || magmaImage == null) return;
+        if (minimalIdleActive || windowSleepPaused) return;
+        if (isDragging)
+        {
+            if (desktopSource.UploadedAtlasThisFrame || now - lastDragHeavyEffectSec < 0.033) return;
+            lastDragHeavyEffectSec = now;
+        }
         if (Math.Abs(magmaImage.Width - w) > 0.5 || Math.Abs(magmaImage.Height - h) > 0.5)
         {
             magmaImage.Width = w;
@@ -966,6 +976,13 @@ public sealed partial class MainWindow
     void StepPlanet3D(double now, double dt, double w, double h, double speed, double op)
     {
         if (planetRenderer == null || planetImage == null) return;
+        if (minimalIdleActive || windowSleepPaused) return;
+        if (isDragging)
+        {
+            if (dragMoved) planetRenderer.ApplyWindowDragVelocity(dragVelX, dragVelY, dt);
+            if (desktopSource.UploadedAtlasThisFrame || now - lastDragHeavyEffectSec < 0.033) return;
+            lastDragHeavyEffectSec = now;
+        }
         double lw = Math.Max(32, (petTransitionActive || stealthTransitionActive) && card.Width > 32
             ? card.Width / PhysicalScale
             : WidgetLogicalWidth);
@@ -976,8 +993,6 @@ public sealed partial class MainWindow
             planetImage.Height = lh;
             planetRenderer.UpdateConfig(redesignedParams, redesignedLightTheme, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
         }
-        if (isDragging && dragMoved)
-            planetRenderer.ApplyWindowDragVelocity(dragVelX, dragVelY, dt);
-        planetRenderer.StepAndRender(now, dt, speed, op);
+        planetRenderer.StepAndRender(now, dt, speed, op, isDragging && dragMoved);
     }
 }

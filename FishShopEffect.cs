@@ -54,8 +54,7 @@ public sealed partial class MainWindow
             catch { }
             if (disposed || exiting) return;
             try { frame.UriSource = new Uri($"ms-appx:///assets/shop-effects/{name}.png"); }
-            catch (Exception error) when (error is System.Runtime.InteropServices.COMException ||
-                error is InvalidOperationException || error is ArgumentException)
+            catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error))
             { App.RecordFailure(error); }
         }
         BitmapImage[] LoadFrames(string species)
@@ -119,7 +118,7 @@ public sealed partial class MainWindow
 
     void AnimateFishEffect(object? sender, object args)
     {
-        if (windowSleepPaused) return;
+        if (windowSleepPaused || minimalIdleActive) return;
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -131,11 +130,12 @@ public sealed partial class MainWindow
             return;
         }
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now < nextFishFrame) return;
+        if (now + 0.0015 < nextFishFrame) return;
         double dt = Math.Min(now - lastFishFrame, .05);
         lastFishFrame = now;
-        // Carry the deadline forward so slightly early 60 Hz frames do not repeatedly halve the update rate.
-        double frameInterval = (isDragging && dragMoved) ? Math.Max(FishFrameInterval, 1d / 60) : batterySaverLowFps ? (1d / 30) : FishFrameInterval;
+        // Carry the deadline forward so slightly early 60 Hz frames do not repeatedly halve the update rate,
+        // and throttle to 30fps during active window drags so D2D/XAML updates don't compete with glass uploads.
+        double frameInterval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : FishFrameInterval;
         nextFishFrame = Math.Max(nextFishFrame + frameInterval, now + frameInterval / 2);
         double speed = fishParameters.Speed, size = fishParameters.Size;
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;

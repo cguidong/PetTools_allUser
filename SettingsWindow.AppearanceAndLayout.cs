@@ -144,6 +144,11 @@ namespace OffWorkWidget.WinUI
                 Height = rowHeight, VerticalAlignment = VerticalAlignment.Center,
                 CornerRadius = new CornerRadius(18), IsHitTestVisible = false
             };
+            string? pendingPetPreview = null;
+            var petPreviewTimer = DispatcherQueue.CreateTimer();
+            petPreviewTimer.Interval = TimeSpan.FromMilliseconds(95);
+            petPreviewTimer.IsRepeating = false;
+
             wheelHost.Children.Add(selection);
             wheelHost.Children.Add(wheelViewer);
             wheelHost.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, args) =>
@@ -156,27 +161,41 @@ namespace OffWorkWidget.WinUI
                 if (steps != 0) StepWheel(-steps);
                 args.Handled = true;
             }), true);
-
-            void ApplyPet(string id)
+            void FlushPetPreview()
             {
-                if (id == petId) return;
-                petId = id;
-                bool isNone = id == "none";
-                petThumb.Visibility = isNone ? Visibility.Collapsed : Visibility.Visible;
-                petNoneText.Visibility = isNone ? Visibility.Visible : Visibility.Collapsed;
-                if (!isNone) petThumb.Source = petImages[id];
-                UpdateAppearanceSummary();
+                petPreviewTimer.Stop();
+                if (windowClosed || pendingPetPreview == null) return;
+                string id = pendingPetPreview;
+                pendingPetPreview = null;
                 SyncCompactCardWithoutPetState();
-                petThumbShift.TranslateX = IconShift(id);
-                Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(petBtn, "当前：" + PetName(id));
                 previewPet?.Invoke(id);
             }
-            void UpdateWheelSelection(bool applySelection = true)
+            petPreviewTimer.Tick += (_, __) => FlushPetPreview();
+            Closed += (_, __) => petPreviewTimer.Stop();
+
+            void ApplyPet(string id, bool immediate = false)
+            {
+                if (id != petId)
+                {
+                    petId = id;
+                    bool isNone = id == "none";
+                    petThumb.Visibility = isNone ? Visibility.Collapsed : Visibility.Visible;
+                    petNoneText.Visibility = isNone ? Visibility.Visible : Visibility.Collapsed;
+                    if (!isNone) petThumb.Source = petImages[id];
+                    UpdateAppearanceSummary();
+                    petThumbShift.TranslateX = IconShift(id);
+                    Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(petBtn, "当前：" + PetName(id));
+                    pendingPetPreview = id;
+                }
+                if (immediate) FlushPetPreview();
+                else if (pendingPetPreview != null) petPreviewTimer.Start();
+            }
+            void UpdateWheelSelection(bool applySelection = true, bool immediate = false)
             {
                 double position = wheelSpringPos;
                 wheelRowsTransform.Y = -position * rowHeight;
                 int index = Math.Clamp((int)Math.Round(position), 0, count * repeats - 1);
-                if (applySelection && wheelOpen) ApplyPet(ids[index % count]);
+                if (applySelection && wheelOpen) ApplyPet(ids[index % count], immediate);
                 for (int i = previousFirst; i <= previousLast; i++)
                 {
                     rowBorders[i].Opacity = 0;
@@ -245,7 +264,7 @@ namespace OffWorkWidget.WinUI
                     int settled = (int)wheelSpringPos;
                     if (settled < count || settled >= count * (repeats - 1))
                         wheelSpringPos = wheelSpringGoal = count * 3 + (settled % count + count) % count;
-                    UpdateWheelSelection();
+                    UpdateWheelSelection(applySelection: true, immediate: true);
                     return;
                 }
                 UpdateWheelSelection();
@@ -281,7 +300,7 @@ namespace OffWorkWidget.WinUI
             petMenu.FlyoutPresenterStyle = menuStyle;
             finishRow = wheelIndex =>
             {
-                ApplyPet(ids[wheelIndex % count]);
+                ApplyPet(ids[wheelIndex % count], immediate: true);
                 petMenu.Hide();
             };
 
@@ -298,6 +317,7 @@ namespace OffWorkWidget.WinUI
             petMenu.Closing += (_, __) =>
             {
                 wheelOpen = false; petWheelDelta = 0;
+                FlushPetPreview();
                 if (wheelSpringing)
                 {
                     wheelSpringing = false;
@@ -515,21 +535,17 @@ namespace OffWorkWidget.WinUI
             var pillTrack = new Grid
             {
                 Height = 26, CornerRadius = new CornerRadius(13),
-                Background = timeHoverBrush, VerticalAlignment = VerticalAlignment.Center
+                Background = inputBackgroundBrush,
+                BorderBrush = restPresetBorderBrush,
+                BorderThickness = new Thickness(1),
+                VerticalAlignment = VerticalAlignment.Center
             };
-            var fillGradient = new LinearGradientBrush
-            {
-                StartPoint = new Windows.Foundation.Point(0, 0.5),
-                EndPoint = new Windows.Foundation.Point(1, 0.5)
-            };
-            fillGradient.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(95, 10, 132, 255), Offset = 0.0 });
-            fillGradient.GradientStops.Add(new GradientStop { Color = Windows.UI.Color.FromArgb(225, 10, 132, 255), Offset = 1.0 });
             var fillBar = new Border
             {
                 HorizontalAlignment = HorizontalAlignment.Left,
                 VerticalAlignment = VerticalAlignment.Stretch,
-                CornerRadius = new CornerRadius(13),
-                Background = fillGradient,
+                CornerRadius = new CornerRadius(12),
+                Background = timeHoverBrush,
                 IsHitTestVisible = false
             };
             var pillClip = new RectangleGeometry();
@@ -555,10 +571,11 @@ namespace OffWorkWidget.WinUI
                 TextAlignment = TextAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
                 VerticalContentAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Stretch, Height = 26, MinHeight = 0, MinWidth = 0,
-                Padding = new Thickness(4, 3, 4, 3), BorderThickness = new Thickness(0),
+                Padding = new Thickness(4, 1, 4, 1), BorderThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(13), Background = transparentBrush,
                 FontSize = 12, FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
-                Foreground = inkBrush, IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
+                Foreground = inkBrush, SelectionHighlightColor = accentBlue, SelectionHighlightColorWhenNotFocused = accentBlue,
+                IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
             };
             readoutBox.Resources.SetResource("TextControlBackground", transparentBrush);
             readoutBox.Resources.SetResource("TextControlBackgroundPointerOver", timeHoverBrush);
@@ -588,21 +605,26 @@ namespace OffWorkWidget.WinUI
                     ? "移开鼠标保持文字常亮"
                     : (hideAllText
                         ? "始终隐藏全部文字，悬停不显示"
-                        : (idleTextOpacity == 0 ? "移开鼠标隐藏文字，悬停恢复" : $"移开鼠标淡隐至 {idleTextOpacity}%，悬停恢复"));
+                        : (idleTextOpacity == 0
+                            ? "移开鼠标隐藏文字，悬停恢复"
+                            : (idleTextOpacity >= 100 ? "移开鼠标保持主文字常亮，悬停恢复" : $"移开鼠标淡隐至 {idleTextOpacity}%，悬停恢复")));
                 modeDim.Label.Foreground = !hideAllText ? inkBrush : subInkBrush;
                 modeHide.Label.Foreground = hideAllText ? inkBrush : subInkBrush;
                 SyncModeThumb(animate: emitPreview);
 
                 if (!editingReadout) readoutBox.Text = FormatIdleLabel(idleTextOpacity);
-                double w = pillTrack.ActualWidth;
-                fillBar.Opacity = idleTextOpacity <= 0 ? 0.0 : (0.14 + 0.86 * (idleTextOpacity / 100.0));
-                if (w > 1)
+                double innerW = Math.Max(0, pillTrack.ActualWidth - 2);
+                fillBar.Opacity = idleTextOpacity <= 0 ? 0.0 : (0.45 + 0.55 * (idleTextOpacity / 100.0));
+                if (innerW > 1)
                 {
-                    pillClip.Rect = new Windows.Foundation.Rect(0, 0, w, pillTrack.ActualHeight);
-                    fillBar.Width = Math.Max(0, w * (idleTextOpacity / 100.0));
+                    pillClip.Rect = new Windows.Foundation.Rect(0, 0, pillTrack.ActualWidth, pillTrack.ActualHeight);
+                    fillBar.Width = Math.Max(0, innerW * (idleTextOpacity / 100.0));
                 }
                 if (emitPreview)
+                {
+                    previewMinimalIdle?.Invoke(idleTextDimEnabled && idleMinimalMode);
                     previewIdleTextOpacity?.Invoke(!idleTextDimEnabled ? 100 : (hideAllText ? -1 : idleTextOpacity));
+                }
             }
 
             void ApplyPointerOpacity(double localX)
@@ -720,6 +742,29 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(readoutBadge, 1); controlRow.Children.Add(readoutBadge);
             idleInnerStack.Children.Add(controlRevealHost);
 
+            var minimalRow = new Grid { Margin = new Thickness(0, 12, 0, 2), ColumnSpacing = 8 };
+            minimalRow.ColumnDefinitions.Add(new ColumnDefinition());
+            minimalRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var minimalLabels = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+            minimalLabels.Children.Add(new TextBlock { Text = "简约息屏", FontSize = 12, Foreground = inkBrush });
+            minimalLabels.Children.Add(new TextBlock
+            {
+                Text = "主文字居中，淡出桌宠与特效",
+                FontSize = 11, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap
+            });
+            minimalRow.Children.Add(minimalLabels);
+            var minimalSwitch = CreateGreenSwitch(idleMinimalMode);
+            minimalSwitch.VerticalAlignment = VerticalAlignment.Center;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(minimalSwitch, "简约息屏，主文字居中并淡出桌宠与特效");
+            minimalSwitch.Toggled += (_, __) =>
+            {
+                idleMinimalMode = minimalSwitch.IsOn;
+                SyncIdleVisuals(emitPreview: true);
+            };
+            Grid.SetColumn(minimalSwitch, 1);
+            minimalRow.Children.Add(minimalSwitch);
+            idleInnerStack.Children.Add(minimalRow);
+
             modeDim.Btn.Click += (_, __) =>
             {
                 if (!hideAllText) return;
@@ -803,10 +848,25 @@ namespace OffWorkWidget.WinUI
             Closed += (_, __) => { CompositionTarget.Rendering -= AnimateIdleReveal; idleRevealClock.Stop(); };
             panel.Children.Add(detailsHost);
 
+            bool syncingIdleDim = false;
+            syncIdleTextDimFromExternal = (enabled, fallbackOpacity) =>
+            {
+                syncingIdleDim = true;
+                try
+                {
+                    idleTextDimEnabled = enabled;
+                    if (fallbackOpacity is int pct) idleTextOpacity = pct;
+                    dimSwitch.IsOn = enabled;
+                    SetIdleReveal(enabled);
+                    SyncIdleVisuals(emitPreview: false);
+                }
+                finally { syncingIdleDim = false; }
+            };
             dimSwitch.Toggled += (_, __) =>
             {
+                if (syncingIdleDim) return;
                 idleTextDimEnabled = dimSwitch.IsOn;
-                if (idleTextDimEnabled && idleTextOpacity >= 100) idleTextOpacity = 25;
+                if (idleTextDimEnabled && idleTextOpacity >= 100 && !idleMinimalMode && !hideAllText) idleTextOpacity = 50;
                 SetIdleReveal(idleTextDimEnabled);
                 SyncIdleVisuals(emitPreview: true);
                 UpdatePrefSummary();
@@ -817,146 +877,112 @@ namespace OffWorkWidget.WinUI
             return card;
         }
 
-        Border BuildCustomGoalRow()
+        Border BuildCustomGoalCard()
         {
-            var card = new Border { Padding = new Thickness(16, 12, 16, 12) };
-            var panel = new StackPanel { Spacing = 10 };
-            var header = new Grid { ColumnSpacing = 12 };
-            header.ColumnDefinitions.Add(new ColumnDefinition());
-            header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var labels = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-            labels.Children.Add(new TextBlock { Text = "自定义目标", FontSize = 14, LineHeight = 24, LineStackingStrategy = LineStackingStrategy.BlockLineHeight, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush });
-            customGoalSummary = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis };
-            labels.Children.Add(customGoalSummary);
-            Grid.SetColumn(labels, 0); header.Children.Add(labels);
-            customGoalSwitch = CreateGreenSwitch(current.CustomGoalEnabled);
-            customGoalSwitch.VerticalAlignment = VerticalAlignment.Center;
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(customGoalSwitch, "启用自定义目标倒计时");
-            Grid.SetColumn(customGoalSwitch, 1); header.Children.Add(customGoalSwitch);
-            panel.Children.Add(header);
+            var card = CreateCardBorder(new Thickness(16, 14, 16, 14));
+            var panel = new StackPanel { Spacing = 12 };
 
-            var details = new StackPanel { Spacing = 9, Padding = new Thickness(12, 10, 12, 10) };
             var nameRow = new Grid { ColumnSpacing = 12 };
             nameRow.ColumnDefinitions.Add(new ColumnDefinition());
             nameRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             nameRow.Children.Add(new TextBlock { Text = "目标名称", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
             customGoalNameBox = new TextBox
             {
-                Width = 156,
-                PlaceholderText = "如：考研、放假、旅行",
+                Width = 176,
+                PlaceholderText = "如：考研、考公、旅行",
                 Text = current.CustomGoalName ?? "",
                 MaxLength = 14,
                 FontSize = 13,
                 FontFamily = AppTypography.Ui,
                 CornerRadius = new CornerRadius(9),
-                Background = cardBackgroundBrush,
+                Background = inputBackgroundBrush,
                 Foreground = inkBrush,
+                SelectionHighlightColor = accentBlue,
+                SelectionHighlightColorWhenNotFocused = accentBlue,
                 BorderThickness = new Thickness(0),
                 Padding = new Thickness(10, 6, 10, 6),
-                VerticalAlignment = VerticalAlignment.Center
+                VerticalAlignment = VerticalAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center
             };
             customGoalNameBox.Loaded += (_, __) => HideTextBoxClearButton(customGoalNameBox);
             var wrappedName = InputFocusShadow.Wrap(customGoalNameBox);
             Grid.SetColumn(wrappedName, 1); nameRow.Children.Add(wrappedName);
-            details.Children.Add(nameRow);
+            panel.Children.Add(nameRow);
+
+            panel.Children.Add(new Border { Height = 1, Background = dividerBrush });
 
             var dateRow = new Grid { ColumnSpacing = 12 };
             dateRow.ColumnDefinitions.Add(new ColumnDefinition());
             dateRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             dateRow.Children.Add(new TextBlock { Text = "目标日期", FontSize = 13, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center });
+            var goalCompactCal = new Style { TargetType = typeof(CalendarView) };
+            if (Application.Current.Resources.TryGetValue("DefaultCalendarViewStyle", out var goalDefaultCal) && goalDefaultCal is Style goalCalBase)
+                goalCompactCal.BasedOn = goalCalBase;
+            goalCompactCal.Setters.Add(new Setter(FrameworkElement.WidthProperty, 240d));
+            goalCompactCal.Setters.Add(new Setter(FrameworkElement.HeightProperty, 292d));
+            goalCompactCal.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 0d));
+            goalCompactCal.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 0d));
+            goalCompactCal.Setters.Add(new Setter(CalendarView.DayItemFontSizeProperty, 13d));
+            goalCompactCal.Setters.Add(new Setter(CalendarView.MonthYearItemFontSizeProperty, 13d));
+            goalCompactCal.Setters.Add(new Setter(CalendarView.DayItemMarginProperty, new Thickness(0)));
+            var goalCompactDay = new Style { TargetType = typeof(CalendarViewDayItem) };
+            if (Application.Current.Resources.TryGetValue(typeof(CalendarViewDayItem), out var goalDefaultDay) && goalDefaultDay is Style goalDayBase)
+                goalCompactDay.BasedOn = goalDayBase;
+            goalCompactDay.Setters.Add(new Setter(FrameworkElement.MinWidthProperty, 32d));
+            goalCompactDay.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 32d));
+            goalCompactDay.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0)));
+            goalCompactDay.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(0)));
+            goalCompactCal.Setters.Add(new Setter(CalendarView.CalendarViewDayItemStyleProperty, goalCompactDay));
+
             customGoalDatePicker = new CalendarDatePicker
             {
-                Width = 156,
+                Width = 176,
+                Height = 36,
+                MinWidth = 0,
                 DateFormat = "{year.full}-{month.integer(2)}-{day.integer(2)}",
                 PlaceholderText = "选择目标日期",
                 FontSize = 13,
                 FontFamily = AppTypography.Ui,
+                Background = inputBackgroundBrush,
+                Foreground = inkBrush,
+                BorderThickness = new Thickness(0),
                 CornerRadius = new CornerRadius(9),
+                CalendarViewStyle = goalCompactCal,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            customGoalDatePicker.Resources.SetResource("CalendarDatePickerBackgroundPointerOver", timeHoverBrush);
+            customGoalDatePicker.Resources.SetResource("CalendarDatePickerBackgroundPressed", timePressedBrush);
             if (DateTime.TryParseExact((current.CustomGoalDate ?? "").Trim(), "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime parsedGoalDate))
                 customGoalDatePicker.Date = new DateTimeOffset(parsedGoalDate);
             else
                 customGoalDatePicker.Date = new DateTimeOffset(DateTime.Today.AddDays(30));
             Grid.SetColumn(customGoalDatePicker, 1); dateRow.Children.Add(customGoalDatePicker);
-            details.Children.Add(dateRow);
+            panel.Children.Add(dateRow);
 
-            customGoalDetailsHost = new Border
+            panel.Children.Add(new TextBlock
             {
-                CornerRadius = new CornerRadius(12),
-                Background = inputBackgroundBrush,
-                Margin = new Thickness(0, 2, 0, 0),
-                Child = details,
-                Visibility = current.CustomGoalEnabled ? Visibility.Visible : Visibility.Collapsed,
-                Opacity = current.CustomGoalEnabled ? 1 : 0,
-                IsHitTestVisible = current.CustomGoalEnabled
-            };
-            panel.Children.Add(customGoalDetailsHost);
+                Text = "原下班配置会保留，随时可切回",
+                FontSize = 11.5,
+                Foreground = subInkBrush,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 2, 0, 0)
+            });
 
-            var cgClip = new RectangleGeometry();
-            var cgClock = new Stopwatch();
-            bool cgShown = current.CustomGoalEnabled, cgAnimating = false;
-            double cgHeight = 0, cgFrom = 0, cgTarget = 0, cgOpacityFrom = current.CustomGoalEnabled ? 1 : 0;
-            void FinishCgReveal()
+            void EmitCustomGoalPreview()
             {
-                CompositionTarget.Rendering -= AnimateCgReveal;
-                cgClock.Stop(); cgAnimating = false; cgHeight = cgTarget;
-                customGoalDetailsHost.Height = double.NaN; details.Height = double.NaN;
-                customGoalDetailsHost.Clip = null;
-                customGoalDetailsHost.Visibility = cgShown ? Visibility.Visible : Visibility.Collapsed;
-                customGoalDetailsHost.Opacity = cgShown ? 1 : 0;
-                customGoalDetailsHost.IsHitTestVisible = cgShown;
+                if (previewCustomGoal == null) return;
+                string n = (customGoalNameBox.Text ?? "").Trim();
+                string d = customGoalDatePicker.Date.HasValue
+                    ? customGoalDatePicker.Date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
+                    : "";
+                string start = !string.IsNullOrWhiteSpace(current.CustomGoalStartDate)
+                    ? current.CustomGoalStartDate
+                    : DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
+                previewCustomGoal.Invoke((customGoalModeEnabled, n, d, start));
             }
-            void AnimateCgReveal(object? sender, object args)
-            {
-                double progress = animationSettings.AnimationsEnabled ? Math.Clamp(cgClock.Elapsed.TotalMilliseconds / 220, 0, 1) : 1;
-                double eased = progress * progress * (3 - 2 * progress);
-                cgHeight = cgFrom + (cgTarget - cgFrom) * eased;
-                customGoalDetailsHost.Height = cgHeight;
-                customGoalDetailsHost.Opacity = cgOpacityFrom + ((cgShown ? 1 : 0) - cgOpacityFrom) * eased;
-                cgClip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, panel.ActualWidth), Math.Max(0, cgHeight));
-                customGoalDetailsHost.Clip = cgClip;
-                if (progress >= 1) FinishCgReveal();
-            }
-            void SetCgDetailsVisible(bool visible)
-            {
-                if (cgShown == visible && !cgAnimating) return;
-                cgShown = visible;
-                double width = panel.ActualWidth > 0 ? panel.ActualWidth : 300;
-                details.Height = double.NaN;
-                details.Measure(new Windows.Foundation.Size(width, double.PositiveInfinity));
-                double natural = details.DesiredSize.Height;
-                cgFrom = cgAnimating ? cgHeight : (visible ? 0 : (customGoalDetailsHost.ActualHeight > 0 ? customGoalDetailsHost.ActualHeight : natural));
-                cgTarget = visible ? natural : 0;
-                cgOpacityFrom = customGoalDetailsHost.Opacity;
-                details.Height = natural;
-                customGoalDetailsHost.Visibility = Visibility.Visible;
-                customGoalDetailsHost.IsHitTestVisible = visible;
-                cgClock.Restart();
-                if (!cgAnimating) { cgAnimating = true; CompositionTarget.Rendering += AnimateCgReveal; }
-                AnimateCgReveal(null, null!);
-            }
-            Closed += (_, __) => { CompositionTarget.Rendering -= AnimateCgReveal; cgClock.Stop(); };
-
-            void UpdateCustomGoalSummary()
-            {
-                if (!customGoalSwitch.IsOn)
-                {
-                    customGoalSummary.Text = "默认下班倒计时";
-                    return;
-                }
-                string n = string.IsNullOrWhiteSpace(customGoalNameBox.Text) ? "目标日" : customGoalNameBox.Text.Trim();
-                string d = customGoalDatePicker.Date.HasValue ? customGoalDatePicker.Date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) : "未选日期";
-                customGoalSummary.Text = $"{n} · {d}";
-            }
-            customGoalSwitch.Toggled += (_, __) =>
-            {
-                SetCgDetailsVisible(customGoalSwitch.IsOn);
-                UpdateCustomGoalSummary();
-            };
-            customGoalNameBox.TextChanged += (_, __) => UpdateCustomGoalSummary();
-            customGoalDatePicker.DateChanged += (_, __) => UpdateCustomGoalSummary();
-            UpdateCustomGoalSummary();
+            emitCustomGoalPreviewAction = EmitCustomGoalPreview;
+            customGoalNameBox.TextChanged += (_, __) => EmitCustomGoalPreview();
+            customGoalDatePicker.DateChanged += (_, __) => EmitCustomGoalPreview();
 
             card.Child = panel;
             return card;
@@ -1164,15 +1190,8 @@ namespace OffWorkWidget.WinUI
             appearanceBody.Children.Add(statsCardRow);
             appearanceBody.Children.Add(new Border { Height = 1, Background = dividerBrush });
             appearanceBody.Children.Add(CreateScaleRuler());
-            // Group 3: 自定义目标 + 我的心愿 + 宠物与外观 + 金币商城 (one clean iOS inset-grouped card)
+            // Group 3: 宠物与外观 + 金币商城 (clean symmetric iOS inset-grouped card)
             var group2Stack = new StackPanel();
-            group2Stack.Children.Add(BuildCustomGoalRow());
-            group2Stack.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(16, 0, 16, 0) });
-            if (wishGroupRow != null)
-            {
-                group2Stack.Children.Add(wishGroupRow);
-                group2Stack.Children.Add(new Border { Height = 1, Background = dividerBrush, Margin = new Thickness(16, 0, 16, 0) });
-            }
 
             appearanceSummaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis, Height = 18 };
             group2Stack.Children.Add(new Border

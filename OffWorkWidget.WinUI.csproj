@@ -5,9 +5,9 @@
     <TargetPlatformMinVersion>10.0.19041.0</TargetPlatformMinVersion>
     <RootNamespace>OffWorkWidget.WinUI</RootNamespace>
     <AssemblyName>OffWorkWidget.WinUI</AssemblyName>
-    <Version>1.1.71</Version>
-    <AssemblyVersion>1.1.71.0</AssemblyVersion>
-    <FileVersion>1.1.71.0</FileVersion>
+    <Version>1.1.82</Version>
+    <AssemblyVersion>1.1.82.0</AssemblyVersion>
+    <FileVersion>1.1.82.0</FileVersion>
     <AssemblyTitle>有盼</AssemblyTitle>
     <Product>有盼</Product>
     <ApplicationManifest>app.manifest</ApplicationManifest>
@@ -62,6 +62,12 @@
       <SubType>Designer</SubType>
     </AppxManifest>
     <Content Include="StoreAssets\*.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="prerequisites\vc-runtime-x64\msvcp140.dll;prerequisites\vc-runtime-x64\vcruntime140.dll;prerequisites\vc-runtime-x64\vcruntime140_1.dll">
+      <Link>%(Filename)%(Extension)</Link>
+      <TargetPath>%(Filename)%(Extension)</TargetPath>
+      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+      <CopyToPublishDirectory>PreserveNewest</CopyToPublishDirectory>
+    </Content>
   </ItemGroup>
   <Target Name="PublishCompiledAppXaml" AfterTargets="ComputeFilesToPublish" Condition="'$(StorePackage)' != 'true'">
     <Error Condition="!Exists('$(TargetDir)App.xbf')" Text="Missing compiled App.xbf; publish stopped." />

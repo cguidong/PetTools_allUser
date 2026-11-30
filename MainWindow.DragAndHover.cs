@@ -29,6 +29,7 @@ public sealed partial class MainWindow
     PointInt32 doubleTapStartWindow;
     long previousTapAt = -10000;
     bool restoreDoubleTapPosition;
+    long lastDoubleClickSettingsAt = -1000;
 
     void OnCardPointerPressed(object sender, PointerRoutedEventArgs e)
     {
@@ -57,6 +58,8 @@ public sealed partial class MainWindow
         }
 
         HideHoverEffect();
+        StopPetTransition();
+        StopStealthTransition();
         if (layoutTransitionActive) CompleteLayoutTransition();
         if (scalePreviewHostActive) { EndScalePreviewHost(); ApplyWidgetSize(); }
 
@@ -124,7 +127,7 @@ public sealed partial class MainWindow
         if (isDragging) { e.Handled = true; return; }
         var point = e.GetCurrentPoint(surface).Position;
         glass.SetInteraction(2 * point.X / Math.Max(1, surface.Width) - 1, 2 * point.Y / Math.Max(1, surface.Height) - 1, true);
-        if (!cardPointerInside) { cardPointerInside = true; UpdateTextIdleOpacity(); }
+        if (!cardPointerInside) SetCardPointerInside(true);
         if (planetSpinDragging)
         {
             if (e.Pointer.PointerId == planetSpinPointerId)
@@ -221,8 +224,11 @@ public sealed partial class MainWindow
         lastDragVelSampleSec = velNowSec;
         lastDragPosition = position;
         dragMoved = true;
+        restoreDoubleTapPosition = false;
         if (firstMove)
         {
+            SetPetAnimationsDragPaused(true);
+            PauseAmbientStoriesForDrag(true);
             desktopSource.BeginWindowMove();
         }
     }
@@ -241,6 +247,7 @@ public sealed partial class MainWindow
     uint dragDpi = 96;
     IntPtr dragLastMonitor;
     NativeClientRect dragLastMonitorBounds;
+    int dragSnappedEdgeX, dragSnappedEdgeY;
 
     PointInt32 ClampDragPosition(PointInt32 position)
     {
@@ -258,6 +265,7 @@ public sealed partial class MainWindow
             dragLastMonitor = mon;
             dragLastMonitorBounds = bounds;
             dragDpi = Math.Max(96u, GetDpiForWindow(hwnd));
+            dragSnappedEdgeX = 0; dragSnappedEdgeY = 0;
             left = bounds.Left; top = bounds.Top; right = bounds.Right; bottom = bounds.Bottom;
         }
         else
@@ -270,9 +278,13 @@ public sealed partial class MainWindow
         bool altHeld = (GetAsyncKeyState(0x12) & 0x8000) != 0;
         if (!altHeld)
         {
-            int snapPx = Math.Max(10, (int)Math.Round(14.0 * dragDpi / 96.0));
-            (cx, cy) = WidgetDragPhysics.SnapToEdges(cx, cy, size.Width, size.Height, left, top, right, bottom, snapPx);
+            int snapPx = Math.Max(6, (int)Math.Round(8.0 * dragDpi / 96.0));
+            double dragSpeedDip = Math.Sqrt(dragVelX * dragVelX + dragVelY * dragVelY);
+            (cx, cy) = WidgetDragPhysics.SnapToEdgesWithHysteresis(
+                cx, cy, size.Width, size.Height, left, top, right, bottom, snapPx, dragSpeedDip,
+                ref dragSnappedEdgeX, ref dragSnappedEdgeY);
         }
+        else { dragSnappedEdgeX = 0; dragSnappedEdgeY = 0; }
         return new PointInt32(cx, cy);
     }
 
@@ -396,7 +408,25 @@ public sealed partial class MainWindow
             planetRenderer?.KickSpin(3.6f, 0.25f);
         }
         bool clickedPet = clicked && (dragStartedOnPet || IsPointInside(pet, point));
+        bool triggerDoubleClickSettings = clicked && restoreDoubleTapPosition && !dragStartedOnPet && !clickedPet;
+        if (triggerDoubleClickSettings && settings.WishEnabled && IsPointInside(stats, point))
+            triggerDoubleClickSettings = false;
+        if (triggerDoubleClickSettings && IsPointInside(coinBankButton, point))
+            triggerDoubleClickSettings = false;
         EndDrag(pointer, sampleFinalPosition: true);
+        if (triggerDoubleClickSettings)
+        {
+            restoreDoubleTapPosition = false;
+            if (native.Position.X != doubleTapStartWindow.X || native.Position.Y != doubleTapStartWindow.Y)
+            {
+                native.Move(doubleTapStartWindow);
+                settings.X = doubleTapStartWindow.X; settings.Y = doubleTapStartWindow.Y;
+                Save(); desktopSource.Capture();
+            }
+            lastDoubleClickSettingsAt = elapsed.ElapsedMilliseconds;
+            OpenSettings();
+            return;
+        }
         if (clickedPet) EarnFromWidgetClick(point);
     }
 
@@ -467,6 +497,9 @@ public sealed partial class MainWindow
 
             try { desktopSource.EndWindowMove(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
             try { card.ReleasePointerCaptures(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
+            SetPetAnimationsDragPaused(windowSleepPaused || minimalIdleActive);
+            PauseAmbientStoriesForDrag(windowSleepPaused || minimalIdleActive);
+            dragSnappedEdgeX = 0; dragSnappedEdgeY = 0;
             StopPausedDragRendering();
             dragReleaseTimer?.Stop();
             dragMoved = false;
@@ -561,6 +594,7 @@ public sealed partial class MainWindow
         {
             menu.SetClickThrough(settings.MouseClickThrough);
             menu.SetStealthClockMode(EffectiveStealthMode);
+            menu.SetIdleTextDim(settings.IdleTextDimEnabled);
             menu.ShowAt(screenX, screenY, SystemTheme.IsDark(), Math.Clamp(EffectiveScale, .85, 1.25));
         }
         catch (Exception ex)
@@ -627,13 +661,13 @@ public sealed partial class MainWindow
             ResetHoverHold();
             HideHoverEffect();
             if (hoverDragArmed) DisarmHoverDrag(false);
-            if (cardPointerInside && !IsCursorOverWidget()) { cardPointerInside = false; UpdateTextIdleOpacity(); }
+            if (cardPointerInside && !IsCursorOverWidget()) SetCardPointerInside(false);
             return;
         }
         if (hoverDragTimer == null)
         {
             hoverDragTimer = DispatcherQueue.CreateTimer();
-            hoverDragTimer.Interval = TimeSpan.FromMilliseconds(100);
+            hoverDragTimer.Interval = TimeSpan.FromMilliseconds(33);
             hoverDragTimer.Tick += (_, __) => OnHoverDragTick();
         }
         hoverDragTimer.Start();
@@ -663,7 +697,8 @@ public sealed partial class MainWindow
             }
             if (cover != hwnd)
             {
-                for (IntPtr window = GetTopWindow(IntPtr.Zero); window != IntPtr.Zero; window = GetWindow(window, GW_HWNDNEXT))
+                int zGuard = 0;
+                for (IntPtr window = GetTopWindow(IntPtr.Zero); window != IntPtr.Zero && zGuard++ < 256; window = GetWindow(window, GW_HWNDNEXT))
                 {
                     if (window == hwnd) break;
                     if (window == cover) return false;
@@ -682,7 +717,7 @@ public sealed partial class MainWindow
         }
         if (isDragging) return;
         bool inside = IsCursorOverWidget();
-        if (cardPointerInside != inside) { cardPointerInside = inside; UpdateTextIdleOpacity(); }
+        if (cardPointerInside != inside) SetCardPointerInside(inside);
         if (!inside)
         {
             hoverDragSinceTick = 0;

@@ -92,8 +92,14 @@ namespace OffWorkWidget.WinUI
             panel.Children.Add(description);
 
             bool resetRequested = false;
-            bool submitting = false, closed = false;
-            using var cancellation = new CancellationTokenSource();
+            bool submitting = false, closed = false, canceled = false;
+            var cancellation = new CancellationTokenSource();
+            var cancelToken = cancellation.Token;
+            void CancelPrompt()
+            {
+                canceled = true;
+                try { cancellation.Cancel(); } catch (ObjectDisposedException) { }
+            }
 
             var form = new ScrollViewer
             {
@@ -162,15 +168,15 @@ namespace OffWorkWidget.WinUI
                 if (hostedWindow != null) FitHostedDialog(hostedWindow, root, dialog, panel);
             };
             var hostAppWindow = hostedWindow?.AppWindow;
-            Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogClosingEventArgs> closing = (_, _) => { WinUI.GlassProfile.Event("privacy-closing"); if (!succeeded) cancellation.Cancel(); };
-            Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogClosedEventArgs> dialogClosed = (_, _) => { WinUI.GlassProfile.Event("privacy-closed"); closed = true; cancellation.Cancel(); };
-            Windows.Foundation.TypedEventHandler<AppWindow, AppWindowClosingEventArgs> hostClosing = (_, _) => cancellation.Cancel();
+            Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogClosingEventArgs> closing = (_, _) => { WinUI.GlassProfile.Event("privacy-closing"); if (!succeeded) CancelPrompt(); };
+            Windows.Foundation.TypedEventHandler<ContentDialog, ContentDialogClosedEventArgs> dialogClosed = (_, _) => { WinUI.GlassProfile.Event("privacy-closed"); closed = true; CancelPrompt(); };
+            Windows.Foundation.TypedEventHandler<AppWindow, AppWindowClosingEventArgs> hostClosing = (_, _) => CancelPrompt();
             dialog.Closing += closing;
             dialog.Closed += dialogClosed;
             if (hostAppWindow != null) hostAppWindow.Closing += hostClosing;
             dialog.PrimaryButtonClick += async (ContentDialog sender, ContentDialogButtonClickEventArgs args) =>
             {
-                if (submitting || cancellation.IsCancellationRequested) { args.Cancel = true; return; }
+                if (submitting || canceled || closed) { args.Cancel = true; return; }
                 var deferral = args.GetDeferral();
                 WinUI.GlassProfile.Event("privacy-submit");
                 submitting = true;
@@ -180,16 +186,17 @@ namespace OffWorkWidget.WinUI
                 {
                     if (mode == Mode.Unlock)
                     {
-                        if (!await store.VerifyAsync(current.Password, cancellation.Token))
+                        if (!await store.VerifyAsync(current.Password, cancelToken))
                         {
                             int failures = store.UnlockFailures;
                             if (failures >= MaxUnlockAttempts)
                             {
                                 // Five failures lock the amount and wipe the stored
                                 // salary; only a password reset can re-enable it.
-                                try { store.SaveSalary(0); } catch (IOException) { }
+                                try { await store.WriteAsync(w => w.SaveSalary(0), PrivacyStore.Changes.None); }
+                                catch (Exception saveEx) when (WinUI.FeatureFaultBoundary.IsRecoverable(saveEx)) { }
                                 resetRequested = true;
-                                dialog.Hide();
+                                if (!closed) dialog.Hide();
                                 return;
                             }
                             throw new ArgumentException($"密码不正确，还可尝试 {MaxUnlockAttempts - failures} 次；连续失败 {MaxUnlockAttempts} 次将要求重置密码并清零薪资。");
@@ -201,18 +208,18 @@ namespace OffWorkWidget.WinUI
                         if (next.Password != confirm.Password) throw new ArgumentException("两次输入的新密码不一致。");
                         if (mode == Mode.Reset && !consentChecked)
                             throw new ArgumentException("请先确认清除原密码并将薪资归零。");
-                        if (mode == Mode.Create) await store.SetInitialPasswordAsync(next.Password, cancellation.Token);
-                        else if (mode == Mode.Change) await store.ChangePasswordAsync(current.Password, next.Password, cancellation.Token);
-                        else await store.ResetPasswordAndSalaryAsync(next.Password, cancellation.Token);
+                        if (mode == Mode.Create) await store.SetInitialPasswordAsync(next.Password, cancelToken);
+                        else if (mode == Mode.Change) await store.ChangePasswordAsync(current.Password, next.Password, cancelToken);
+                        else await store.ResetPasswordAndSalaryAsync(next.Password, cancelToken);
                     }
                     succeeded = true;
                     WinUI.GlassProfile.Event("privacy-succeeded");
                 }
-                catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { WinUI.GlassProfile.Event("privacy-canceled"); }
+                catch (OperationCanceledException) when (canceled || cancelToken.IsCancellationRequested) { WinUI.GlassProfile.Event("privacy-canceled"); }
                 catch (Exception ex)
                 {
                     WinUI.GlassProfile.Event("privacy-error-" + ex.GetType().Name);
-                    if (closed || cancellation.IsCancellationRequested) return;
+                    if (closed || canceled) return;
                     args.Cancel = true;
                     error.Text = ex.Message;
                     error.Visibility = Visibility.Visible;
@@ -222,33 +229,43 @@ namespace OffWorkWidget.WinUI
                 finally
                 {
                     submitting = false;
-                    if (!closed && !cancellation.IsCancellationRequested)
+                    if (!closed && !canceled)
                     {
-                        dialog.IsPrimaryButtonEnabled = true;
-                        form.IsEnabled = true;
-                        if (args.Cancel) (mode == Mode.Unlock || mode == Mode.Change ? current : next).Focus(FocusState.Programmatic);
+                        try
+                        {
+                            dialog.IsPrimaryButtonEnabled = true;
+                            form.IsEnabled = true;
+                            if (args.Cancel) (mode == Mode.Unlock || mode == Mode.Change ? current : next).Focus(FocusState.Programmatic);
+                        }
+                        catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                     }
-                    deferral.Complete();
+                    try { deferral.Complete(); } catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                 }
             };
             ContentDialogResult result;
             try { result = await dialog.ShowAsync(); }
             finally
             {
-                cancellation.Cancel();
+                CancelPrompt();
                 dialog.Closing -= closing;
                 dialog.Closed -= dialogClosed;
                 if (hostAppWindow != null) hostAppWindow.Closing -= hostClosing;
                 current.Password = string.Empty;
                 next.Password = string.Empty;
                 confirm.Password = string.Empty;
+                try { cancellation.Dispose(); } catch (ObjectDisposedException) { }
             }
             // Await closure before opening another ContentDialog on the same XamlRoot.
             if (resetRequested)
             {
-                if (hostedWindow != null)
-                    PositionHost(hostedWindow, root.ContentIslandEnvironment.AppWindowId, Mode.Reset);
-                await ShowAsync(root, store, Mode.Reset, hostedWindow == null, hostedWindow, selectedTheme);
+                if (root.ContentIslandEnvironment == null) return false;
+                try
+                {
+                    if (hostedWindow != null)
+                        PositionHost(hostedWindow, root.ContentIslandEnvironment.AppWindowId, Mode.Reset);
+                    await ShowAsync(root, store, Mode.Reset, hostedWindow == null, hostedWindow, selectedTheme);
+                }
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                 return false;
             }
             return result == ContentDialogResult.Primary && succeeded;
@@ -327,9 +344,9 @@ namespace OffWorkWidget.WinUI
             }
             finally
             {
-                owner.Destroying -= ownerDestroying;
-                if (ownerEnabled) EnableWindow(ownerHandle, true);
-                if (!closed) host.Close();
+                try { owner.Destroying -= ownerDestroying; } catch { }
+                try { if (ownerEnabled) EnableWindow(ownerHandle, true); } catch { }
+                try { if (!closed) host.Close(); } catch { }
             }
         }
 
@@ -378,20 +395,24 @@ namespace OffWorkWidget.WinUI
         {
             host.DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
             {
-                if (panel.XamlRoot == null) return;
-                dialog.UpdateLayout();
-                var title = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is ContentControl c && c.Name == "Title") as FrameworkElement;
-                var command = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is Grid g && g.Name == "CommandSpace") as FrameworkElement;
-                if (title == null || command == null) return;
-                double measureWidth = Math.Max(220, root.Size.Width - 40);
-                panel.Measure(new Windows.Foundation.Size(measureWidth, double.PositiveInfinity));
-                double dpi = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(host)) / 96d;
-                int inset = Math.Max(0, host.AppWindow.Size.Height - (int)Math.Round(root.Size.Height * dpi));
-                int height = (int)Math.Ceiling((panel.DesiredSize.Height + title.ActualHeight + 12 + 36 + command.ActualHeight + 20) * dpi) + inset;
-                var area = DisplayArea.GetFromWindowId(host.AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
-                height = Math.Min(height, area.Height);
-                int y = Math.Clamp(host.AppWindow.Position.Y + (host.AppWindow.Size.Height - height) / 2, area.Y, area.Y + area.Height - height);
-                host.AppWindow.MoveAndResize(new RectInt32(host.AppWindow.Position.X, y, host.AppWindow.Size.Width, height));
+                try
+                {
+                    if (panel.XamlRoot == null) return;
+                    dialog.UpdateLayout();
+                    var title = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is ContentControl c && c.Name == "Title") as FrameworkElement;
+                    var command = System.Linq.Enumerable.FirstOrDefault(Descendants(dialog), e => e is Grid g && g.Name == "CommandSpace") as FrameworkElement;
+                    if (title == null || command == null) return;
+                    double measureWidth = Math.Max(220, root.Size.Width - 40);
+                    panel.Measure(new Windows.Foundation.Size(measureWidth, double.PositiveInfinity));
+                    double dpi = GetDpiForWindow(WinRT.Interop.WindowNative.GetWindowHandle(host)) / 96d;
+                    int inset = Math.Max(0, host.AppWindow.Size.Height - (int)Math.Round(root.Size.Height * dpi));
+                    int height = (int)Math.Ceiling((panel.DesiredSize.Height + title.ActualHeight + 12 + 36 + command.ActualHeight + 20) * dpi) + inset;
+                    var area = DisplayArea.GetFromWindowId(host.AppWindow.Id, DisplayAreaFallback.Nearest).WorkArea;
+                    height = Math.Min(height, area.Height);
+                    int y = Math.Clamp(host.AppWindow.Position.Y + (host.AppWindow.Size.Height - height) / 2, area.Y, area.Y + area.Height - height);
+                    host.AppWindow.MoveAndResize(new RectInt32(host.AppWindow.Position.X, y, host.AppWindow.Size.Width, height));
+                }
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
             });
         }
 

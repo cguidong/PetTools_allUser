@@ -1,5 +1,6 @@
 #nullable enable
 using System;
+using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices.WindowsRuntime;
@@ -296,6 +297,9 @@ internal sealed class Planet3DRenderer : IDisposable
         }
     }
 
+    long lastSpinSampleTick;
+    double lastDragLightingAt;
+
     // Direct 360-degree interactive drag spin (Alt+Left drag or Middle drag)
     internal void BeginUserSpin()
     {
@@ -303,15 +307,24 @@ internal sealed class Planet3DRenderer : IDisposable
         solarIdleSeconds = 0f;
         velYaw = 0f;
         velPitch = 0f;
+        lastSpinSampleTick = Stopwatch.GetTimestamp();
     }
 
     internal void ApplyUserSpinDelta(double dx, double dy)
     {
+        long nowTick = Stopwatch.GetTimestamp();
+        double dt = lastSpinSampleTick == 0 ? 0.016 : (nowTick - lastSpinSampleTick) / (double)Stopwatch.Frequency;
+        lastSpinSampleTick = nowTick;
+        float spinDt = (float)Math.Clamp(dt, 0.004, 0.05);
         float dYaw = (float)(dx * 0.0115);
         float dPitch = (float)(dy * 0.0095);
         ApplyGlobeRotation(dYaw, dPitch);
-        velYaw = velYaw * 0.45f + dYaw * 24f;
-        velPitch = velPitch * 0.45f + dPitch * 18f;
+        // Normalize angular velocity by actual pointer interval so 125Hz and 1000Hz mice feel consistent.
+        float alpha = 1f - MathF.Exp(-spinDt * 36f);
+        float instYaw = Math.Clamp(dYaw / spinDt * 0.42f, -12f, 12f);
+        float instPitch = Math.Clamp(dPitch / spinDt * 0.32f, -6f, 6f);
+        velYaw = velYaw * (1f - alpha) + instYaw * alpha;
+        velPitch = velPitch * (1f - alpha) + instPitch * alpha;
     }
 
     internal void EndUserSpin()
@@ -498,9 +511,10 @@ internal sealed class Planet3DRenderer : IDisposable
                 ExifOrientationMode.IgnoreExifOrientation,
                 ColorManagementMode.DoNotColorManage).AsTask().ConfigureAwait(false);
             byte[] rgba = pixelProvider.DetachPixelData();
-            int count = Math.Min((int)(targetW * targetH), rgba.Length / 4);
-            byte[] rgb = new byte[count * 3];
-            for (int i = 0, j = 0; j < rgb.Length; i += 4, j += 3)
+            int expected = checked((int)(targetW * targetH));
+            int count = Math.Min(expected, rgba.Length / 4);
+            byte[] rgb = new byte[expected * 3];
+            for (int i = 0, j = 0; j < count * 3; i += 4, j += 3)
             {
                 rgb[j] = rgba[i];
                 rgb[j + 1] = rgba[i + 1];
@@ -535,8 +549,9 @@ internal sealed class Planet3DRenderer : IDisposable
                 ExifOrientationMode.IgnoreExifOrientation,
                 ColorManagementMode.DoNotColorManage).AsTask().ConfigureAwait(false);
             byte[] rgba = pixelProvider.DetachPixelData();
-            int count = Math.Min((int)(targetW * targetH), rgba.Length / 4);
-            byte[] luma = new byte[count];
+            int expected = checked((int)(targetW * targetH));
+            int count = Math.Min(expected, rgba.Length / 4);
+            byte[] luma = new byte[expected];
             if (multiplyAlpha)
             {
                 for (int i = 0, j = 0; j < count; i += 4, j++)
@@ -768,7 +783,7 @@ internal sealed class Planet3DRenderer : IDisposable
         }
     }
 
-    internal void StepAndRender(double now, double dt, double speed, double opacity)
+    internal void StepAndRender(double now, double dt, double speed, double opacity, bool isDragging = false)
     {
         if (disposed) return;
 
@@ -836,10 +851,15 @@ internal sealed class Planet3DRenderer : IDisposable
             float ly = sLoc.X * mat.M21 + sLoc.Y * mat.M22 + sLoc.Z * mat.M23;
             float lz = sLoc.X * mat.M31 + sLoc.Y * mat.M32 + sLoc.Z * mat.M33;
             float diff = MathF.Abs(lx - curLx) + MathF.Abs(ly - curLy) + MathF.Abs(lz - curLz);
-            if (solarLightingDirty || diff > 0.0025f)
+            // Avoid running 45k MathF.Pow sun-lighting recomputations on the UI thread every 33ms during active drag.
+            bool shouldUpdateLighting = solarLightingDirty ||
+                (!isDragging && diff > 0.0025f) ||
+                (isDragging && diff > 0.14f && now - lastDragLightingAt >= 0.12);
+            if (shouldUpdateLighting)
             {
                 UpdateSunLighting(lx, ly, lz);
                 solarLightingDirty = false;
+                if (isDragging) lastDragLightingAt = now;
             }
         }
 

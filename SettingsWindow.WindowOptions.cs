@@ -112,18 +112,18 @@ namespace OffWorkWidget.WinUI
                     Content = label, Height = 34, HorizontalAlignment = HorizontalAlignment.Stretch,
                     HorizontalContentAlignment = HorizontalAlignment.Center, Padding = new Thickness(2, 0, 2, 0),
                     CornerRadius = new CornerRadius(10), FontSize = 13,
-                    FontWeight = primary ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal,
+                    FontWeight = primary ? Microsoft.UI.Text.FontWeights.Medium : Microsoft.UI.Text.FontWeights.Normal,
                     BorderThickness = primary ? new Thickness(0) : new Thickness(1),
                     BorderBrush = dividerBrush,
-                    Background = primary ? accentBlue : inputBackgroundBrush,
-                    Foreground = primary ? new SolidColorBrush(Microsoft.UI.Colors.White) : inkBrush
+                    Background = primary ? footerSaveBgBrush : inputBackgroundBrush,
+                    Foreground = primary ? footerSaveFgBrush : inkBrush
                 };
                 if (primary)
                 {
-                    button.Resources.SetResource("ButtonBackgroundPointerOver", accentBlue);
-                    button.Resources.SetResource("ButtonBackgroundPressed", new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 105, 225)));
-                    button.Resources.SetResource("ButtonForegroundPointerOver", button.Foreground);
-                    button.Resources.SetResource("ButtonForegroundPressed", button.Foreground);
+                    button.Resources.SetResource("ButtonBackgroundPointerOver", footerSaveHoverBrush);
+                    button.Resources.SetResource("ButtonBackgroundPressed", footerSavePressedBrush);
+                    button.Resources.SetResource("ButtonForegroundPointerOver", footerSaveFgBrush);
+                    button.Resources.SetResource("ButtonForegroundPressed", footerSaveFgBrush);
                 }
                 else
                 {
@@ -156,8 +156,13 @@ namespace OffWorkWidget.WinUI
             WinUIEx.Messaging.WindowMessageMonitor? renderMonitor = null;
             IntPtr renderHandle = IntPtr.Zero;
             frameMonitor.WindowMessageReceived += SuppressFrameBackground;
+            bool resizing = false;
+            bool previewDragging = false;
+            bool previewClosed = false;
+            long lastPreviewTextAt = 0;
             void UpdateContour()
             {
+                if (previewClosed) return;
                 // A composition clip keeps antialiased corners; a window region
                 // only keeps whole pixels and leaves stair steps.
                 double w = shell.ActualWidth, h = shell.ActualHeight;
@@ -168,14 +173,18 @@ namespace OffWorkWidget.WinUI
                 }
                 if (w > 0 && h > 0)
                 {
-                    var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(shell);
-                    if (geometry == null)
+                    try
                     {
-                        geometry = visual.Compositor.CreateRoundedRectangleGeometry();
-                        visual.Clip = visual.Compositor.CreateGeometricClip(geometry);
+                        var visual = Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(shell);
+                        if (geometry == null)
+                        {
+                            geometry = visual.Compositor.CreateRoundedRectangleGeometry();
+                            visual.Clip = visual.Compositor.CreateGeometricClip(geometry);
+                        }
+                        geometry.Size = new System.Numerics.Vector2((float)w, (float)h);
+                        geometry.CornerRadius = new System.Numerics.Vector2((float)corner);
                     }
-                    geometry.Size = new System.Numerics.Vector2((float)w, (float)h);
-                    geometry.CornerRadius = new System.Numerics.Vector2((float)corner);
+                    catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                 }
                 IntPtr render = FindWindowEx(handle, IntPtr.Zero, "Microsoft.UI.Content.DesktopChildSiteBridge", null);
                 if (render != IntPtr.Zero && render != renderHandle)
@@ -197,12 +206,10 @@ namespace OffWorkWidget.WinUI
             }
             void RefreshPreview()
             {
+                if (previewClosed) return;
                 var p = appWindow.Position;
                 coordinate.Text = IsPreviewCentered() ? "当前位置：屏幕居中" : $"当前位置：{p.X}，{p.Y}";
             }
-            bool resizing = false;
-            bool previewDragging = false;
-            long lastPreviewTextAt = 0;
             void SyncPreviewSizeAndText()
             {
                 if (!resizing)
@@ -220,6 +227,7 @@ namespace OffWorkWidget.WinUI
             }
             appWindow.Changed += (_, e) =>
             {
+                if (previewClosed) return;
                 if (!e.DidPositionChange && !e.DidSizeChange) return;
                 if (previewDragging && !e.DidSizeChange)
                 {
@@ -237,16 +245,17 @@ namespace OffWorkWidget.WinUI
             ScreenPoint dragStart = default;
             PointInt32 windowStart = default, lastPreviewPos = default;
             EventHandler<object>? previewDragTick = null;
-            void StopPreviewDrag()
+            void StopPreviewDrag(bool syncUi = true)
             {
                 if (!previewDragging) return;
                 previewDragging = false;
                 if (previewDragTick != null) CompositionTarget.Rendering -= previewDragTick;
-                SyncPreviewSizeAndText();
+                try { DispatcherQueue.TryEnqueue(() => { if (!previewClosed) shell.ReleasePointerCaptures(); }); } catch { }
+                if (syncUi && !previewClosed) SyncPreviewSizeAndText();
             }
             previewDragTick = (_, __) =>
             {
-                if (!previewDragging) return;
+                if (!previewDragging || previewClosed) { StopPreviewDrag(syncUi: false); return; }
                 if ((GetAsyncKeyState(1) & 0x8000) == 0) { StopPreviewDrag(); return; }
                 if (GetCursorPos(out var point))
                 {
@@ -261,10 +270,11 @@ namespace OffWorkWidget.WinUI
             };
             shell.PointerPressed += (_, e) =>
             {
-                if (!e.GetCurrentPoint(shell).Properties.IsLeftButtonPressed) return;
+                if (previewClosed || !e.GetCurrentPoint(shell).Properties.IsLeftButtonPressed) return;
                 for (var source = e.OriginalSource as DependencyObject; source != null && source != shell; source = VisualTreeHelper.GetParent(source))
                     if (source is Button) return;
                 if (!GetCursorPos(out dragStart)) return;
+                shell.CapturePointer(e.Pointer);
                 windowStart = lastPreviewPos = appWindow.Position;
                 if (!previewDragging)
                 {
@@ -273,6 +283,8 @@ namespace OffWorkWidget.WinUI
                 }
                 e.Handled = true;
             };
+            shell.PointerReleased += (_, __) => StopPreviewDrag();
+            shell.PointerCanceled += (_, __) => StopPreviewDrag();
             center.Click += (_, __) =>
             {
                 var work = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
@@ -292,12 +304,15 @@ namespace OffWorkWidget.WinUI
             };
             preview.Closed += (_, __) =>
             {
-                StopPreviewDrag();
+                previewClosed = true;
+                StopPreviewDrag(syncUi: false);
                 renderMonitor?.Dispose(); frameMonitor.Dispose();
                 frosted.SystemBackdrop = null;
                 preview.SystemBackdrop = null;
-                Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(shell).Clip = null;
-                geometry?.Dispose();
+                try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(shell).Clip = null; } catch { }
+                var geo = geometry;
+                geometry = null;
+                try { geo?.Dispose(); } catch { }
                 if (positionPreview == preview) positionPreview = null;
             };
             preview.Activate(); UpdateContour(); RefreshPreview();
@@ -423,6 +438,8 @@ namespace OffWorkWidget.WinUI
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(stealthClock, "防窥时钟");
             stealthRow.Children.Add(stealthLabels);
             Grid.SetColumn(stealthClock, 1); stealthRow.Children.Add(stealthClock);
+            behavior.Children.Add(BuildIdleTextRow());
+            behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
             behavior.Children.Add(stealthRow);
             var stealthKeyRow = new Grid { ColumnSpacing = 12 };
             stealthKeyRow.ColumnDefinitions.Add(new ColumnDefinition());
@@ -547,8 +564,6 @@ namespace OffWorkWidget.WinUI
             stealthKeyRow.Children.Add(stealthKeyLabels);
             Grid.SetColumn(stealthHotkeyButton, 1); stealthKeyRow.Children.Add(stealthHotkeyButton);
             behavior.Children.Add(stealthKeyRow);
-            behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
-            behavior.Children.Add(BuildIdleTextRow());
             behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
             behavior.Children.Add(BuildStartupRow());
             prefSummaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis, Height = 18 };

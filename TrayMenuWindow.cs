@@ -16,14 +16,14 @@ namespace OffWorkWidget.WinUI;
 // Windows 10 uses square corners; high contrast uses system window/highlight colors.
 internal sealed class TrayMenuWindow : Window
 {
-    const double MenuWidth = 142, MenuHeight = 147;
+    const double MenuWidth = 142, MenuHeight = 173;
     readonly Action<uint> selected;
     readonly Action dismissed;
     readonly IntPtr hwnd;
     readonly AppWindow native;
     readonly Border surface;
     readonly Border divider;
-    readonly Button clickThroughItem, stealthClockItem;
+    readonly Button clickThroughItem, stealthClockItem, idleTextDimItem;
     readonly List<Button> items = new();
     readonly AccessibilitySettings accessibility = new();
     readonly UISettings systemColors = new();
@@ -73,6 +73,7 @@ internal sealed class TrayMenuWindow : Window
         AddItem(panel, 3, "设置", "\uE713");
         clickThroughItem = AddItem(panel, 5, "开启鼠标穿透", "\uE962");
         stealthClockItem = AddItem(panel, 6, "开启防窥时钟", "\uE823");
+        idleTextDimItem = AddItem(panel, 7, "开启息屏模式", "\uE708");
         divider = new Border { Height = 1, Margin = new Thickness(4, 2, 4, 2) };
         panel.Children.Add(divider);
         AddItem(panel, 4, "退出", "\uE7E8");
@@ -110,7 +111,7 @@ internal sealed class TrayMenuWindow : Window
         var text = new TextBlock
         {
             Text = label,
-            FontFamily = new FontFamily("Microsoft YaHei UI"),
+            FontFamily = AppTypography.Ui,
             FontSize = 13,
             FontWeight = Microsoft.UI.Text.FontWeights.Normal,
             VerticalAlignment = VerticalAlignment.Center
@@ -146,10 +147,20 @@ internal sealed class TrayMenuWindow : Window
 
     internal void SetStealthClockMode(bool enabled)
     {
+        if (closed) return;
         string label = enabled ? "退出防窥时钟" : "开启防窥时钟";
         if (stealthClockItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
             text.Text = label;
         AutomationProperties.SetName(stealthClockItem, label);
+    }
+
+    internal void SetIdleTextDim(bool enabled)
+    {
+        if (closed) return;
+        string label = enabled ? "关闭息屏模式" : "开启息屏模式";
+        if (idleTextDimItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
+            text.Text = label;
+        AutomationProperties.SetName(idleTextDimItem, label);
     }
 
     internal void ShowAt(int physicalX, int physicalY, bool dark)
@@ -175,7 +186,7 @@ internal sealed class TrayMenuWindow : Window
         Activate();
         SetForegroundWindow(hwnd);
         items[0].Focus(FocusState.Pointer);
-        DispatcherQueue.TryEnqueue(() => { if (IsOpen) items[0].Focus(FocusState.Pointer); });
+        DispatcherQueue.TryEnqueue(() => { if (IsOpen && !closed) items[0].Focus(FocusState.Pointer); });
     }
 
     internal void Hide()
@@ -191,6 +202,7 @@ internal sealed class TrayMenuWindow : Window
         if (closed) return;
         shuttingDown = true;
         closed = true;
+        IsOpen = false;
         try { Close(); } catch { }
     }
 

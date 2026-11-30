@@ -35,7 +35,8 @@ internal sealed partial class Koi3DHungryFishWindow
     Koi3DAquariumRenderer? soloRenderer;
 
     bool isShown;
-    bool shutdown;
+    volatile bool shutdown;
+    double returnLandedAtSec = -1;
     bool layerRaiseQueued;
     // 3D Koi animation state
     float wagPhase;
@@ -384,25 +385,26 @@ internal sealed partial class Koi3DHungryFishWindow
             if (memDc != IntPtr.Zero)
             {
                 if (oldBmp != IntPtr.Zero) SelectObject(memDc, oldBmp);
-                if (dibBmp != IntPtr.Zero) DeleteObject(dibBmp);
                 DeleteDC(memDc);
             }
+            if (dibBmp != IntPtr.Zero) DeleteObject(dibBmp);
         }
         catch { }
         oldBmp = IntPtr.Zero;
         dibBmp = IntPtr.Zero;
         memDc = IntPtr.Zero;
         dibBits = IntPtr.Zero;
-        var toDispose = soloRenderer;
-        soloRenderer = null;
+        Koi3DAquariumRenderer? toDispose;
+        lock (soloRenderGate)
+        {
+            toDispose = soloRenderer;
+            soloRenderer = null;
+        }
         if (toDispose != null)
         {
             ThreadPool.QueueUserWorkItem(_ =>
             {
-                lock (soloRenderGate)
-                {
-                    try { toDispose.Dispose(); } catch { }
-                }
+                try { toDispose.Dispose(); } catch { }
             });
         }
     }

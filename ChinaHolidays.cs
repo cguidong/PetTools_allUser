@@ -38,7 +38,7 @@ namespace OffWorkWidget
                 try
                 {
                     using Stream? stream = assembly.GetManifestResourceStream(name);
-                    if (stream != null) LoadJson(year, ReadLimitedAsync(stream, CancellationToken.None).GetAwaiter().GetResult());
+                    if (stream != null) LoadJson(year, ReadLimitedSync(stream));
                 }
                 catch(IOException) { }
                 catch(DecoderFallbackException) { }
@@ -196,6 +196,22 @@ namespace OffWorkWidget
                     catch(UnauthorizedAccessException) { }
                 }
             }
+        }
+
+        private static string ReadLimitedSync(Stream stream)
+        {
+            using var buffer = new MemoryStream();
+            byte[] chunk = new byte[4096];
+            int total = 0;
+            while (true)
+            {
+                int read = stream.Read(chunk, 0, chunk.Length);
+                if (read == 0) break;
+                total += read;
+                if (total > MaximumBytes) throw new IOException("Holiday data exceeds size limit.");
+                buffer.Write(chunk, 0, read);
+            }
+            return new UTF8Encoding(false, true).GetString(buffer.ToArray());
         }
 
         private static async Task<string> ReadLimitedAsync(Stream stream, CancellationToken cancellationToken)

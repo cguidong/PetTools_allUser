@@ -34,7 +34,8 @@ namespace OffWorkWidget.WinUI
             bool compact = applyMinutes != null || isDuration;
             double wheelRowHeight = compact ? 32 : 36;
             double wheelHeight = compact ? 96 : 180;
-            string normalHint = isDuration ? "显示时长 · 分:秒" : applyMinutes != null ? "提醒间隔 · 时:分" : "";
+            string anchorName = (Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(anchor) ?? "").Split('，')[0].Trim();
+            string normalHint = isDuration ? "显示时长 · 分:秒" : applyMinutes != null ? "提醒间隔 · 时:分" : (!string.IsNullOrEmpty(anchorName) ? anchorName : (isStart ? "上班时间" : "下班时间"));
             var wheelHint = new TextBlock { Text = normalHint, FontSize = 13, Foreground = subInkBrush, Margin = new Thickness(0, 0, 0, 8), TextWrapping = TextWrapping.Wrap, Visibility = normalHint.Length == 0 ? Visibility.Collapsed : Visibility.Visible };
             int hourCount = isDuration ? 61 : applyMinutes != null ? 13 : 24;
             if (isDuration) hour = Math.Clamp(hour, 0, hourCount - 1);
@@ -81,7 +82,14 @@ namespace OffWorkWidget.WinUI
                     {
                         var node = pending.Dequeue();
                         if (node is ScrollViewer content && content.Name == "ContentElement")
-                        { content.VerticalAlignment = VerticalAlignment.Center; Grid.SetColumnSpan(content, 2); }
+                        {
+                            content.VerticalAlignment = VerticalAlignment.Center;
+                            content.VerticalScrollMode = ScrollMode.Disabled;
+                            content.HorizontalScrollMode = ScrollMode.Disabled;
+                            content.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
+                            content.HorizontalScrollBarVisibility = ScrollBarVisibility.Hidden;
+                            Grid.SetColumnSpan(content, 2);
+                        }
                         if (node is FrameworkElement clear && clear.Name == "DeleteButton")
                         {
                             clear.Width = clear.MinWidth = clear.MaxWidth = 0;
@@ -94,15 +102,18 @@ namespace OffWorkWidget.WinUI
             }
             var firstInput = CreateSelectedInput(hour, 3, isDuration ? "分钟" : "小时");
             var secondInput = CreateSelectedInput(minute, 3, isDuration ? "秒" : "分钟");
-            Button? confirm = null;
+            Button? confirm = null, cancel = null;
             bool TrySelection(out int first, out int second)
             {
                 // An empty half means the wheel still shows a value; validate
                 // what the user sees instead of an incomplete "10:" string.
                 first = hour; second = minute;
-                string fTxt = firstInput.Text ?? "", sTxt = secondInput.Text ?? "";
-                if (fTxt.Length > 0 && !TryComponent(fTxt, hourCount - 1, out first)) return false;
-                if (sTxt.Length > 0 && !TryComponent(sTxt, 59, out second)) return false;
+                if (usingInput || editedInput)
+                {
+                    string fTxt = firstInput.Text ?? "", sTxt = secondInput.Text ?? "";
+                    if (fTxt.Length > 0 && !TryComponent(fTxt, hourCount - 1, out first)) return false;
+                    if (sTxt.Length > 0 && !TryComponent(sTxt, 59, out second)) return false;
+                }
                 int total = first * 60 + second;
                 return total >= totalMinimum && total <= totalMaximum;
             }
@@ -120,15 +131,19 @@ namespace OffWorkWidget.WinUI
             {
                 if (confirm == null) return;
                 confirm.IsEnabled = TrySelection(out _, out _);
-                wheelHint.Text = confirm.IsEnabled ? normalHint : isDuration ? "请输入分和秒，范围0至1440:00" : applyMinutes != null ? "请输入小时和分钟，范围00:01至12:00" : "请输入小时和分钟，范围00:00至23:59";
+                wheelHint.Text = confirm.IsEnabled ? normalHint : isDuration ? "请输入分和秒，范围0至60:59" : applyMinutes != null ? "请输入小时和分钟，范围00:01至12:00" : "请输入小时和分钟，范围00:00至23:59";
                 wheelHint.Visibility = wheelHint.Text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             }
             Action stopSingleDigitCommit = () => { };
-            void UseWheels()
+            void UseWheels(bool blurInputs = true)
             {
+                bool wasEditing = usingInput || editedInput;
                 stopSingleDigitCommit();
                 usingInput = false; editedInput = false; hideEditors();
-                SyncInputFromWheels(); UpdateTimeSelection();
+                if (wasEditing || !blurInputs) SyncInputFromWheels();
+                UpdateTimeSelection();
+                if (blurInputs && (firstInput.FocusState != FocusState.Unfocused || secondInput.FocusState != FocusState.Unfocused))
+                    (confirm is { IsEnabled: true } ? confirm : cancel)?.Focus(FocusState.Programmatic);
             }
             var flyout = new Flyout { Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom };
             var panel = new StackPanel { Width = compact ? 184 : 248, RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light };
@@ -148,12 +163,12 @@ namespace OffWorkWidget.WinUI
             var hours = CreateTimeWheel(hourCount, hour, foreground, value =>
             {
                 usingInput = false;
-                hour = value; SyncInputFromWheels(); UpdateTimeSelection();
+                hour = value; UpdateTimeSelection();
             }, isDuration ? "分钟" : "小时", !isDuration && applyMinutes == null, wheelRowHeight, compact ? 3 : 5);
             var minutes = CreateTimeWheel(60, minute, foreground, value =>
             {
                 usingInput = false;
-                minute = value; SyncInputFromWheels(); UpdateTimeSelection();
+                minute = value; UpdateTimeSelection();
             }, isDuration ? "秒" : "分钟", true, wheelRowHeight, compact ? 3 : 5);
             foreach (var host in new[] { hours.Host, minutes.Host })
             {
@@ -227,7 +242,7 @@ namespace OffWorkWidget.WinUI
             }
             void StepWheel(Action<int> stepAction, int step)
             {
-                UseWheels();
+                UseWheels(blurInputs: false);
                 stepAction(step);
             }
             static string DigitsOnly(string text) => new string(text
@@ -266,7 +281,7 @@ namespace OffWorkWidget.WinUI
             };
             stopSingleDigitCommit = () => { singleDigitCommitTimer.Stop(); singleDigitCommitInput = null; };
             flyout.Closed += (_, __) => stopSingleDigitCommit();
-            void ConnectInput(TextBox input, Action<int> stepAction)
+            void ConnectInput(TextBox input, Action<int> stepAction, Action<int> handleWheel)
             {
                 bool cleaning = false;
                 input.TextChanged += (_, __) =>
@@ -324,9 +339,10 @@ namespace OffWorkWidget.WinUI
                 };
                 input.AddHandler(UIElement.PointerWheelChangedEvent, new PointerEventHandler((_, args) =>
                 {
-                    int delta = args.GetCurrentPoint(input).Properties.MouseWheelDelta;
-                    if (delta == 0) return;
-                    StepWheel(stepAction, delta > 0 ? -1 : 1);
+                    var props = args.GetCurrentPoint(input).Properties;
+                    if (props.IsHorizontalMouseWheel || props.MouseWheelDelta == 0) return;
+                    UseWheels(blurInputs: true);
+                    handleWheel(props.MouseWheelDelta);
                     args.Handled = true;
                 }), true);
                 input.AddHandler(UIElement.KeyDownEvent, new KeyEventHandler((_, args) =>
@@ -336,7 +352,7 @@ namespace OffWorkWidget.WinUI
                     StepWheel(stepAction, step); args.Handled = true;
                 }), true);
             }
-            ConnectInput(firstInput, hours.Step); ConnectInput(secondInput, minutes.Step);
+            ConnectInput(firstInput, hours.Step, hours.HandleWheel); ConnectInput(secondInput, minutes.Step, minutes.HandleWheel);
             // WinUI draws selected text white even with a light selection brush.
             // Preserve the real selection for typing, while painting readable digits over it.
             Border MakeSelectionTextCover(TextBox input)
@@ -372,6 +388,7 @@ namespace OffWorkWidget.WinUI
             {
                 void ShowEditor(bool visible)
                 {
+                    if (visible && !usingInput) SyncInputFromWheels();
                     input.Opacity = visible ? 1 : 0;
                     cover.Opacity = visible ? 1 : 0;
                     // Keep the transparent editor hit-testable so clicking the
@@ -447,12 +464,16 @@ namespace OffWorkWidget.WinUI
             panel.Children.Add(wheels);
             var actions = new Grid { Margin = new Thickness(0, 8, 0, 0), ColumnSpacing = 10 };
             actions.ColumnDefinitions.Add(new ColumnDefinition()); actions.ColumnDefinitions.Add(new ColumnDefinition());
-            var cancel = new Button { Content = "取消", MinHeight = 32, Padding = new Thickness(8, 4, 8, 4), FontSize = compact ? 13 : 14, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(8), Background = footerActionBrush, Foreground = inkBrush, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch };
+            cancel = new Button { Content = "取消", MinHeight = 32, Padding = new Thickness(8, 4, 8, 4), FontSize = compact ? 13 : 14, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(8), Background = footerActionBrush, Foreground = inkBrush, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch, UseSystemFocusVisuals = false };
             cancel.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
             cancel.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
             cancel.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
             cancel.Resources.SetResource("ButtonForegroundPressed", inkBrush);
-            confirm = new Button { Content = "确定", MinHeight = 32, Padding = new Thickness(8, 4, 8, 4), FontSize = compact ? 13 : 14, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(8), Background = accentBlue, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch };
+            confirm = new Button { Content = "确定", MinHeight = 32, Padding = new Thickness(8, 4, 8, 4), FontSize = compact ? 13 : 14, VerticalContentAlignment = VerticalAlignment.Center, CornerRadius = new CornerRadius(8), Background = footerSaveBgBrush, Foreground = footerSaveFgBrush, BorderThickness = new Thickness(0), HorizontalAlignment = HorizontalAlignment.Stretch, UseSystemFocusVisuals = false };
+            confirm.Resources.SetResource("ButtonBackgroundPointerOver", footerSaveHoverBrush);
+            confirm.Resources.SetResource("ButtonBackgroundPressed", footerSavePressedBrush);
+            confirm.Resources.SetResource("ButtonForegroundPointerOver", footerSaveFgBrush);
+            confirm.Resources.SetResource("ButtonForegroundPressed", footerSaveFgBrush);
             cancel.Click += (_, __) => flyout.Hide();
             bool committed = false;
             void CommitSelection()
@@ -514,13 +535,31 @@ namespace OffWorkWidget.WinUI
                 if (isDuration && amountDurationFlyout == flyout) amountDurationFlyout = null;
             };
             if (isDuration) amountDurationFlyout = flyout;
-            flyout.ShowAt(anchor);
+            try
+            {
+                var pt = anchor.TransformToVisual(root).TransformPoint(new Windows.Foundation.Point(anchor.ActualWidth / 2.0, anchor.ActualHeight / 2.0));
+                double fw = compact ? 228.0 : 256.0;
+                double fh = compact ? 178.0 : 266.0;
+                double maxX = Math.Max(fw / 2.0 + 12.0, root.ActualWidth - fw / 2.0 - 12.0);
+                double targetX = Math.Clamp(pt.X, fw / 2.0 + 12.0, maxX);
+                double maxTop = Math.Max(54.0, root.ActualHeight - fh - 68.0);
+                double targetTop = Math.Clamp(pt.Y - fh / 2.0, 54.0, maxTop);
+                flyout.ShowAt(root, new Microsoft.UI.Xaml.Controls.Primitives.FlyoutShowOptions
+                {
+                    Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Bottom,
+                    Position = new Windows.Foundation.Point(targetX, targetTop)
+                });
+            }
+            catch
+            {
+                flyout.ShowAt(anchor);
+            }
         }
 
         const double TimeWheelSelectedScale = 1.22;
         static double TimeWheelFontSize(bool compact) => compact ? 20 : 23;
 
-        (Grid Host, Action<int, bool> ScrollTo, Action<int> Step, Func<int> CurrentValue, Action Stop) CreateTimeWheel(
+        (Grid Host, Action<int, bool> ScrollTo, Action<int> Step, Action<int> HandleWheel, Func<int> CurrentValue, Action Stop) CreateTimeWheel(
             int count, int value, Windows.UI.Color foreground, Action<int> changed, string name,
             bool wrap = true, double rowHeight = 36, int visibleRows = 5)
         {
@@ -574,7 +613,7 @@ namespace OffWorkWidget.WinUI
                 }
                 for (int i = previousFirst; i <= previousLast; i++)
                 {
-                    labels[i].Opacity = .2;
+                    labels[i].Opacity = 0;
                     labelScales[i].ScaleX = labelScales[i].ScaleY = 1;
                 }
                 int first = Math.Max(0, (int)Math.Floor(position) - 3);
@@ -594,8 +633,14 @@ namespace OffWorkWidget.WinUI
             void RecenterIfNeeded()
             {
                 if (repeats <= 1) return;
-                if (position < count * 0.5) { position += count; goal += count; }
-                else if (position >= count * (repeats - 0.5)) { position -= count; goal -= count; }
+                if (position < count * 0.75 || goal < count * 0.25)
+                {
+                    if (position + count < totalRows && goal + count < totalRows) { position += count; goal += count; }
+                }
+                else if (position >= count * (repeats - 0.75) || goal >= count * (repeats - 0.25))
+                {
+                    if (position - count >= 0 && goal - count >= 0) { position -= count; goal -= count; }
+                }
             }
 
             void StopSpring()
@@ -711,7 +756,7 @@ namespace OffWorkWidget.WinUI
                     VerticalAlignment = VerticalAlignment.Center, HorizontalAlignment = HorizontalAlignment.Center,
                     FontFamily = AppTypography.Ui,
                     RenderTransform = labelScale, RenderTransformOrigin = new Windows.Foundation.Point(.5, .5),
-                    Opacity = .2
+                    Opacity = 0
                 };
                 labels.Add(text);
                 var row = new Border { Height = rowHeight, Child = text, Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
@@ -728,14 +773,37 @@ namespace OffWorkWidget.WinUI
             rows.Children.Add(new Border { Height = padding });
             host.Children.Add(rows);
 
+            long lastWheelTick = 0;
+            int wheelStreak = 0;
+            void HandleWheelDelta(int delta)
+            {
+                if (delta == 0) return;
+                long now = Stopwatch.GetTimestamp();
+                double gapMs = lastWheelTick == 0 ? 999 : (now - lastWheelTick) * 1000.0 / Stopwatch.Frequency;
+                if ((wheelDelta != 0 && Math.Sign(delta) != Math.Sign(wheelDelta)) || gapMs > 260)
+                    wheelDelta = 0;
+                wheelDelta += delta;
+                int steps = wheelDelta / 120;
+                wheelDelta %= 120;
+                if (steps != 0)
+                {
+                    lastWheelTick = now;
+                    int mult = 1;
+                    if (count >= 40)
+                    {
+                        if (gapMs <= 115) wheelStreak = Math.Min(wheelStreak + 1, 8);
+                        else if (gapMs <= 185) wheelStreak = Math.Max(wheelStreak, 1);
+                        else wheelStreak = 0;
+                        mult = wheelStreak >= 4 ? 5 : wheelStreak >= 2 ? 3 : 1;
+                    }
+                    StepBy(-steps * mult);
+                }
+            }
             host.PointerWheelChanged += (_, args) =>
             {
                 var props = args.GetCurrentPoint(host).Properties;
                 if (props.IsHorizontalMouseWheel || props.MouseWheelDelta == 0) return;
-                wheelDelta += props.MouseWheelDelta;
-                int steps = wheelDelta / 120;
-                wheelDelta %= 120;
-                if (steps != 0) StepBy(-steps);
+                HandleWheelDelta(props.MouseWheelDelta);
                 args.Handled = true;
             };
             host.PointerPressed += (_, args) =>
@@ -780,8 +848,10 @@ namespace OffWorkWidget.WinUI
                 host.ReleasePointerCapture(args.Pointer);
                 if (movedDuringDrag)
                 {
-                    velocity = Math.Clamp(dragVelocity, -18, 18);
-                    double projected = position + velocity * 0.08;
+                    double maxVel = count >= 40 ? 34 : 18;
+                    double glide = count >= 40 ? 0.14 : 0.08;
+                    velocity = Math.Clamp(dragVelocity, -maxVel, maxVel);
+                    double projected = position + velocity * glide;
                     goal = Math.Clamp(Math.Round(projected), 0, repeats > 1 ? totalRows - 1 : count - 1);
                     StartSpring();
                 }
@@ -792,7 +862,7 @@ namespace OffWorkWidget.WinUI
 
             RenderPosition(false);
             int ReadCurrent() => (((int)Math.Round(springing ? goal : position)) % count + count) % count;
-            return (host, ScrollToValue, StepBy, ReadCurrent, StopSpring);
+            return (host, ScrollToValue, StepBy, HandleWheelDelta, ReadCurrent, StopSpring);
         }
     }
 }

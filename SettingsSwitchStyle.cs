@@ -1,6 +1,5 @@
 ﻿using System;
 using System.Numerics;
-using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using LiquidGlassWinUI;
 using Microsoft.UI.Xaml;
@@ -36,20 +35,20 @@ internal static class SettingsSwitchStyle
         FrameworkElement? glassKnob = null;
         FrameworkElement? knobShadow = null;
         Microsoft.UI.Xaml.Shapes.Rectangle? track = null;
-        Thumb? thumb = null;
         bool pointerActive = false;
         uint activePointerId = 0;
         bool dragging = false;
         bool dragMoved = false;
-        bool switchingCapture = false;
+        bool releasingCapture = false;
         double pressStartX = 0;
+        double lastDx = 0;
         double dragStartX = isOn ? KnobOnOffset : 0;
         double dragX = isOn ? KnobOnOffset : 0;
 
-        var trackFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(150) };
-        var knobSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(180) };
-        var pressFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) };
-        var pressScale = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(160) };
+        var trackFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(130) };
+        var knobSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(150) };
+        var pressFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(120) };
+        var pressScale = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(120) };
 
         void ApplyVisuals(bool animate, double? overrideX = null)
         {
@@ -97,32 +96,29 @@ internal static class SettingsSwitchStyle
             var pt = args.GetCurrentPoint(rootEl);
             if (!pt.Properties.IsLeftButtonPressed && args.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse)
                 return;
+            args.Handled = true;
             pointerActive = true;
             activePointerId = args.Pointer.PointerId;
             dragging = false;
             dragMoved = false;
             pressStartX = pt.Position.X;
+            lastDx = 0;
             dragStartX = toggle.IsOn ? KnobOnOffset : 0;
             dragX = dragStartX;
+            try { rootEl.CapturePointer(args.Pointer); } catch { }
             ApplyPressedVisual(pressed: true, animate: true);
         }
 
         void OnPointerMoved(object sender, PointerRoutedEventArgs args)
         {
             if (!pointerActive || rootEl == null || args.Pointer.PointerId != activePointerId) return;
+            args.Handled = true;
             double dx = args.GetCurrentPoint(rootEl).Position.X - pressStartX;
-            if (!dragMoved && Math.Abs(dx) >= 7.0)
+            lastDx = dx;
+            if (!dragMoved && Math.Abs(dx) >= 6.0)
             {
                 dragMoved = true;
                 dragging = true;
-                // Cancel native Thumb click-toggle so a small drag never double-fires Toggled on release.
-                switchingCapture = true;
-                try
-                {
-                    if (thumb != null && thumb.IsDragging) thumb.CancelDrag();
-                    rootEl.CapturePointer(args.Pointer);
-                }
-                finally { switchingCapture = false; }
             }
             if (!dragMoved) return;
             dragX = Math.Clamp(dragStartX + dx, 0, KnobOnOffset);
@@ -131,30 +127,38 @@ internal static class SettingsSwitchStyle
 
         void FinishPointer(PointerRoutedEventArgs args, bool canceled)
         {
-            if (switchingCapture || !pointerActive || args.Pointer.PointerId != activePointerId) return;
+            if (releasingCapture || !pointerActive || args.Pointer.PointerId != activePointerId) return;
+            args.Handled = true;
             bool wasDragged = dragMoved;
-            bool dragTarget = dragX >= KnobOnOffset * 0.5;
+            double totalDx = lastDx;
+            double finalDragX = dragX;
             pointerActive = false;
             dragging = false;
             dragMoved = false;
+            releasingCapture = true;
+            try { rootEl?.ReleasePointerCapture(args.Pointer); } catch { }
+            finally { releasingCapture = false; }
             ApplyPressedVisual(pressed: false, animate: true);
-            if (wasDragged)
+            if (!canceled && rootEl != null)
             {
-                switchingCapture = true;
-                try { rootEl?.ReleasePointerCapture(args.Pointer); }
-                finally { switchingCapture = false; }
-                if (!canceled && toggle.IsOn != dragTarget)
-                    toggle.IsOn = dragTarget;
-                ApplyVisuals(animate: true);
-            }
-            else
-            {
-                // Native click release toggles IsOn in this input turn; sync to its final value.
-                toggle.DispatcherQueue?.TryEnqueue(() =>
+                bool target;
+                if (!wasDragged || Math.Abs(totalDx) < 10.0)
                 {
-                    if (!dragging) ApplyVisuals(animate: true);
-                });
+                    // Treat crisp clicks and tiny hand-drift clicks (<10px) as a direct toggle
+                    // as long as release stays within a forgiving hit margin around the switch.
+                    var rel = args.GetCurrentPoint(rootEl).Position;
+                    bool inHitZone = rel.X >= -24 && rel.X <= rootEl.ActualWidth + 24 &&
+                                     rel.Y >= -24 && rel.Y <= rootEl.ActualHeight + 24;
+                    target = inHitZone ? !toggle.IsOn : toggle.IsOn;
+                }
+                else
+                {
+                    target = finalDragX >= KnobOnOffset * 0.5;
+                }
+                if (toggle.IsOn != target)
+                    toggle.IsOn = target;
             }
+            ApplyVisuals(animate: true);
         }
 
         PointerEventHandler pressedHandler = OnPointerPressed;
@@ -179,11 +183,10 @@ internal static class SettingsSwitchStyle
             glassKnob = null;
             knobShadow = null;
             track = null;
-            thumb = null;
             pointerActive = false;
             dragging = false;
             dragMoved = false;
-            switchingCapture = false;
+            releasingCapture = false;
         }
 
         void EnsureAttached(bool forceReattach = false)
@@ -200,7 +203,6 @@ internal static class SettingsSwitchStyle
             glassKnob = root.FindName("GlassKnob") as FrameworkElement;
             knobShadow = root.FindName("KnobShadow") as FrameworkElement;
             track = root.FindName("SwitchKnobBounds") as Microsoft.UI.Xaml.Shapes.Rectangle;
-            thumb = root.FindName("SwitchThumb") as Thumb;
             root.AddHandler(UIElement.PointerPressedEvent, pressedHandler, true);
             root.AddHandler(UIElement.PointerMovedEvent, movedHandler, true);
             root.AddHandler(UIElement.PointerReleasedEvent, releasedHandler, true);
@@ -272,7 +274,7 @@ internal static class SettingsSwitchStyle
             <Border x:Name="WhiteKnob" CornerRadius="10" Background="White" />
           </Grid>
         </Grid>
-        <Thumb x:Name="SwitchThumb" AutomationProperties.AccessibilityView="Raw">
+        <Thumb x:Name="SwitchThumb" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
           <Thumb.Template><ControlTemplate TargetType="Thumb"><Rectangle Fill="Transparent" /></ControlTemplate></Thumb.Template>
         </Thumb>
       </Grid>

@@ -31,6 +31,12 @@ internal sealed partial class Koi3DHungryFishWindow
 
         if (IsReturningToTank || (mode == Koi3DHungryMode.FollowCursor && desiredMode != Koi3DHungryMode.FollowCursor && BeginReturnToTank()))
         {
+            if (returnLanded && desiredMode == Koi3DHungryMode.None)
+            {
+                tankRenderer?.SetHungryFishAway(false);
+                Suspend();
+                return;
+            }
             StepReturnToTank(now, dt, variant, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
             return;
         }

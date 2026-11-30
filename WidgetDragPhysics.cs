@@ -56,4 +56,58 @@ internal static class WidgetDragPhysics
         else if (Math.Abs(y - maxY) <= snapThresholdPx) sy = maxY;
         return (sx, sy);
     }
+
+    public static (int X, int Y) SnapToEdgesWithHysteresis(
+        int x, int y,
+        int width, int height,
+        int left, int top, int right, int bottom,
+        int snapThresholdPx, double speedDipPerSec,
+        ref int snappedEdgeX, ref int snappedEdgeY)
+    {
+        if (snapThresholdPx <= 0)
+        {
+            snappedEdgeX = 0; snappedEdgeY = 0;
+            return (x, y);
+        }
+        int maxX = Math.Max(left, right - width);
+        int maxY = Math.Max(top, bottom - height);
+        // Release threshold must exceed snap threshold (true hysteresis) so the window cannot oscillate/ghost in the dead zone.
+        int releasePx = Math.Max(snapThresholdPx + 4, (int)Math.Round(snapThresholdPx * 1.6));
+        bool allowFreshSnap = speedDipPerSec <= 900.0;
+
+        int sx = x;
+        if (snappedEdgeX == -1)
+        {
+            if (x - left <= releasePx) sx = left;
+            else snappedEdgeX = 0;
+        }
+        else if (snappedEdgeX == 1)
+        {
+            if (maxX - x <= releasePx) sx = maxX;
+            else snappedEdgeX = 0;
+        }
+        else if (allowFreshSnap)
+        {
+            if (Math.Abs(x - left) <= snapThresholdPx) { sx = left; snappedEdgeX = -1; }
+            else if (Math.Abs(x - maxX) <= snapThresholdPx) { sx = maxX; snappedEdgeX = 1; }
+        }
+
+        int sy = y;
+        if (snappedEdgeY == -1)
+        {
+            if (y - top <= releasePx) sy = top;
+            else snappedEdgeY = 0;
+        }
+        else if (snappedEdgeY == 1)
+        {
+            if (maxY - y <= releasePx) sy = maxY;
+            else snappedEdgeY = 0;
+        }
+        else if (allowFreshSnap)
+        {
+            if (Math.Abs(y - top) <= snapThresholdPx) { sy = top; snappedEdgeY = -1; }
+            else if (Math.Abs(y - maxY) <= snapThresholdPx) { sy = maxY; snappedEdgeY = 1; }
+        }
+        return (sx, sy);
+    }
 }

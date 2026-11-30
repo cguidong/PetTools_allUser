@@ -14,25 +14,29 @@ internal sealed class NativeTrayIcon : IDisposable
     readonly IntPtr hwnd;
     readonly string iconPath;
     readonly DispatcherQueue dispatcher;
-    readonly Action show, settings, exit, toggleClickThrough, toggleStealthClock;
+    readonly Action primaryAction, show, settings, exit, toggleClickThrough, toggleStealthClock, toggleIdleTextDim;
+    long lastPrimaryClickTick;
     readonly uint callbackMessage, taskbarCreated;
     WindowMessageMonitor? monitor;
     IntPtr icon;
     bool disposed, added, version4;
     TrayMenuWindow? menu;
-    readonly Func<bool> isClickThrough, isStealthClock;
+    readonly Func<bool> isClickThrough, isStealthClock, isIdleTextDim;
 
-    internal NativeTrayIcon(IntPtr hwnd, string path, Action showAction,
+    internal NativeTrayIcon(IntPtr hwnd, string path, Action primaryClickAction, Action showAction,
         Action settingsAction, Action exitAction, Action toggleClickThrough, Func<bool> isClickThrough,
-        Action toggleStealthClock, Func<bool> isStealthClock)
+        Action toggleStealthClock, Func<bool> isStealthClock,
+        Action toggleIdleTextDim, Func<bool> isIdleTextDim)
     {
         this.hwnd = hwnd;
         this.toggleClickThrough = toggleClickThrough;
         this.isClickThrough = isClickThrough;
         this.toggleStealthClock = toggleStealthClock;
         this.isStealthClock = isStealthClock;
+        this.toggleIdleTextDim = toggleIdleTextDim;
+        this.isIdleTextDim = isIdleTextDim;
         iconPath = path;
-        show = showAction; settings = settingsAction; exit = exitAction;
+        primaryAction = primaryClickAction; show = showAction; settings = settingsAction; exit = exitAction;
         dispatcher = DispatcherQueue.GetForCurrentThread()
             ?? throw new InvalidOperationException("Tray initialization requires the window thread.");
         callbackMessage = RegisterWindowMessageW("OffWorkWidget.TrayCallback");
@@ -104,10 +108,17 @@ internal sealed class NativeTrayIcon : IDisposable
         if (id != IconId) return;
         args.Handled = true;
         args.Result = IntPtr.Zero;
-        if (notification == 0x0203 /* WM_LBUTTONDBLCLK */ || notification == 0x0401 /* NIN_KEYSELECT */)
-            QueueAction(show);
+        if (notification == 0x0203 /* WM_LBUTTONDBLCLK */ || notification == 0x0400 /* NIN_SELECT */ || notification == 0x0401 /* NIN_KEYSELECT */)
+        {
+            long nowTick = Environment.TickCount64;
+            if (nowTick - lastPrimaryClickTick >= 280)
+            {
+                lastPrimaryClickTick = nowTick;
+                QueueAction(primaryAction);
+            }
+        }
         else if (notification == 0x007B /* WM_CONTEXTMENU */ || (!version4 && notification == 0x0205))
-            ShowMenu();
+            QueueAction(ShowMenu);
     }
 
     void QueueAction(Action action) => dispatcher.TryEnqueue(() => { if (!disposed) action(); });
@@ -130,6 +141,7 @@ internal sealed class NativeTrayIcon : IDisposable
                 case 4: QueueAction(exit); break;
                 case 5: QueueAction(toggleClickThrough); break;
                 case 6: QueueAction(toggleStealthClock); break;
+                case 7: QueueAction(toggleIdleTextDim); break;
             }
         }, () =>
         {
@@ -139,6 +151,7 @@ internal sealed class NativeTrayIcon : IDisposable
         });
         menu.SetClickThrough(isClickThrough());
         menu.SetStealthClockMode(isStealthClock());
+        menu.SetIdleTextDim(isIdleTextDim());
         menu.ShowAt(anchor.X, anchor.Y, SystemTheme.IsDark());
     }
     public void Dispose()

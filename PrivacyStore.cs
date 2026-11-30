@@ -71,11 +71,13 @@ namespace OffWorkWidget
         internal enum Changes { None = 0, Balance = 1, Unlocks = 2, Parameters = 4 }
         readonly object writeQueueGate = new();
         Task writeQueueTail = Task.CompletedTask;
+        PrivacyStore? backgroundWriter;
         readonly string databasePath;
         internal event Action<Exception>? BackgroundWriteFailed;
 
-        // Each queued operation owns its connection: a SQLite busy wait must
-        // never hold the foreground connection or its native connection mutex.
+        // Background writes share one dedicated serialized writer connection so
+        // bursts never rebuild SQLite/WAL/DPAPI state per call while never holding
+        // the foreground connection mutex.
         internal async Task<T> WriteAsync<T>(Func<PrivacyStore, T> operation, Changes changes = Changes.Parameters)
         {
             if (databasePath == ":memory:") return operation(this);
@@ -85,8 +87,22 @@ namespace OffWorkWidget
                 if (db == IntPtr.Zero) throw new ObjectDisposedException(nameof(PrivacyStore));
                 pending = writeQueueTail.ContinueWith(_ =>
                 {
-                    using var writer = new PrivacyStore(databasePath, 0);
-                    return operation(writer);
+                    PrivacyStore writer;
+                    lock (writeQueueGate)
+                    {
+                        if (db == IntPtr.Zero) throw new ObjectDisposedException(nameof(PrivacyStore));
+                        writer = backgroundWriter ??= new PrivacyStore(databasePath, 0);
+                    }
+                    try { return operation(writer); }
+                    catch
+                    {
+                        lock (writeQueueGate)
+                        {
+                            if (ReferenceEquals(backgroundWriter, writer)) backgroundWriter = null;
+                        }
+                        try { writer.Dispose(); } catch { }
+                        throw;
+                    }
                 }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
                 // A failed operation is observed but does not poison later work.
                 writeQueueTail = pending.ContinueWith(done => { _ = done.Exception; },
@@ -281,7 +297,7 @@ namespace OffWorkWidget
         internal int Koi3DGrowthDays => Math.Clamp(ReadMetaInt("koi3d_growth_days"), 0, Koi3DMaxGrowthDays);
         internal int Koi3DSingleCompanionDays => Math.Max(Koi3DGrowthDays, ReadMetaInt("koi3d_single_companion_days"));
         // 管理员预览开关：设为 true 时开放全部隐藏变异鱼供测试，正式发版给用户前改回 false 即可恢复 2% 变异解锁
-        internal const bool Koi3DAdminUnlockAllRare = false;
+        internal static readonly bool Koi3DAdminUnlockAllRare = false;
 
         internal bool IsKoi3DRareUnlocked(int variant) =>
             variant is 4 or 5 && (Koi3DAdminUnlockAllRare || ReadMetaInt($"koi3d_rare_unlocked_{variant}") == 1 || LoadKoi3DBreedingState().FishVariants.Contains(variant));
@@ -1730,8 +1746,29 @@ namespace OffWorkWidget
         static void Check(int result) { if(result != 0) throw new IOException("隐私数据库操作失败，错误码：" + result); }
         public void Dispose()
         {
-            if (metaKey != null) { Array.Clear(metaKey, 0, metaKey.Length); metaKey = null; }
-            if (db != IntPtr.Zero) { Native.sqlite3_close(db); db = IntPtr.Zero; }
+            Task? closeTail = null;
+            PrivacyStore? writerToClose;
+            lock (writeQueueGate)
+            {
+                writerToClose = backgroundWriter;
+                backgroundWriter = null;
+                if (writerToClose != null) closeTail = writeQueueTail;
+                if (metaKey != null) { Array.Clear(metaKey, 0, metaKey.Length); metaKey = null; }
+                if (db != IntPtr.Zero) { Native.sqlite3_close(db); db = IntPtr.Zero; }
+            }
+            if (writerToClose != null)
+            {
+                if (closeTail == null || closeTail.IsCompleted)
+                {
+                    try { writerToClose.Dispose(); } catch { }
+                }
+                else
+                {
+                    // Close the dedicated background writer only after any in-flight queued write finishes.
+                    _ = closeTail.ContinueWith(_ => { try { writerToClose.Dispose(); } catch { } },
+                        CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
+                }
+            }
         }
         static class Native
         {

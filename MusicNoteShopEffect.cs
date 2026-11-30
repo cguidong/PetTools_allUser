@@ -14,6 +14,7 @@ public sealed partial class MainWindow
 {
     const int MusicNoteShopEffect = 24;
     const int MusicBarCount = AudioSpectrumMonitor.BandCount;
+    const double MusicBarBaseHeight = 48.0;
     static readonly string[] MusicNoteGlyphs = { "♪", "♫", "♩", "♬" };
     FontFamily? musicSymbolFont;
 
@@ -26,6 +27,8 @@ public sealed partial class MainWindow
 
     AudioSpectrumMonitor? musicAudioMonitor;
     readonly List<Border> musicBars = new(MusicBarCount);
+    readonly List<ScaleTransform> musicBarScales = new(MusicBarCount);
+    double musicLastLayoutW = -1, musicLastLayoutH = -1;
     readonly List<MusicNoteParticle> musicNotes = new();
     readonly float[] musicRawBands = new float[MusicBarCount];
     readonly double[] musicSmoothBands = new double[MusicBarCount];
@@ -67,15 +70,21 @@ public sealed partial class MainWindow
         musicAudioMonitor.Start();
 
         musicBars.Clear();
+        musicBarScales.Clear();
+        musicLastLayoutW = musicLastLayoutH = -1;
         for (int i = 0; i < MusicBarCount; i++)
         {
+            var scaleTf = new ScaleTransform { ScaleX = 1, ScaleY = 3.0 / MusicBarBaseHeight };
             var bar = new Border
             {
                 CornerRadius = new CornerRadius(2.5),
-                Height = 3,
+                Height = MusicBarBaseHeight,
+                RenderTransformOrigin = new Point(0.5, 1.0),
+                RenderTransform = scaleTf,
                 IsHitTestVisible = false
             };
             musicBars.Add(bar);
+            musicBarScales.Add(scaleTf);
             ambientEffects.Children.Add(bar);
         }
         ApplyMusicBarPalette(lightTheme);
@@ -109,12 +118,29 @@ public sealed partial class MainWindow
 
         foreach (var bar in musicBars) ambientEffects.Children.Remove(bar);
         musicBars.Clear();
+        musicBarScales.Clear();
+        musicLastLayoutW = musicLastLayoutH = -1;
 
         foreach (var note in musicNotes) ambientEffects.Children.Remove(note.Text);
         musicNotes.Clear();
 
         musicAudioMonitor?.Dispose();
         musicAudioMonitor = null;
+    }
+
+    void SyncMusicMonitorSleepState(bool pause)
+    {
+        if (!musicActive) return;
+        if (pause)
+        {
+            musicAudioMonitor?.Dispose();
+            musicAudioMonitor = null;
+        }
+        else if (musicAudioMonitor == null)
+        {
+            musicAudioMonitor = new AudioSpectrumMonitor();
+            musicAudioMonitor.Start();
+        }
     }
 
     void ApplyMusicBarPalette(bool lightTheme)
@@ -137,22 +163,25 @@ public sealed partial class MainWindow
     void LayoutMusicBars(double width, double height)
     {
         if (musicBars.Count == 0) return;
+        musicLastLayoutW = width;
+        musicLastLayoutH = height;
         double padX = Math.Clamp(width * 0.08, 16, 28);
         double areaW = Math.Max(40, width - padX * 2);
         double slotW = areaW / MusicBarCount;
         double barW = Math.Max(3.2, slotW * 0.56);
+        double topY = Math.Max(0, height - 6 - MusicBarBaseHeight);
         for (int i = 0; i < musicBars.Count; i++)
         {
             var bar = musicBars[i];
             bar.Width = barW;
             Canvas.SetLeft(bar, padX + i * slotW + (slotW - barW) * 0.5);
-            Canvas.SetTop(bar, Math.Max(0, height - 6 - bar.Height));
+            Canvas.SetTop(bar, topY);
         }
     }
 
     void AnimateMusicNoteEffect(object? sender, object args)
     {
-        if (windowSleepPaused) return;
+        if (windowSleepPaused || minimalIdleActive) return;
         if (disposed || exiting || !musicActive || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -165,10 +194,10 @@ public sealed partial class MainWindow
         }
 
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now < musicNextFrame) return;
+        if (now + 0.0015 < musicNextFrame) return;
         double dt = Math.Min(now - musicLastFrame, 0.05);
         musicLastFrame = now;
-        double frameInterval = (isDragging && dragMoved) ? (1d / 60) : batterySaverLowFps ? (1d / 30) : (1d / 60);
+        double frameInterval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : (1d / 60);
         musicNextFrame = Math.Max(musicNextFrame + frameInterval, now + frameInterval * 0.5);
 
         double width = surface.Width / PhysicalScale;
@@ -187,10 +216,12 @@ public sealed partial class MainWindow
         double opacityParam = musicParameters.Opacity / 100.0;
         double maxBarH = Math.Min(42, height * 0.22) * sizeParam;
 
+        if (Math.Abs(width - musicLastLayoutW) > 0.5 || Math.Abs(height - musicLastLayoutH) > 0.5)
+            LayoutMusicBars(width, height);
+
         double padX = Math.Clamp(width * 0.08, 16, 28);
         double areaW = Math.Max(40, width - padX * 2);
         double slotW = areaW / MusicBarCount;
-        double barW = Math.Max(3.2, slotW * 0.56);
 
         Point pointer = default;
         bool inside = !isDragging && TryGetHoverPoint(out pointer);
@@ -229,16 +260,15 @@ public sealed partial class MainWindow
                 if (dx < 42)
                     target = Math.Max(target, (1.0 - dx / 42.0) * 0.55);
             }
-            double lerp = hasAudio ? (target > musicSmoothBands[i] ? 0.56 : 0.22) : typingActive ? 0.32 : 0.14;
+            double baseLerp = hasAudio ? (target > musicSmoothBands[i] ? 0.56 : 0.22) : typingActive ? 0.32 : 0.14;
+            // Frame-rate independent exponential smoothing (matches baseLerp at 60Hz across 1-200Hz).
+            double lerp = 1.0 - Math.Pow(1.0 - baseLerp, Math.Max(0.001, dt) * 60.0);
             musicSmoothBands[i] += (target - musicSmoothBands[i]) * lerp;
 
             double bh = 3.0 + musicSmoothBands[i] * maxBarH;
             var bar = musicBars[i];
-            bar.Width = barW;
-            bar.Height = bh;
+            musicBarScales[i].ScaleY = bh / MusicBarBaseHeight;
             bar.Opacity = opacityParam;
-            Canvas.SetLeft(bar, padX + i * slotW + (slotW - barW) * 0.5);
-            Canvas.SetTop(bar, Math.Max(0, height - 6 - bh));
         }
 
         // Dynamic rate multiplier: audio FFT when playing; keyboard typing cadence when silent
@@ -250,7 +280,7 @@ public sealed partial class MainWindow
         musicSpawnCooldown -= dt;
         double countScale = 14.0 / Math.Max(4, musicParameters.Count);
         double spawnInterval = Math.Clamp((0.46 - rate * 0.14) * countScale, 0.035, 0.50);
-        if (musicSpawnCooldown <= 0 && musicNotes.Count < musicParameters.Count)
+        if (!isDragging && musicSpawnCooldown <= 0 && musicNotes.Count < musicParameters.Count)
         {
             int peakIdx = Random.Shared.Next(MusicBarCount);
             if (hasAudio || typingActive)

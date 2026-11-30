@@ -111,8 +111,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                     { SleepWithCancel(1500); continue; }
 
                     var fmt = *(WaveFormatEx*)formatPtr;
-                    bool isFloat = fmt.FormatTag == 3 ||
-                        (fmt.FormatTag == 0xFFFE && fmt.CbSize >= 22 && *(Guid*)((byte*)formatPtr + 24) == SubtypeIeeeFloat);
+                    bool isFloat = fmt.BitsPerSample == 32 && (fmt.FormatTag == 3 ||
+                        (fmt.FormatTag == 0xFFFE && fmt.CbSize >= 22 && *(Guid*)((byte*)formatPtr + 24) == SubtypeIeeeFloat));
                     bool isPcm16 = fmt.BitsPerSample == 16 && (fmt.FormatTag == 1 ||
                         (fmt.FormatTag == 0xFFFE && fmt.CbSize >= 22 && *(Guid*)((byte*)formatPtr + 24) == SubtypePcm));
                     int channels = Math.Max(1, (int)fmt.Channels);

@@ -97,7 +97,8 @@ internal static class CompositorWindowCapture
     // The compositor only delivers frames when content changes, so an uncapped
     // source costs nothing while static and delivers the first change on the next
     // display frame instead of waiting for a throttle window.
-    const int FrameIntervalMilliseconds = 0, FastFrameIntervalMilliseconds = 0, FailureRetryMilliseconds = 5000, DisposedRetryMilliseconds = 250;
+    const int FrameIntervalMilliseconds = 16, FastFrameIntervalMilliseconds = 8, FailureRetryMilliseconds = 5000, DisposedRetryMilliseconds = 250;
+    internal static volatile bool HostMoving;
     static readonly Timer reaper = new Timer(_ => Reap(), null, 1000, 1000);
     static long cachedPixels;
     static string? lastError;
@@ -321,6 +322,7 @@ internal static class CompositorWindowCapture
             Volatile.Write(ref closed, true);
             Volatile.Write(ref lastError, error.Message);
             if (GlassProfile.Enabled) GlassProfile.Event("source-fail " + ClassName(Handle) + " " + error.GetType().Name);
+            if (IsDeviceLost(error)) ResetSharedDevice();
             Dispose("failure-" + error.GetType().Name, deferRelease);
         }
         internal bool IsStarting => !Volatile.Read(ref disposed) && !Volatile.Read(ref closed) &&
@@ -394,6 +396,7 @@ internal static class CompositorWindowCapture
                 {
                     var border = newSession.As<IGraphicsCaptureSession3>();
                     try { border.IsBorderRequired = false; }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException || ex is COMException) { }
                     finally { if (Marshal.IsComObject(border)) Marshal.ReleaseComObject(border); }
                 }
                 lock (sync)
@@ -511,7 +514,10 @@ internal static class CompositorWindowCapture
                         if (!cropDisabled && region != null &&
                             WindowBackdropCapture.TryGetCaptureOrigin(Handle, size.Width, size.Height, out int originX, out int originY))
                         {
-                            const int cropMargin = 256;
+                            // Keep a generous stationary margin (96px) so fast background window drags
+                            // stay inside the cropped WGC frame without 150ms freezes/wallpaper flashes,
+                            // and cap moving margin at 128px since DesktopGlassSource already pads 160px.
+                            int cropMargin = HostMoving ? 128 : 96;
                             pixelWidth = Math.Min(validWidth, region.Width + cropMargin * 2);
                             pixelHeight = Math.Min(validHeight, region.Height + cropMargin * 2);
                             left = Math.Clamp(region.X - originX - cropMargin, 0, validWidth - pixelWidth);
@@ -676,9 +682,44 @@ internal static class CompositorWindowCapture
             try { timing.MinUpdateInterval = TimeSpan.FromMilliseconds(milliseconds).Ticks; }
             finally { if (Marshal.IsComObject(timing)) Marshal.ReleaseComObject(timing); }
         }
-        catch (Exception error) when (error is COMException || error is InvalidCastException || error is NotImplementedException)
+        catch (Exception error) when (error is COMException || error is UnauthorizedAccessException || error is InvalidCastException || error is NotImplementedException)
         { /* Older capture implementations retain the CPU readback limit. */ }
     }
+    static bool IsDeviceLost(Exception error)
+    {
+        for (Exception? current = error; current != null; current = current.InnerException)
+        {
+            uint hr = unchecked((uint)current.HResult);
+            if (hr is 0x887A0005u /* DXGI_ERROR_DEVICE_REMOVED */
+                or 0x887A0006u /* DXGI_ERROR_DEVICE_HUNG */
+                or 0x887A0007u /* DXGI_ERROR_DEVICE_RESET */)
+                return true;
+        }
+        return false;
+    }
+
+    internal static void ResetSharedDevice()
+    {
+        IDirect3DDevice? stale;
+        lock (sharedDeviceLock)
+        {
+            stale = sharedCaptureDevice;
+            sharedCaptureDevice = null;
+        }
+        // Release all active capture sources BEFORE disposing the shared D3D11 device so
+        // in-flight ReadFramesAsync workers never dereference a disposed native device.
+        ReleaseAll();
+        if (stale != null)
+        {
+            if (GlassProfile.Enabled) GlassProfile.Event("shared-d3d-reset");
+            _ = Task.Run(async () =>
+            {
+                try { await Task.Delay(250).ConfigureAwait(false); stale.Dispose(); }
+                catch { }
+            });
+        }
+    }
+
     static IDirect3DDevice? GetOrCreateSharedDevice()
     {
         var existing = Volatile.Read(ref sharedCaptureDevice);
@@ -696,7 +737,14 @@ internal static class CompositorWindowCapture
         IntPtr native = IntPtr.Zero, context = IntPtr.Zero, dxgi = IntPtr.Zero, wrapped = IntPtr.Zero, multithread = IntPtr.Zero;
         try
         {
-            Marshal.ThrowExceptionForHR(D3D11CreateDevice(IntPtr.Zero, 1, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out native, out _, out context));
+            int hr = D3D11CreateDevice(IntPtr.Zero, 1 /* HARDWARE */, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out native, out _, out context);
+            if (hr < 0)
+            {
+                if (context != IntPtr.Zero) { Marshal.Release(context); context = IntPtr.Zero; }
+                if (native != IntPtr.Zero) { Marshal.Release(native); native = IntPtr.Zero; }
+                hr = D3D11CreateDevice(IntPtr.Zero, 5 /* WARP */, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out native, out _, out context);
+            }
+            Marshal.ThrowExceptionForHR(hr);
             var mtIid = new Guid("9b7e4e00-342c-4106-a19f-4f2704f689f0");
             if (Marshal.QueryInterface(context, ref mtIid, out multithread) >= 0 && multithread != IntPtr.Zero)
             {
@@ -715,6 +763,46 @@ internal static class CompositorWindowCapture
             if (dxgi != IntPtr.Zero) Marshal.Release(dxgi);
             if (context != IntPtr.Zero) Marshal.Release(context);
             if (native != IntPtr.Zero) Marshal.Release(native);
+        }
+    }
+
+    internal static async Task<bool> RequestBorderlessAccessAsync()
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return false;
+        try
+        {
+            if (!Windows.Foundation.Metadata.ApiInformation.IsTypePresent("Windows.Graphics.Capture.GraphicsCaptureAccess"))
+                return false;
+            var op = CreateBorderlessAccessOperation();
+            if (op == null) return false;
+            var status = await op;
+            return status == Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus.Allowed;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    static unsafe Windows.Foundation.IAsyncOperation<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>? CreateBorderlessAccessOperation()
+    {
+        IntPtr name = IntPtr.Zero, factory = IntPtr.Zero, opPtr = IntPtr.Zero;
+        try
+        {
+            const string className = "Windows.Graphics.Capture.GraphicsCaptureAccess";
+            if (WindowsCreateString(className, (uint)className.Length, out name) < 0 || name == IntPtr.Zero) return null;
+            var iid = new Guid("743ED370-06EC-5040-A58A-901F0F757095"); // IGraphicsCaptureAccessStatics
+            if (RoGetActivationFactory(name, ref iid, out factory) < 0 || factory == IntPtr.Zero) return null;
+            IntPtr slot = ((IntPtr*)*(IntPtr*)factory)[6]; // RequestAccessAsync(GraphicsCaptureAccessKind, IAsyncOperation**)
+            int hr = ((delegate* unmanaged[Stdcall]<IntPtr, int, out IntPtr, int>)slot)(factory, 0 /* Borderless */, out opPtr);
+            if (hr < 0 || opPtr == IntPtr.Zero) return null;
+            return MarshalInterface<Windows.Foundation.IAsyncOperation<Windows.Security.Authorization.AppCapabilityAccess.AppCapabilityAccessStatus>>.FromAbi(opPtr);
+        }
+        finally
+        {
+            if (opPtr != IntPtr.Zero) Marshal.Release(opPtr);
+            if (factory != IntPtr.Zero) Marshal.Release(factory);
+            if (name != IntPtr.Zero) WindowsDeleteString(name);
         }
     }
 

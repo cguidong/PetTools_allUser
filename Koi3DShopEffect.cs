@@ -174,9 +174,9 @@ public sealed partial class MainWindow
     {
         if (koi3DHungerEvaluationPending || disposed || exiting) return;
         koi3DHungerEvaluationPending = true;
-        var snapshot = CloneSettings(settings);
         try
         {
+            var snapshot = CloneSettings(settings);
             bool changed = await privacy.WriteAsync(writer => writer.EvaluateKoi3DHunger(snapshot), PrivacyStore.Changes.None);
             if (changed && !disposed && !exiting && koi3DRenderer != null)
                 koi3DRenderer.UpdateColony(ApplyCompactColonyScale(privacy.GetKoi3DActiveColony()), Koi3DSingleFishFamiliarity);
@@ -201,21 +201,21 @@ public sealed partial class MainWindow
             if (!koi3DRenderer.IsBirthCeremonyActive)
             {
                 var colonyUpd = ResolveKoi3DColony();
-                koi3DParameters = parameters with { Size = colonyUpd[0].Scale };
+                koi3DParameters = parameters with { Count = 12, Speed = 1.0, Size = colonyUpd[0].Scale };
                 koi3DRenderer.UpdateColony(colonyUpd, Koi3DSingleFishFamiliarity);
             }
             else
             {
-                koi3DParameters = parameters with { Size = koi3DParameters.Size };
+                koi3DParameters = parameters with { Count = 12, Speed = 1.0, Size = koi3DParameters.Size };
             }
             SyncKoi3DGlassPause(koi3DParameters.Opacity);
             return;
         }
         var colony = ResolveKoi3DColony();
-        koi3DParameters = parameters with { Size = colony[0].Scale };
+        koi3DParameters = parameters with { Count = 12, Speed = 1.0, Size = colony[0].Scale };
 
-        int renderW = EffectiveScale <= 0.82 ? 576 : Koi3DRenderWidth;
-        int renderH = EffectiveScale <= 0.82 ? 324 : Koi3DRenderHeight;
+        int renderW = EffectiveScale <= 0.65 ? 448 : EffectiveScale <= 0.82 ? 576 : Koi3DRenderWidth;
+        int renderH = EffectiveScale <= 0.65 ? 252 : EffectiveScale <= 0.82 ? 324 : Koi3DRenderHeight;
         koi3DRenderer = new Koi3DAquariumRenderer(renderW, renderH);
         if (width > 32 && height > 32)
             koi3DRenderer.SetDisplayAspect((float)Math.Clamp(width / height, 0.85, 3.2));
@@ -303,11 +303,11 @@ public sealed partial class MainWindow
     async void QueueKoi3DFeed(Koi3DAquariumRenderer renderer, bool needDailyFeed)
     {
         if (disposed || exiting || koi3DRenderer != renderer || shopEffectPreview.HasValue) return;
-        var snapshot = CloneSettings(settings);
-        int todayDay = DateTime.Today.DayOfYear;
         koi3DFeedWritesPending++;
         try
         {
+            var snapshot = CloneSettings(settings);
+            int todayDay = DateTime.Today.DayOfYear;
             var result = await privacy.WriteAsync(writer =>
             {
                 writer.RecordKoi3DFeedInteraction();
@@ -332,10 +332,17 @@ public sealed partial class MainWindow
 
     void AnimateKoi3DEffect(object? sender, object args)
     {
-        if (windowSleepPaused) { koi3DRenderer?.CancelBreachApproach(); koi3DRenderer?.SetHungryFishAway(false); koi3DHungryWindow?.Suspend(); return; }
-        if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+        if (disposed || exiting || !uiSettings.AnimationsEnabled)
         {
             ClearAmbientShopEffects();
+            return;
+        }
+        if (windowSleepPaused || minimalIdleActive || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+        {
+            koi3DLastFrame = elapsed.Elapsed.TotalSeconds;
+            koi3DRenderer?.CancelBreachApproach();
+            koi3DRenderer?.SetHungryFishAway(false);
+            koi3DHungryWindow?.Suspend();
             return;
         }
         if (koi3DRenderer == null || koi3DImage == null) return;
@@ -346,14 +353,9 @@ public sealed partial class MainWindow
             return;
         }
 
-        if (windowSleepPaused)
-        {
-            koi3DLastFrame = elapsed.Elapsed.TotalSeconds;
-            return;
-        }
-
         // Desktop capture can become ready after the first aquarium frame.
-        if (!koi3DPausedGlass && koi3DParameters.Opacity >= 100 && desktopSource.IsReady)
+        // Never pause desktopSource mid-drag because desktopSource's Rendering tick drives drag motion.
+        if (!isDragging && !koi3DPausedGlass && koi3DParameters.Opacity >= 100 && desktopSource.IsReady)
             SyncKoi3DGlassPause(koi3DParameters.Opacity);
 
         // Opaque water suspends the glass render callback that normally reveals the preview host.
@@ -366,7 +368,7 @@ public sealed partial class MainWindow
             koi3DRenderer.TryPresentOnUiThread();
 
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now < koi3DNextFrame) return;
+        if (now + 0.0015 < koi3DNextFrame) return;
         float dt = (float)Math.Min(now - koi3DLastFrame, 0.05);
         koi3DLastFrame = now;
         double frameInterval = batterySaverLowFps ? (1d / 30) : Koi3DFrameInterval;
@@ -421,6 +423,7 @@ public sealed partial class MainWindow
         { return; }
         if (!hungryEnabled)
         {
+            koi3DRenderer?.SetHungerAnticipation(0f);
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
             if (koi3DHungryWindow != null)
@@ -451,7 +454,14 @@ public sealed partial class MainWindow
         }
         catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is InvalidOperationException)
         { return; }
-        double hungryHours = (DateTimeOffset.UtcNow - koi3DLastFeedUtcCached).TotalHours;
+        double hungryHours = koi3DLastFeedUtcCached == DateTimeOffset.MinValue
+            ? 0
+            : Math.Max(0, (DateTimeOffset.UtcNow - koi3DLastFeedUtcCached).TotalHours);
+        double reminderHours = Koi3DHungerPolicy.ReminderStartHours(followHours);
+        float anticipation = koi3DLastFeedUtcCached == DateTimeOffset.MinValue || reminderHours <= 0
+            ? 0f
+            : (float)Math.Clamp((hungryHours - reminderHours * 0.5) / Math.Max(0.25, reminderHours * 0.5), 0.0, 1.0);
+        koi3DRenderer?.SetHungerAnticipation(anticipation);
         var mode = Koi3DHungerPolicy.ModeAt(hungryHours, followHours);
         if (mode == Koi3DHungryMode.None || koi3DHungryWindow?.IsReturningToTank == true)
         {

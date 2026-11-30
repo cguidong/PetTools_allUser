@@ -170,9 +170,11 @@ internal static unsafe class DxgiDesktopCapture
                                                 (d3dContext, stagingTex, 0, 0, 0, 0, desktopTex, 0, &directBox);
                                             copiedDirectly = true;
                                         }
-                                        // Only refresh full-screen backup texture on first frame, format/size change, or every 250ms
+                                        // Refresh full-screen backup texture on first frame, format/size change,
+                                        // active drag (prevents 250ms time-travel over 30fps video on timeout), or every 250ms.
                                         if (!hasValidDesktopFrame || lastDesktopTex == IntPtr.Zero ||
                                             lastDesktopTexW != desktopW || lastDesktopTexH != desktopH || lastDesktopTexFormat != desktopFormat ||
+                                            CompositorWindowCapture.HostMoving || !copiedDirectly ||
                                             now - lastFullCopyTick >= 250)
                                         {
                                             EnsureDesktopCopyLocked(desktopW, desktopH, desktopFormat);
@@ -200,7 +202,8 @@ internal static unsafe class DxgiDesktopCapture
                     }
                     if (unsupportedFormat)
                     {
-                        ReleaseAllLocked(now + 10_000);
+                        // HDR/non-BGRA8 display: back off 60s instead of churning D3D11 devices every 10s.
+                        ReleaseAllLocked(now + 60_000);
                         return false;
                     }
                 }
@@ -293,7 +296,9 @@ internal static unsafe class DxgiDesktopCapture
             catch (Exception ex)
             {
                 LogStatusOnce("exception " + ex.GetType().Name + ": " + ex.Message);
-                ReleaseAllLocked(Environment.TickCount64 + 5000);
+                uint hr = unchecked((uint)ex.HResult);
+                long backoffMs = hr == 0x887A0004u /* DXGI_ERROR_UNSUPPORTED */ ? 60_000 : 5000;
+                ReleaseAllLocked(Environment.TickCount64 + backoffMs);
                 return false;
             }
         }
@@ -315,6 +320,8 @@ internal static unsafe class DxgiDesktopCapture
             return false;
         }
 
+        bool sawUnsupported = false;
+        bool matchedRect = false;
         try
         {
             for (uint aIdx = 0; ; aIdx++)
@@ -340,8 +347,9 @@ internal static unsafe class DxgiDesktopCapture
                                 continue;
                             if (x < desc.Left || y < desc.Top || x + width > desc.Right || y + height > desc.Bottom)
                                 continue;
+                            matchedRect = true;
 
-                            // Found the exact monitor & adapter covering this rectangle!
+                            // Found a monitor & adapter covering this rectangle; probe duplication cleanly.
                             IntPtr dev = IntPtr.Zero, ctx = IntPtr.Zero;
                             int dhr = D3D11CreateDevice(adapter, D3dDriverTypeUnknown, IntPtr.Zero, D3d11CreateDeviceBgraSupport,
                                 IntPtr.Zero, 0, D3d11SdkVersion, out dev, out _, out ctx);
@@ -358,13 +366,17 @@ internal static unsafe class DxgiDesktopCapture
                             try
                             {
                                 if (Marshal.QueryInterface(output, ref out1Iid, out output1) != 0 || output1 == IntPtr.Zero)
-                                    throw new InvalidOperationException("IDXGIOutput1 unavailable");
+                                    continue;
                                 int dupHr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)Slot(output1, Output1DuplicateOutputSlot))
                                     (output1, dev, &dupl);
                                 if (dupHr != 0 || dupl == IntPtr.Zero)
                                 {
                                     LogStatusOnce($"fail DuplicateOutput hr=0x{dupHr:X8} adapter={aIdx} output={oIdx}");
-                                    throw new InvalidOperationException($"DuplicateOutput failed 0x{dupHr:X8}");
+                                    uint uhr = unchecked((uint)dupHr);
+                                    if (uhr is 0x887A0004u /* DXGI_ERROR_UNSUPPORTED */ or 0x80070005u /* E_ACCESSDENIED */)
+                                        sawUnsupported = true;
+                                    // Continue probing remaining outputs/adapters (critical on hybrid-GPU laptops).
+                                    continue;
                                 }
 
                                 d3dDevice = dev; dev = IntPtr.Zero;
@@ -400,8 +412,9 @@ internal static unsafe class DxgiDesktopCapture
             Marshal.Release(factory);
         }
 
-        // Rectangle straddles monitors or rotated display -> brief 120ms backoff to avoid 144-200Hz adapter enumeration thrash
-        Volatile.Write(ref retryAfterTick, Environment.TickCount64 + 120);
+        // Unsupported GPU/RDP/no-GPU -> 60s backoff; matched monitor failed -> 10s; straddling monitors -> brief 120ms backoff.
+        long nextBackoffMs = sawUnsupported ? 60_000 : matchedRect ? 10_000 : 120;
+        Volatile.Write(ref retryAfterTick, Environment.TickCount64 + nextBackoffMs);
         return false;
     }
 

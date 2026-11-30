@@ -37,6 +37,27 @@ public sealed partial class MainWindow
         Save(false);
     }
 
+    void ToggleIdleTextDim()
+    {
+        if (exiting || disposed) return;
+        bool next = !settings.IdleTextDimEnabled;
+        settings.IdleTextDimEnabled = next;
+        int? fallbackOpacity = null;
+        if (next && settings.IdleTextOpacity >= 100 && !settings.IdleMinimalMode && !settings.HideAllText)
+        {
+            settings.IdleTextOpacity = 50;
+            fallbackOpacity = 50;
+        }
+        if (presentation.PreviewMinimalIdleActive.HasValue) presentation.PreviewMinimalIdleActive = null;
+        if (presentation.PreviewIdleTextOpacity.HasValue) presentation.SetPreviewIdleTextOpacity(null);
+        ClearAppearancePreviewWake();
+        pointerLeaveIdleTimer?.Stop();
+        cardPointerInside = IsCursorOverWidget();
+        UpdateTextIdleOpacity();
+        if (settingsBuild == null) settingsWindow?.RefreshIdleTextDim(settings.IdleTextDimEnabled, fallbackOpacity);
+        Save(false);
+    }
+
     const int StealthHotkeyId = 0x5950;
     bool stealthHotkeyRegistered;
 
@@ -118,10 +139,10 @@ public sealed partial class MainWindow
     void ShowWidget()
     {
         if (exiting || disposed) return;
+        hiddenForFullscreen = false;
         Diag("show");
         EnsureWidgetOnScreen();
         native.Show();
-        if (!koi3DPausedGlass && !windowSleepPaused) desktopSource.Resume();
         timer.Interval = TimeSpan.FromMilliseconds(100);
         ApplyMouseClickThrough();
         UpdateHoverDragMonitor();
@@ -132,13 +153,23 @@ public sealed partial class MainWindow
             SetWindowPos(hwnd, new IntPtr(settings.Topmost ? -1 : -2) /* HWND_TOPMOST / HWND_NOTOPMOST */, 0, 0, 0, 0, 0x0001 | 0x0002 /* SWP_NOSIZE | SWP_NOMOVE */);
         }
         catch { }
+        UpdateWindowSleepState(force: true);
+        if (!koi3DPausedGlass && !windowSleepPaused) desktopSource.Resume();
+    }
+
+    void OnTrayPrimaryAction()
+    {
+        if (exiting || disposed) return;
+        if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) ShowWidget();
+        else OpenSettings();
     }
 
     void CreateTray(string path)
     {
-        tray = new NativeTrayIcon(hwnd, path, ShowWidget, OpenSettings, () => { exitReason = "tray-menu"; Exit(); },
+        tray = new NativeTrayIcon(hwnd, path, OnTrayPrimaryAction, ShowWidget, OpenSettings, () => { exitReason = "tray-menu"; Exit(); },
             ToggleMouseClickThrough, () => settings.MouseClickThrough,
-            ToggleStealthClockMode, () => settings.StealthClockMode);
+            ToggleStealthClockMode, () => settings.StealthClockMode,
+            ToggleIdleTextDim, () => settings.IdleTextDimEnabled);
     }
 
     static Settings CloneSettings(Settings s)
@@ -173,6 +204,7 @@ public sealed partial class MainWindow
             CompactCardWithoutPet = s.CompactCardWithoutPet,
             ShowStatsCard = s.ShowStatsCard,
             IdleTextDimEnabled = s.IdleTextDimEnabled,
+            IdleMinimalMode = s.IdleMinimalMode,
             HideAllText = s.HideAllText,
             IdleTextOpacity = Math.Clamp(s.IdleTextOpacity, 0, 100),
             UseChinaHolidays = s.UseChinaHolidays,

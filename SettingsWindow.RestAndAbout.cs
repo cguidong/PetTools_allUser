@@ -50,8 +50,8 @@ namespace OffWorkWidget.WinUI
             {
                 Content = "检查更新", Height = 30, MinWidth = 76, Padding = new Thickness(12, 0, 12, 0),
                 CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0),
-                Background = inputBackgroundBrush, Foreground = accentBlue,
-                FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Background = inputBackgroundBrush, Foreground = inkBrush,
+                FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
                 VerticalAlignment = VerticalAlignment.Center
             };
             checkNowButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
@@ -175,13 +175,13 @@ namespace OffWorkWidget.WinUI
             {
                 Content = "立即更新", Height = 34, HorizontalAlignment = HorizontalAlignment.Stretch,
                 CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(0),
-                Background = accentBlue, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White),
-                FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
+                Background = footerSaveBgBrush, Foreground = footerSaveFgBrush,
+                FontSize = 13, FontWeight = Microsoft.UI.Text.FontWeights.Medium
             };
-            updateButton.Resources.SetResource("ButtonBackgroundPointerOver", updateBtnHoverBrush);
-            updateButton.Resources.SetResource("ButtonBackgroundPressed", updateBtnPressedBrush);
-            updateButton.Resources.SetResource("ButtonForegroundPointerOver", new SolidColorBrush(Microsoft.UI.Colors.White));
-            updateButton.Resources.SetResource("ButtonForegroundPressed", new SolidColorBrush(Microsoft.UI.Colors.White));
+            updateButton.Resources.SetResource("ButtonBackgroundPointerOver", footerSaveHoverBrush);
+            updateButton.Resources.SetResource("ButtonBackgroundPressed", footerSavePressedBrush);
+            updateButton.Resources.SetResource("ButtonForegroundPointerOver", footerSaveFgBrush);
+            updateButton.Resources.SetResource("ButtonForegroundPressed", footerSaveFgBrush);
             updateButton.Click += (_, __) =>
             {
                 if (updateService == null) return;
@@ -256,6 +256,153 @@ namespace OffWorkWidget.WinUI
                 Visibility = Visibility.Collapsed
             };
             body.Children.Add(errorBanner);
+
+            // Contact Author card at the bottom of About
+            body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+            var contactStack = new StackPanel { Spacing = 8 };
+            var contactHeader = new StackPanel { Spacing = 2 };
+            contactHeader.Children.Add(new TextBlock
+            {
+                Text = "联系作者", FontSize = 13, FontFamily = AppTypography.Ui,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush,
+                IsTextScaleFactorEnabled = false
+            });
+            contactHeader.Children.Add(new TextBlock
+            {
+                Text = "有建议、定制想法或遇到问题，欢迎随时来信", FontSize = 11.5, Foreground = subInkBrush,
+                TextWrapping = TextWrapping.Wrap, IsTextScaleFactorEnabled = false
+            });
+            contactStack.Children.Add(contactHeader);
+
+            const string authorEmail = "hi@youpan.dpdns.org";
+            var emailRow = new Grid { ColumnSpacing = 8 };
+            emailRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            emailRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            emailRow.Children.Add(new TextBlock
+            {
+                Text = authorEmail, FontSize = 12.5, FontFamily = AppTypography.Numeric,
+                Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center,
+                IsTextSelectionEnabled = true, TextTrimming = TextTrimming.CharacterEllipsis,
+                IsTextScaleFactorEnabled = false
+            });
+            var copiedCheckBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 22, 163, 74));
+            var copyFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) };
+            var copySlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(200) };
+            var copyLabelIdle = new TextBlock
+            {
+                Text = "复制邮箱", FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                Foreground = inkBrush, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false,
+                Opacity = 1, Translation = System.Numerics.Vector3.Zero
+            };
+            var copyLabelDone = new TextBlock
+            {
+                FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                Foreground = inkBrush, HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false,
+                Opacity = 0, Translation = new System.Numerics.Vector3(0f, 4.5f, 0f)
+            };
+            copyLabelDone.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "✓ ", Foreground = copiedCheckBrush });
+            copyLabelDone.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "已复制", Foreground = inkBrush });
+            var copyLabelHost = new Grid { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            copyLabelHost.Children.Add(copyLabelIdle);
+            copyLabelHost.Children.Add(copyLabelDone);
+
+            var copyBgTransition = new BrushTransition { Duration = TimeSpan.FromMilliseconds(220) };
+            var copyPillBorder = new Border
+            {
+                Height = 28, MinWidth = 80, Padding = new Thickness(12, 0, 12, 0),
+                CornerRadius = new CornerRadius(14),
+                Background = inputBackgroundBrush,
+                BackgroundTransition = copyBgTransition,
+                Child = copyLabelHost
+            };
+            var transparentBtnBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
+            var copyEmailButton = new Button
+            {
+                Content = copyPillBorder, Padding = new Thickness(0), MinWidth = 0, MinHeight = 0,
+                CornerRadius = new CornerRadius(14), BorderThickness = new Thickness(0),
+                Background = transparentBtnBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            copyEmailButton.Resources.SetResource("ButtonBackgroundPointerOver", transparentBtnBrush);
+            copyEmailButton.Resources.SetResource("ButtonBackgroundPressed", transparentBtnBrush);
+
+            bool copyShowingDone = false;
+            bool copyPointerOver = false;
+            void SyncCopyPillBrush()
+            {
+                bool isDark = root.ActualTheme == ElementTheme.Dark;
+                copiedCheckBrush.Color = isDark
+                    ? Windows.UI.Color.FromArgb(255, 74, 222, 128)
+                    : Windows.UI.Color.FromArgb(255, 22, 163, 74);
+                copyPillBorder.BackgroundTransition = animationSettings.AnimationsEnabled ? copyBgTransition : null;
+                copyPillBorder.Background = copyShowingDone
+                    ? restPresetSelectionBrush
+                    : (copyPointerOver ? timeHoverBrush : inputBackgroundBrush);
+            }
+            root.ActualThemeChanged += (_, __) => { if (!windowClosed) SyncCopyPillBrush(); };
+            copyEmailButton.PointerEntered += (_, __) => { copyPointerOver = true; SyncCopyPillBrush(); };
+            copyEmailButton.PointerExited += (_, __) => { copyPointerOver = false; SyncCopyPillBrush(); };
+
+            void SetCopyVisualState(bool copied)
+            {
+                copyShowingDone = copied;
+                bool anim = animationSettings.AnimationsEnabled;
+                copyLabelIdle.OpacityTransition = anim ? copyFade : null;
+                copyLabelDone.OpacityTransition = anim ? copyFade : null;
+                copyLabelIdle.TranslationTransition = anim ? copySlide : null;
+                copyLabelDone.TranslationTransition = anim ? copySlide : null;
+                copyLabelIdle.Opacity = copied ? 0 : 1;
+                copyLabelIdle.Translation = copied ? new System.Numerics.Vector3(0f, -4.5f, 0f) : System.Numerics.Vector3.Zero;
+                copyLabelDone.Opacity = copied ? 1 : 0;
+                copyLabelDone.Translation = copied ? System.Numerics.Vector3.Zero : new System.Numerics.Vector3(0f, 4.5f, 0f);
+                SyncCopyPillBrush();
+            }
+
+            var copyResetTimer = DispatcherQueue.CreateTimer();
+            copyResetTimer.Interval = TimeSpan.FromMilliseconds(1800);
+            copyResetTimer.IsRepeating = false;
+            copyResetTimer.Tick += (_, __) =>
+            {
+                if (!windowClosed) SetCopyVisualState(false);
+            };
+            Closed += (_, __) => copyResetTimer.Stop();
+            copyEmailButton.Click += (_, __) =>
+            {
+                PopSoftPill(copyEmailButton);
+                try
+                {
+                    var pkg = new Windows.ApplicationModel.DataTransfer.DataPackage();
+                    pkg.SetText(authorEmail);
+                    Windows.ApplicationModel.DataTransfer.Clipboard.SetContent(pkg);
+                    SetCopyVisualState(true);
+                    copyResetTimer.Stop();
+                    copyResetTimer.Start();
+                }
+                catch { }
+            };
+            Grid.SetColumn(copyEmailButton, 1);
+            emailRow.Children.Add(copyEmailButton);
+            contactStack.Children.Add(new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = inputBackgroundBrush,
+                Padding = new Thickness(12, 6, 6, 6),
+                Child = emailRow
+            });
+            body.Children.Add(contactStack);
+            body.Children.Add(new TextBlock
+            {
+                Text = "有盼为个人独立免费软件，仅通过 Microsoft Store 与官方页面免费提供；如为付费购得，请及时申请退款。",
+                FontSize = 11,
+                Foreground = subInkBrush,
+                Opacity = 0.78,
+                TextWrapping = TextWrapping.Wrap,
+                LineHeight = 17,
+                Margin = new Thickness(2, 2, 2, 0),
+                IsTextScaleFactorEnabled = false
+            });
 
             void ApplySnapshot(UpdateUiSnapshot snap)
             {
@@ -831,15 +978,88 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(fromColumn, 0); adjustGrid.Children.Add(fromColumn);
             Grid.SetColumn(toColumn, 1); adjustGrid.Children.Add(toColumn);
 
-            var type = new ComboBox { Height = 38, FontSize = 13.5, FontFamily = AppTypography.Ui, Background = inputBackgroundBrush, Foreground = inkBrush, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(9), HorizontalAlignment = HorizontalAlignment.Stretch };
-            type.Resources.SetResource("ComboBoxBackgroundPointerOver", timeHoverBrush);
-            type.Resources.SetResource("ComboBoxBackgroundPressed", timePressedBrush);
-            type.Items.Add("休息"); type.Items.Add("上班"); type.SelectedIndex = 0;
-            Grid.SetRow(type, 1); Grid.SetColumn(type, 0); adjustGrid.Children.Add(type);
+            bool adjustIsWorkday = false;
+            var typeTrack = new Border
+            {
+                Height = 36,
+                Background = inputBackgroundBrush,
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(3),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            var typeHost = new Grid();
+            var typeThumb = new Border
+            {
+                Background = restPresetSelectionBrush,
+                BorderBrush = restPresetBorderBrush,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                HorizontalAlignment = HorizontalAlignment.Left,
+                VerticalAlignment = VerticalAlignment.Stretch,
+                IsHitTestVisible = false
+            };
+            var typeThumbSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(220) };
+            var typeCols = new Grid { ColumnSpacing = 3 };
+            typeCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            typeCols.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Button MakeTypeTab(string text, int col)
+            {
+                var btn = new Button
+                {
+                    Content = new TextBlock
+                    {
+                        Text = text, FontFamily = AppTypography.Ui, FontSize = 13,
+                        FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                        HorizontalAlignment = HorizontalAlignment.Center,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        IsTextScaleFactorEnabled = false
+                    },
+                    MinHeight = 0, MinWidth = 0,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    HorizontalContentAlignment = HorizontalAlignment.Center,
+                    VerticalContentAlignment = VerticalAlignment.Center,
+                    Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                    BorderThickness = new Thickness(0),
+                    CornerRadius = new CornerRadius(7),
+                    UseSystemFocusVisuals = false
+                };
+                btn.Resources.SetResource("ButtonBackgroundPointerOver", new SolidColorBrush(Microsoft.UI.Colors.Transparent));
+                btn.Resources.SetResource("ButtonBackgroundPressed", new SolidColorBrush(Microsoft.UI.Colors.Transparent));
+                Grid.SetColumn(btn, col);
+                typeCols.Children.Add(btn);
+                return btn;
+            }
+            var restTabBtn = MakeTypeTab("休息", 0);
+            var workTabBtn = MakeTypeTab("上班", 1);
+            typeHost.Children.Add(typeThumb);
+            typeHost.Children.Add(typeCols);
+            typeTrack.Child = typeHost;
 
-            var add = new Button { Content = "应用安排", Height = 38, FontSize = 13.5, FontFamily = AppTypography.Ui, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(9), Background = accentBlue, Foreground = new SolidColorBrush(Microsoft.UI.Colors.White), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Stretch };
-            add.Resources.SetResource("ButtonBackgroundPointerOver", updateBtnHoverBrush);
-            add.Resources.SetResource("ButtonBackgroundPressed", updateBtnPressedBrush);
+            void SyncTypeSeg(bool animate)
+            {
+                if (restTabBtn.Content is TextBlock rt) rt.Foreground = !adjustIsWorkday ? inkBrush : subInkBrush;
+                if (workTabBtn.Content is TextBlock wt) wt.Foreground = adjustIsWorkday ? inkBrush : subInkBrush;
+                double w = typeHost.ActualWidth;
+                if (w > 10)
+                {
+                    double half = Math.Max(0, (w - 3) / 2.0);
+                    typeThumb.Width = half;
+                    typeThumb.TranslationTransition = animate && animationSettings.AnimationsEnabled ? typeThumbSlide : null;
+                    typeThumb.Translation = new System.Numerics.Vector3(adjustIsWorkday ? (float)(half + 3.0) : 0f, 0f, 0f);
+                }
+            }
+            restTabBtn.Click += (_, __) => { if (!adjustIsWorkday) return; adjustIsWorkday = false; SyncTypeSeg(animate: true); };
+            workTabBtn.Click += (_, __) => { if (adjustIsWorkday) return; adjustIsWorkday = true; SyncTypeSeg(animate: true); };
+            typeHost.Loaded += (_, __) => SyncTypeSeg(animate: false);
+            typeHost.SizeChanged += (_, __) => SyncTypeSeg(animate: false);
+            SyncTypeSeg(animate: false);
+            Grid.SetRow(typeTrack, 1); Grid.SetColumn(typeTrack, 0); adjustGrid.Children.Add(typeTrack);
+
+            var add = new Button { Content = "应用安排", Height = 36, FontSize = 13.5, FontFamily = AppTypography.Ui, BorderThickness = new Thickness(0), CornerRadius = new CornerRadius(9), Background = footerSaveBgBrush, Foreground = footerSaveFgBrush, FontWeight = Microsoft.UI.Text.FontWeights.Medium, HorizontalAlignment = HorizontalAlignment.Stretch };
+            add.Resources.SetResource("ButtonBackgroundPointerOver", footerSaveHoverBrush);
+            add.Resources.SetResource("ButtonBackgroundPressed", footerSavePressedBrush);
             add.Resources.SetResource("ButtonForegroundPointerOver", add.Foreground);
             add.Resources.SetResource("ButtonForegroundPressed", add.Foreground);
             var adjErr = new TextBlock { Foreground = new SolidColorBrush(Microsoft.UI.Colors.IndianRed), FontSize = 12, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
@@ -856,7 +1076,7 @@ namespace OffWorkWidget.WinUI
                 {
                     string key = d.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
                     adjustments.RemoveAll(x => x.Date == key);
-                    adjustments.Add(new OffWorkWidget.DateAdjustment { Date = key, IsWorkday = type.SelectedIndex == 1 });
+                    adjustments.Add(new OffWorkWidget.DateAdjustment { Date = key, IsWorkday = adjustIsWorkday });
                     if (d == DateTime.MaxValue.Date) break;
                 }
                 RenderAdjustments();

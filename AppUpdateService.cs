@@ -202,7 +202,7 @@ public sealed class AppUpdateService : IDisposable
                 return false;
 
             // Always persist attempt timestamp first so restarts, offline state, or errors still honor the 12h interval.
-            settings.UpdateLastAttemptUtc = now.ToString("O", CultureInfo.InvariantCulture);
+            lock (stateLock) settings.UpdateLastAttemptUtc = now.ToString("O", CultureInfo.InvariantCulture);
             SafePersistSettings();
 
             var (json, allowCustomHost, httpError) = await FetchLatestReleaseJsonAsync(ct).ConfigureAwait(false);
@@ -252,7 +252,7 @@ public sealed class AppUpdateService : IDisposable
         {
             SetPhase(UpdatePhase.Checking, 0, "正在检查更新…", null, null);
             DateTimeOffset now = utcNow();
-            settings.UpdateLastAttemptUtc = now.ToString("O", CultureInfo.InvariantCulture);
+            lock (stateLock) settings.UpdateLastAttemptUtc = now.ToString("O", CultureInfo.InvariantCulture);
             SafePersistSettings();
 
             var (json, allowCustomHost, httpError) = await FetchLatestReleaseJsonAsync(ct).ConfigureAwait(false);
@@ -902,16 +902,16 @@ try {{
             {
                 statusMessage = "";
             }
+            settings.CachedUpdateVersion = info.Version;
+            settings.CachedUpdateTag = info.Tag;
+            settings.CachedUpdateNotes = info.ReleaseNotes;
+            settings.CachedUpdateInstallerName = info.InstallerName;
+            settings.CachedUpdateInstallerUrl = info.InstallerUrl;
+            settings.CachedUpdateInstallerSize = info.InstallerSize;
+            settings.CachedUpdateSha256Name = info.Sha256Name;
+            settings.CachedUpdateSha256Url = info.Sha256Url;
+            settings.CachedUpdatePublishedUtc = info.PublishedUtc;
         }
-        settings.CachedUpdateVersion = info.Version;
-        settings.CachedUpdateTag = info.Tag;
-        settings.CachedUpdateNotes = info.ReleaseNotes;
-        settings.CachedUpdateInstallerName = info.InstallerName;
-        settings.CachedUpdateInstallerUrl = info.InstallerUrl;
-        settings.CachedUpdateInstallerSize = info.InstallerSize;
-        settings.CachedUpdateSha256Name = info.Sha256Name;
-        settings.CachedUpdateSha256Url = info.Sha256Url;
-        settings.CachedUpdatePublishedUtc = info.PublishedUtc;
         SafePersistSettings();
         NotifyStateChanged();
     }
@@ -923,16 +923,16 @@ try {{
         {
             hadCache = availableUpdate != null;
             availableUpdate = null;
+            settings.CachedUpdateVersion = "";
+            settings.CachedUpdateTag = "";
+            settings.CachedUpdateNotes = "";
+            settings.CachedUpdateInstallerName = "";
+            settings.CachedUpdateInstallerUrl = "";
+            settings.CachedUpdateInstallerSize = 0;
+            settings.CachedUpdateSha256Name = "";
+            settings.CachedUpdateSha256Url = "";
+            settings.CachedUpdatePublishedUtc = "";
         }
-        settings.CachedUpdateVersion = "";
-        settings.CachedUpdateTag = "";
-        settings.CachedUpdateNotes = "";
-        settings.CachedUpdateInstallerName = "";
-        settings.CachedUpdateInstallerUrl = "";
-        settings.CachedUpdateInstallerSize = 0;
-        settings.CachedUpdateSha256Name = "";
-        settings.CachedUpdateSha256Url = "";
-        settings.CachedUpdatePublishedUtc = "";
         SafePersistSettings();
         if (notify && hadCache) NotifyStateChanged();
     }

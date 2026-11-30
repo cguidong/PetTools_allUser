@@ -16,7 +16,7 @@ public sealed partial class MainWindow
     long nextActivityFlush, lastActivityBreath = -1000, lastLocalCoin = -1000;
     Task<int>? activityBatch;
 
-    bool EarnsFromGlobalActivity => !activitySessionLocked && !activityShopComplete && activityInput?.Listening == true;
+    bool EarnsFromGlobalActivity => !activitySessionLocked && !hiddenForFullscreen && !fullscreenAppActive && !activityShopComplete && activityInput?.Listening == true;
     static bool SupportsTypingBreath(int id) => id is 2 or 8 or 12 or 13 or 15 or 19 or MusicNoteShopEffect;
 
     void InitializeActivityInput()
@@ -36,7 +36,7 @@ public sealed partial class MainWindow
     void UpdateActivityRegistration()
     {
         if (activityInput == null || disposed || exiting) return;
-        bool needed = !activitySessionLocked &&
+        bool needed = !activitySessionLocked && !hiddenForFullscreen && !fullscreenAppActive &&
             (!activityShopComplete || (uiSettings.AnimationsEnabled && SupportsTypingBreath(shopEffectPreview ?? privacy.SelectedEffect)));
         if (activityInput.Listening == needed) return;
         if (activityInput.SetListening(needed))
@@ -49,7 +49,7 @@ public sealed partial class MainWindow
 
     void OnActivityMessage(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
-        if (disposed || exiting || activitySessionLocked || activityInput?.Listening != true) return;
+        if (disposed || exiting || activitySessionLocked || hiddenForFullscreen || fullscreenAppActive || activityInput?.Listening != true) return;
         var message = args.Message;
         if (message.MessageId == InputActivityService.DeviceChangeMessage)
         {

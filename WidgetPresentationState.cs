@@ -22,6 +22,7 @@ internal sealed class WidgetPresentationState
     public bool? PreviewStealthMode { get; set; }
     public int? PreviewIdleTextOpacity { get; private set; }
     public bool? PreviewShowCoinJar { get; set; }
+    public bool? PreviewMinimalIdleActive { get; set; }
 
     public bool AppearancePreviewWakeActive { get; set; }
 
@@ -41,6 +42,7 @@ internal sealed class WidgetPresentationState
         PreviewStealthMode = null;
         PreviewIdleTextOpacity = null;
         PreviewShowCoinJar = null;
+        PreviewMinimalIdleActive = null;
     }
 
     public double GetEffectiveScale(Settings settings) => PreviewScale ?? settings.Scale;
@@ -75,7 +77,15 @@ internal sealed class WidgetPresentationState
 
     public bool IsTextAwake(Settings settings, bool cardPointerInside) =>
         AppearancePreviewWakeActive ||
-        (!GetEffectiveHideAllText(settings) && (cardPointerInside || GetEffectiveIdleTextOpacity(settings) >= 100));
+        (!GetEffectiveHideAllText(settings) && (cardPointerInside ||
+            (GetEffectiveIdleTextOpacity(settings) >= 100 && !GetMinimalIdleEnabled(settings))));
+
+    bool GetMinimalIdleEnabled(Settings settings) =>
+        PreviewMinimalIdleActive ?? (settings.IdleTextDimEnabled && settings.IdleMinimalMode);
+
+    public bool IsMinimalIdle(Settings settings, bool cardPointerInside) =>
+        GetMinimalIdleEnabled(settings) &&
+        !IsTextAwake(settings, cardPointerInside);
 
     public bool IsIdleSlimCountdown(Settings settings, bool cardPointerInside) =>
         !IsTextAlwaysHidden(settings) && !IsTextAwake(settings, cardPointerInside);

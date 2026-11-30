@@ -52,24 +52,30 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     float pendingClickNx, pendingClickNy;
     Action? pendingFoodDropped;
 
-    // Cached theme backgrounds (BGRA premultiplied)
-    readonly byte[] bgLight;
-    readonly byte[] bgDark;
-    readonly byte[] bgLightClassic;
-    readonly byte[] bgDarkClassic;
+    // Cached theme backgrounds (BGRA premultiplied, baked asynchronously on worker thread)
+    byte[] bgLight = Array.Empty<byte>();
+    byte[] bgDark = Array.Empty<byte>();
+    byte[] bgLightClassic = Array.Empty<byte>();
+    byte[] bgDarkClassic = Array.Empty<byte>();
+    volatile bool texturesReady;
     volatile int waterStyle;
     internal void SetWaterStyle(int style) => waterStyle = style == 1 ? 1 : 0;
 
     // Procedural textures (ARGB 32-bit packed)
     readonly int texSize = 512;
-    readonly uint[][] koiBodyTextures;
-    readonly uint[][] koiTailTextures;
-    readonly uint[][] koiFinTextures;
-    readonly uint[] koiFinTex;
-    readonly uint[][] miniKoiTex;
-    readonly uint[] rockeryTex;
-    readonly uint[] substrateTex;
-    readonly uint[][] plantLeafTextures;
+    uint[][] koiBodyTextures = Array.Empty<uint[]>();
+    uint[][] koiTailTextures = Array.Empty<uint[]>();
+    uint[][] koiFinTextures = Array.Empty<uint[]>();
+    uint[] koiFinTex = Array.Empty<uint>();
+    uint[][] miniKoiTex = Array.Empty<uint[]>();
+    uint[] rockeryTex = Array.Empty<uint>();
+    uint[] substrateTex = Array.Empty<uint>();
+    uint[][] plantLeafTextures = Array.Empty<uint[]>();
+
+    // Satiety feedback (prevents robotic infinite pellet inhaling on rapid clicks)
+    int bigFeedStreak;
+    float bigFeedStreakDecay;
+    float bigSatietyTimer;
 
     // Camera
     readonly Vector3 baseCamPos = new(0f, 1.25f, 10.6f);
@@ -111,6 +117,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     Vector3 curiosityTarget;
     float hoverStillTime, curiosityCooldown;
     float familiarity, curiosityPauseRemaining;
+    volatile float hungerAnticipation;
     bool hoverConsumed;
     float imitationCooldown;
 
@@ -194,27 +201,8 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         bitmap = new WriteableBitmap(width, height);
         pixelStream = bitmap.PixelBuffer.AsStream();
 
-        bgLight = BuildBackWallBuffer(width, height, light: true, classic: false);
-        bgDark = BuildBackWallBuffer(width, height, light: false, classic: false);
-        bgLightClassic = BuildBackWallBuffer(width, height, light: true, classic: true);
-        bgDarkClassic = BuildBackWallBuffer(width, height, light: false, classic: true);
-
-        (koiBodyTextures, koiTailTextures, koiFinTextures) = GetOrBuildSharedKoiTextures(texSize);
-        koiFinTex = koiFinTextures[0];
-        miniKoiTex = new[]
-        {
-            BuildMiniKoiTexture(128, 0),
-            BuildMiniKoiTexture(128, 1),
-            BuildMiniKoiTexture(128, 2)
-        };
-        rockeryTex = BuildRockeryTexture(texSize);
-        substrateTex = BuildSubstrateTexture(texSize);
-        plantLeafTextures = new[]
-        {
-            BuildPlantLeafTexture(128, 0),
-            BuildPlantLeafTexture(128, 1),
-            BuildPlantLeafTexture(128, 2)
-        };
+        // Heavy ~25 MiB procedural textures & 4 backdrop buffers are baked on WorkerLoop
+        // so switching into 3D Koi never stalls the UI thread.
 
         floorMesh = BuildFloorMesh();
         BuildRockeryAndHardware();
@@ -233,11 +221,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         workerThread = new Thread(WorkerLoop)
         {
             IsBackground = true,
-            Priority = ThreadPriority.Normal,
+            Priority = ThreadPriority.BelowNormal,
             Name = "Koi3DAquariumWorker"
         };
         workerThread.Start();
-        PrewarmStudioThumbnailsAsync();
+        // Settings requests these thumbnails when needed. Do not render all
+        // variants while the main aquarium and desktop capture are starting.
     }
 
     internal const int StudioThumbW = 288;
@@ -509,6 +498,44 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         lock (inputLock) pendingCelebration = Math.Max(pendingCelebration, isBirth ? 2 : 1);
     }
 
+    void EnsureAquariumTexturesBuilt()
+    {
+        if (texturesReady || disposed) return;
+        bgLight = BuildBackWallBuffer(width, height, light: true, classic: false);
+        bgDark = BuildBackWallBuffer(width, height, light: false, classic: false);
+        if (disposed) return;
+        bgLightClassic = BuildBackWallBuffer(width, height, light: true, classic: true);
+        bgDarkClassic = BuildBackWallBuffer(width, height, light: false, classic: true);
+        if (disposed) return;
+        (koiBodyTextures, koiTailTextures, koiFinTextures) = GetOrBuildSharedKoiTextures(texSize);
+        koiFinTex = koiFinTextures[0];
+        miniKoiTex = new[]
+        {
+            BuildMiniKoiTexture(128, 0),
+            BuildMiniKoiTexture(128, 1),
+            BuildMiniKoiTexture(128, 2)
+        };
+        if (disposed) return;
+        rockeryTex = BuildRockeryTexture(texSize);
+        for (int i = 0; i < staticMeshes.Count; i++)
+        {
+            var sm = staticMeshes[i];
+            if (sm.TexSize > 0 && (sm.Texture == null || sm.Texture.Length == 0))
+                staticMeshes[i] = new StaticMeshInstance(sm.Mesh, sm.World, rockeryTex, texSize, sm.SolidColor);
+        }
+        substrateTex = BuildSubstrateTexture(texSize);
+        plantLeafTextures = new[]
+        {
+            BuildPlantLeafTexture(128, 0),
+            BuildPlantLeafTexture(128, 1),
+            BuildPlantLeafTexture(128, 2)
+        };
+        texturesReady = true;
+    }
+
+    internal void SetHungerAnticipation(float level)
+        => hungerAnticipation = Math.Clamp(level, 0f, 1f);
+
     internal void EnqueuePingFish(int index)
     {
         lock (inputLock) pendingPingFishIndex = index;
@@ -685,6 +712,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     {
         try
         {
+            EnsureAquariumTexturesBuilt();
             while (!disposed)
             {
                 frameSignal.WaitOne();
@@ -770,6 +798,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             float speedMul = (float)Math.Clamp(parameters.Speed, 0.3, 2.2);
             float sdt = dt * speedMul;
             simTime += sdt;
+            if (bigFeedStreakDecay > 0f)
+            {
+                bigFeedStreakDecay -= dt;
+                if (bigFeedStreakDecay <= 0f) bigFeedStreak = 0;
+            }
+            if (bigSatietyTimer > 0f) bigSatietyTimer = MathF.Max(0f, bigSatietyTimer - dt);
 
             UpdateCameraMatrix(ndcX, ndcY, pointerInside, dt);
             UpdateBreachSurfaceProjection();
@@ -960,11 +994,22 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     void ConsumePellet(FoodPellet pellet, Vector3 eaterPos, bool isBig)
     {
         if (pellet.Eaten || (!isBig && pellet.Batch?.CanSmallFishEat(bigKois.Count == 1, pellet.Age) == false)) return;
-        if (isBig) pellet.Batch?.RecordLargeFishMeal();
+        if (isBig)
+        {
+            pellet.Batch?.RecordLargeFishMeal();
+            bigFeedStreak++;
+            bigFeedStreakDecay = 12f;
+            int satietyThreshold = Math.Max(4, bigKois.Count * 3);
+            if (bigFeedStreak >= satietyThreshold)
+            {
+                bigSatietyTimer = 7.5f;
+                bigFeedStreak = 0;
+            }
+        }
         pellet.Eaten = true;
         pellets.Remove(pellet);
 
-        int bCount = isBig ? 5 : 2;
+        int bCount = isBig ? (bigSatietyTimer > 6.5f ? 9 : 5) : 2;
         for (int b = 0; b < bCount; b++)
         {
             SpawnBubble(
@@ -1001,7 +1046,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             current = koi.FeedTarget = null;
 
         float currentDist = current != null ? Vector3.Distance(koi.Pos, current.Pos) : float.PositiveInfinity;
-        if (koi.FeedCooldown > 0f || koi.State == KoiBehavior.Flee)
+        if (koi.FeedCooldown > 0f || bigSatietyTimer > 0f || koi.State == KoiBehavior.Flee)
         {
             koi.FeedTarget = null;
             foodDist = float.PositiveInfinity;
@@ -1158,11 +1203,13 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
 
         GetCameraRay(pointer.X, pointer.Y, out Vector3 origin, out Vector3 direction);
         float nearestDepth = float.PositiveInfinity;
+        float anticipation = hungerAnticipation;
+        float pickRadiusScale = 1.30f + anticipation * 2.20f;
         foreach (var koi in bigKois)
         {
             float depth = Vector3.Dot(koi.Pos - origin, direction);
             if (depth <= 0f || depth >= nearestDepth || koi.State != KoiBehavior.Cruise
-                || !RaySphereIntersect(origin, direction, koi.Pos, 1.30f * MathF.Max(0.5f, koi.Scale)))
+                || !RaySphereIntersect(origin, direction, koi.Pos, pickRadiusScale * MathF.Max(0.5f, koi.Scale)))
                 continue;
             curiousKoi = koi;
             nearestDepth = depth;
@@ -1171,25 +1218,29 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
 
         hoverConsumed = true;
         hoverStillTime = 0f;
-        curiosityCooldown = 6f;
+        curiosityCooldown = MathF.Max(2.2f, 6f - anticipation * 3.5f);
         var fish = curiousKoi;
         Vector3 hoverPoint = origin + direction * nearestDepth;
         float side = hoverAnchor.X > 0f ? -1f : 1f;
         curiosityPauseRemaining = 0f;
+        float sideOffset = MathF.Max(0.18f, 0.7f - familiarity * 0.37f - anticipation * 0.25f);
         curiosityTarget = new Vector3(
-            Math.Clamp(hoverPoint.X + side * (0.7f - familiarity * 0.37f), -SwimHalfW + 1.1f, SwimHalfW - 1.1f),
-            Math.Clamp(hoverPoint.Y - 0.12f, SwimMinY + 0.55f, SwimMaxY - 0.55f),
-            Math.Clamp(hoverPoint.Z + 0.45f + familiarity * 0.25f, -SwimHalfD + 0.65f, SwimHalfD - 0.65f));
-        if (familiarity > 0f)
+            Math.Clamp(hoverPoint.X + side * sideOffset, -SwimHalfW + 1.1f, SwimHalfW - 1.1f),
+            Math.Clamp(hoverPoint.Y - 0.12f + anticipation * 0.28f, SwimMinY + 0.55f, SwimMaxY - 0.35f),
+            Math.Clamp(hoverPoint.Z + 0.45f + familiarity * 0.25f + anticipation * 0.22f, -SwimHalfD + 0.65f, SwimHalfD - 0.65f));
+        if (familiarity > 0f || anticipation > 0f)
         {
             // A pause near the glass must still be inside the normal cruise steering margins.
             curiosityTarget = Vector3.Clamp(curiosityTarget,
                 new Vector3(-SwimHalfW + 1.85f, SwimMinY + 0.68f, -SwimHalfD + 1.05f),
                 new Vector3(SwimHalfW - 1.85f, SwimMaxY - 0.68f, SwimHalfD - 1.05f));
         }
-        StartleBigKoi(fish, hoverPoint);
-        fish.FleeEnergy = 0.55f - familiarity * 0.33f;
-        fish.Vel *= 0.72f - familiarity * 0.30f;
+        if (anticipation < 0.45f)
+        {
+            StartleBigKoi(fish, hoverPoint);
+            fish.FleeEnergy = MathF.Max(0.10f, (0.55f - familiarity * 0.33f) * (1f - anticipation * 0.75f));
+            fish.Vel *= 0.72f - familiarity * 0.30f;
+        }
     }
 
     void UpdateBigKoi(float dt, float t, bool pointerInside, float ndcX, float ndcY)
@@ -1885,6 +1936,26 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
                 accel.X += MathF.Sin(t * 0.9f + i * 2.1f) * 0.48f + windBias * 0.15f;
                 accel.Y += MathF.Cos(t * 0.8f + i * 1.7f) * 0.20f;
                 accel.Z += MathF.Sin(t * 0.7f + i * 3.3f) * 0.38f;
+                float followWave = MathF.Sin(t * 0.28f + i * 0.4f);
+                if (i < 3 && bigKois.Count == 1 && !hungryFishAway && bigKois[0].State == KoiBehavior.Cruise
+                    && distBig > avoidR + 0.35f && f.ImitationTime <= 0f && followWave > 0.35f)
+                {
+                    var leader = bigKois[0];
+                    Vector3 right = SafeNormalize(new Vector3(-leader.SmoothDir.Z, 0f, leader.SmoothDir.X), Vector3.UnitZ);
+                    Vector3 followSlot = leader.Pos - leader.SmoothDir * (1.65f + i * 0.55f)
+                        + right * ((i - 1) * 0.45f) + new Vector3(0f, -0.08f * i, 0f);
+                    followSlot = new Vector3(
+                        Math.Clamp(followSlot.X, -SwimHalfW + 0.75f, SwimHalfW - 0.75f),
+                        Math.Clamp(followSlot.Y, SwimMinY + 0.38f, SwimMaxY - 0.38f),
+                        Math.Clamp(followSlot.Z, -SwimHalfD + 0.65f, SwimHalfD - 0.65f));
+                    Vector3 toSlot = followSlot - f.Pos;
+                    float slotDist = toSlot.Length();
+                    if (slotDist > 0.38f && slotDist < 4.5f)
+                    {
+                        float ramp = Math.Clamp((followWave - 0.35f) / 0.25f, 0f, 1f);
+                        accel += (toSlot / slotDist) * (1.10f * ramp);
+                    }
+                }
             }
 
             if (nearestFood != null || hungryFishAway || bigKois.Count != 1 || bigKois[0].State != KoiBehavior.Cruise)
@@ -2701,7 +2772,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         ReadOnlySpan<float> rayX = stackalloc float[] { 0.28f, 0.52f, 0.76f };
         ReadOnlySpan<float> rayW = stackalloc float[] { 0.14f, 0.17f, 0.13f };
         float baseAlpha = light ? 0.15f : 0.12f;
-        float addB = light ? 216f : 210f, addG = light ? 226f : 242f, addR = light ? 222f : 238f;
+        double localHour = DateTime.Now.TimeOfDay.TotalHours;
+        float eveningWarmth = (float)Math.Clamp(1.0 - Math.Abs(localHour - 18.0) / 1.5, 0.0, 1.0);
+        eveningWarmth = eveningWarmth * eveningWarmth * (3f - 2f * eveningWarmth);
+        float addB = (light ? 216f : 210f) - (light ? 22f : 12f) * eveningWarmth;
+        float addG = (light ? 226f : 242f) + (light ? 12f : 6f) * eveningWarmth;
+        float addR = (light ? 222f : 238f) + (light ? 28f : 16f) * eveningWarmth;
         float invH = 1f / height;
 
         fixed (byte* fb = workBuffer)

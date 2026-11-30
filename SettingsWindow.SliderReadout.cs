@@ -18,9 +18,11 @@ public sealed partial class SettingsWindow
             Text = format(initial), Foreground = inkBrush, FontSize = 12,
             FontFamily = AppTypography.Numeric, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             TextAlignment = TextAlignment.Right, HorizontalAlignment = HorizontalAlignment.Stretch,
-            VerticalAlignment = VerticalAlignment.Center, Height = 26, MinHeight = 0, MinWidth = 0,
-            Padding = new Thickness(5, 2, 5, 2), CornerRadius = new CornerRadius(7),
+            VerticalAlignment = VerticalAlignment.Center, VerticalContentAlignment = VerticalAlignment.Center,
+            Height = 28, MinHeight = 0, MinWidth = 0,
+            Padding = new Thickness(6, 2, 6, 2), CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(0), Background = transparent,
+            SelectionHighlightColor = accentBlue, SelectionHighlightColorWhenNotFocused = accentBlue,
             IsSpellCheckEnabled = false, IsTextScaleFactorEnabled = false, UseSystemFocusVisuals = false
         };
         box.Resources.SetResource("TextControlBackground", transparent);
@@ -53,6 +55,7 @@ public sealed partial class SettingsWindow
         void Commit()
         {
             editing = false;
+            box.TextAlignment = TextAlignment.Right;
             string raw = (box.Text ?? "").Trim().Replace("×", "").Replace("x", "").Replace("X", "")
                 .Replace("%", "").Replace("无风", "0").Replace("小时", "").Replace("h", "").Replace("H", "");
             bool left = raw.Contains("左");
@@ -68,6 +71,7 @@ public sealed partial class SettingsWindow
         box.GotFocus += (_, __) =>
         {
             editing = true;
+            box.TextAlignment = TextAlignment.Center;
             box.Text = step >= 1 ? Math.Round(current).ToString("0", CultureInfo.InvariantCulture)
                 : current.ToString("0.0", CultureInfo.InvariantCulture);
             box.SelectAll();
@@ -84,6 +88,7 @@ public sealed partial class SettingsWindow
             else if (e.Key == Windows.System.VirtualKey.Escape)
             {
                 editing = false;
+                box.TextAlignment = TextAlignment.Right;
                 box.Text = format(current);
                 slider.Focus(FocusState.Programmatic);
                 e.Handled = true;

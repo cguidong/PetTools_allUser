@@ -5,7 +5,7 @@
   #error OutputDir is required
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.1.70"
+  #define AppVersion "1.1.82"
 #endif
 #ifndef MinWindowsVersion
   #define MinWindowsVersion "10.0.19041"
@@ -32,6 +32,8 @@ AppVersion={#AppVersion}
 AppVerName=有盼 {#AppVersion}
 AppPublisher=有盼
 VersionInfoProductName=有盼
+VersionInfoVersion={#AppVersion}
+VersionInfoTextVersion={#AppVersion}
 VersionInfoProductVersion={#AppVersion}
 VersionInfoDescription=有盼 {#AppVersion} 安装程序
 DefaultDirName={localappdata}\Programs\{#InstallLeaf}
@@ -72,8 +74,10 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Excludes: "使用说明.md,assets\*.webm,assets\*.frames.gz,assets\cow-cat-walk.png,assets\polar-bear.png,assets\lihua-office.png,assets\app-icon.png,assets\cow-cat-wash.frames.br,*.pdb,prerequisites\*,createdump.exe,mscordaccore.dll,mscordaccore_amd64_*.dll,Microsoft.DiaSymReader.Native.amd64.dll,RestartAgent.exe,Microsoft.Windows.Widgets.dll,Microsoft.Windows.Widgets.Projection.dll,Microsoft.Windows.Widgets.winmd"; Flags: ignoreversion overwritereadonly recursesubdirs createallsubdirs
 #include "ObsoleteRuntimeFiles.iss"
 [InstallDelete]
+#ifndef InstallerQATest
 Type: files; Name: "{autodesktop}\下班倒计时.lnk"
 Type: filesandordirs; Name: "{autoprograms}\下班倒计时"
+#endif
 [Icons]
 Name: "{group}\{#ShortcutName}"; Filename: "{app}\OffWorkWidget.WinUI.exe"; WorkingDir: "{app}"
 Name: "{autodesktop}\{#ShortcutName}"; Filename: "{app}\OffWorkWidget.WinUI.exe"; WorkingDir: "{app}"; Tasks: desktopicon
@@ -358,16 +362,11 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): string;
-var
-  ExitCode: Integer;
 begin
   Result := '';
   if not CloseRunningWidget then begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM OffWorkWidget.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
-    Sleep(400);
-  end else begin
-    Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM OffWorkWidget.WinUI.exe', '', SW_HIDE, ewWaitUntilTerminated, ExitCode);
-    Sleep(250);
+    Result := '程序仍在保存或退出，请从有盼托盘菜单选择“退出”，完成后重试安装。';
+    exit;
   end;
   // VC++ 2015-2022 x64 runtime ships inside the app folder (app-local), so the
   // per-user installer no longer needs an administrator-only prerequisite step.

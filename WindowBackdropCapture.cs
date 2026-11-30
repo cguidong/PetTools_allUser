@@ -194,7 +194,8 @@ internal static class WindowBackdropCapture
                     {
                         var rect = new Rect(0, 0, screenW, screenH);
                         byte[]? wpeBits = CaptureWindow(wpe, rect);
-                        if (wpeBits != null && wpeBits.Length == screenW * screenH * 4)
+                        if (wpeBits != null && wpeBits.Length == screenW * screenH * 4 &&
+                            !IsBlackCapture(wpeBits, screenW, new Rect(0, 0, screenW, screenH), requireOpaque: false))
                         {
                             wallpaperPixels = wpeBits;
                             wallpaperWidth = screenW;
@@ -230,7 +231,16 @@ internal static class WindowBackdropCapture
                 if (wallpaperPixels != null && path == cachedWallpaperPath && lastWrite == wallpaperLastModified && wallpaperWidth == screenW && wallpaperHeight == screenH)
                     return;
 
-                byte[] pixels = DecodeWallpaperAsync(path, screenW, screenH).GetAwaiter().GetResult();
+                byte[] pixels;
+                try { pixels = DecodeWallpaperAsync(path, screenW, screenH).GetAwaiter().GetResult(); }
+                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is System.Runtime.InteropServices.COMException || ex is NotSupportedException)
+                {
+                    string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
+                    if (string.Equals(path, fallback, StringComparison.OrdinalIgnoreCase) || !File.Exists(fallback)) throw;
+                    pixels = DecodeWallpaperAsync(fallback, screenW, screenH).GetAwaiter().GetResult();
+                    path = fallback;
+                    lastWrite = File.GetLastWriteTimeUtc(path);
+                }
                 wallpaperPixels = pixels;
                 wallpaperWidth = screenW;
                 wallpaperHeight = screenH;
@@ -331,8 +341,15 @@ internal static class WindowBackdropCapture
 
     // On Windows 10, do not ask Chromium to repaint while its GPU capture is unavailable.
     // The previous complete scene is retained until a compositor frame is ready.
-    // Windows 10 (19041-19045) WGC forces a yellow capture border; only use WGC on Win11+ where IsBorderRequired=false exists.
-    internal static readonly bool AllowBorderlessWgc = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
+    // Store packages require explicit Borderless capture consent via GraphicsCaptureAccess.RequestAccessAsync;
+    // keep WGC disabled until Allowed is returned so a yellow border is never shown.
+    private static volatile bool storeBorderlessWgcAuthorized;
+    internal static bool AllowBorderlessWgc =>
+        OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) &&
+        (!StoreEnvironment.IsPackaged || storeBorderlessWgcAuthorized);
+
+    internal static void SetStoreBorderlessWgcAuthorized(bool authorized)
+        => storeBorderlessWgcAuthorized = authorized;
 
     internal static bool AvoidBrowserPrintFallback(string className, bool windows11OrNewer) =>
         className is "ControlCenterWindow" or "Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow" or "Shell_InputSwitchTopLevelWindow";
@@ -455,10 +472,18 @@ internal static class WindowBackdropCapture
                     width, height, out var frame) && frame != null)
                 {
                     using var frameLease = frame;
-                    // Sunlogin can expose an opaque black capture surface over the actual desktop.
-                    blackOverlay = IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
-                        new Rect(0, 0, frame.PixelWidth, frame.PixelHeight), requireOpaque: true) && IsSunloginWindow(window);
-                    if (!blackOverlay)
+                    // WGC publishes premultiplied BGRA in an ArrayPool buffer whose length can exceed
+                    // the active frame; only inspect valid pixel bytes so zero/stale tail never forces alpha.
+                    int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
+                    requiresAlpha |= HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
+                    // Overlay tools can expose an empty black GPU surface even when
+                    // their desktop overlay is visually transparent. Check cheap overlay
+                    // eligibility BEFORE scanning all frame pixels for blackness.
+                    bool transparentToolOverlay = (exStyle & (0x20 /* TRANSPARENT */ | 0x80 /* TOOLWINDOW */)) == (0x20 | 0x80);
+                    blackOverlay = (transparentToolOverlay || IsKnownCaptureOverlayWindow(window)) &&
+                        IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
+                            new Rect(0, 0, frame.PixelWidth, frame.PixelHeight), requireOpaque: false);
+                    if (blackOverlay) return true;
                     {
                         // A resized HWND can expose PrintWindow's stale black backing.
                         // Wait for a matching compositor snapshot instead of stretching it.
@@ -594,12 +619,12 @@ internal static class WindowBackdropCapture
                         return !preservePendingScene;
                     }
                     byte[]? slice = CaptureWindowSlice(window, bounds, target, sliceBuffer, trayCoverage, windowCoverage,
-                        minimumRefreshMilliseconds: avoidBlockingSources ? 500 : 100);
+                        minimumRefreshMilliseconds: StoreEnvironment.IsPackaged ? 200 : (avoidBlockingSources ? 500 : 100));
                     // PrintWindow supplies BGR pixels, but its alpha byte is undefined.
                     if (slice != null && Intersect(target, nativeHit, out var screenCrop) &&
                         IsBlackCapture(slice, width, new Rect(screenCrop.Left - target.Left, screenCrop.Top - target.Top,
                             screenCrop.Right - target.Left, screenCrop.Bottom - target.Top), requireOpaque: false) &&
-                        (blackOverlay || IsSunloginWindow(window)))
+                        (blackOverlay || (exStyle & 0x00000020 /* WS_EX_TRANSPARENT */) != 0 || IsKnownCaptureOverlayWindow(window)))
                         return true;
                     if (slice != null && IsWindowAvailable(window))
                     {
@@ -992,11 +1017,12 @@ internal static class WindowBackdropCapture
         internal byte[]? Spare;
         internal Rect[] Coverage = Array.Empty<Rect>();
         internal long Updated, Used;
+        internal readonly object PrintLock = new object();
+        internal bool Refreshing;
     }
     private static readonly object snapshotLock = new object();
-    private static readonly object printLock = new object();
     private static readonly Dictionary<IntPtr, WindowSnapshot> snapshots = new();
-    private static bool refreshingSnapshot;
+    private static readonly Dictionary<IntPtr, long> hungPrintUntil = new();
     private const int SnapshotPixelBudget = 12_000_000;
 
     internal static bool HasActiveRemoteControlSession()
@@ -1029,11 +1055,21 @@ internal static class WindowBackdropCapture
                 string t = title.ToString();
                 if (t.Contains("向日葵远程", StringComparison.Ordinal) ||
                     t.Contains("正在被远控", StringComparison.Ordinal) ||
-                    t.Contains("ToDesk", StringComparison.OrdinalIgnoreCase))
+                    t.Contains("ToDesk", StringComparison.OrdinalIgnoreCase) ||
+                    t.Contains("UU远程", StringComparison.OrdinalIgnoreCase) ||
+                    t.Contains("UUremote", StringComparison.OrdinalIgnoreCase))
                 {
                     found = true;
                     return false;
                 }
+            }
+            string? procName = TryGetWindowProcessName(hWnd);
+            if (!string.IsNullOrEmpty(procName) &&
+                (procName.StartsWith("UUremote", StringComparison.OrdinalIgnoreCase) ||
+                 procName.StartsWith("ToDesk", StringComparison.OrdinalIgnoreCase)))
+            {
+                found = true;
+                return false;
             }
             return true;
         }, IntPtr.Zero);
@@ -1041,18 +1077,79 @@ internal static class WindowBackdropCapture
     }
 
     internal static bool IsSunloginWindow(IntPtr window)
+        => IsKnownCaptureOverlayWindow(window, includeOtherTools: false);
+
+    private static readonly object procNameCacheLock = new();
+    private static readonly Dictionary<uint, (string? Name, long ExpiresAt)> procNameCache = new();
+
+    private static string? TryGetWindowProcessName(IntPtr window)
     {
-        if (GetWindowThreadProcessId(window, out uint pid) == 0 || pid == 0) return false;
-        try
+        if (GetWindowThreadProcessId(window, out uint pid) == 0 || pid == 0) return null;
+        long now = Environment.TickCount64;
+        lock (procNameCacheLock)
         {
-            using var process = Process.GetProcessById((int)pid);
-            string name = process.ProcessName;
-            return name.Equals("AweSun", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("Sunlogin", StringComparison.OrdinalIgnoreCase);
+            if (procNameCache.TryGetValue(pid, out var entry) && now < entry.ExpiresAt)
+                return entry.Name;
         }
-        catch (ArgumentException) { return false; }
-        catch (InvalidOperationException) { return false; }
-        catch (System.ComponentModel.Win32Exception) { return false; }
+        string? resolved = null;
+        IntPtr hProc = OpenProcess(0x1000 /* PROCESS_QUERY_LIMITED_INFORMATION */, false, pid);
+        if (hProc != IntPtr.Zero)
+        {
+            try
+            {
+                var sb = new StringBuilder(260);
+                int cap = sb.Capacity;
+                if (QueryFullProcessImageNameW(hProc, 0, sb, ref cap) && cap > 0)
+                    resolved = Path.GetFileNameWithoutExtension(sb.ToString());
+            }
+            finally { CloseHandle(hProc); }
+        }
+        // Never fall back to Process.GetProcessById here: on elevated/anti-cheat windows it
+        // triggers synchronous full-system process snapshots (NtQuerySystemInformation).
+        lock (procNameCacheLock)
+        {
+            if (procNameCache.Count > 256) procNameCache.Clear();
+            procNameCache[pid] = (resolved, now + (resolved != null ? 30_000 : 5_000));
+        }
+        return resolved;
+    }
+
+    private static bool IsKnownCaptureOverlayWindow(IntPtr window, bool includeOtherTools = true)
+    {
+        string? name = TryGetWindowProcessName(window);
+        if (string.IsNullOrEmpty(name)) return false;
+        return name.Equals("AweSun", StringComparison.OrdinalIgnoreCase) ||
+            name.StartsWith("Sunlogin", StringComparison.OrdinalIgnoreCase) ||
+            (includeOtherTools && (name.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase) ||
+                name.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("UUremote", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("ToDesk", StringComparison.OrdinalIgnoreCase) ||
+                IsDriverOrGameOverlay(name, GetWindowLong(window, -20))));
+    }
+
+    internal static bool HasTransparentCapturePixels(byte[] pixels, int validByteLength = -1)
+    {
+        int limit = validByteLength >= 0 ? Math.Min(validByteLength, pixels.Length) : pixels.Length;
+        for (int i = 3; i < limit; i += 4)
+            if (pixels[i] != 255) return true;
+        return false;
+    }
+
+    internal static bool IsDriverOrGameOverlay(string processName, int exStyle)
+    {
+        // Keep real settings/app windows, including their legitimate black pages.
+        const int overlayStyles = 0x80 /* TOOLWINDOW */ | 0x20 /* TRANSPARENT */ | 0x08000000 /* NOACTIVATE */;
+        if ((exStyle & overlayStyles) == 0) return false;
+        return processName.Equals("RadeonSoftware", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("AMDSoftware", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("ArcControlAssist", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("PresentMon", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("gameoverlayui", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("GameBar", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("RTSS", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("Discord", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("Overwolf", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("GamePP", StringComparison.OrdinalIgnoreCase);
     }
 
     private static bool IsBlackCapture(byte[] pixels, int stride, Rect crop, bool requireOpaque)
@@ -1153,9 +1250,7 @@ internal static class WindowBackdropCapture
         }
         if (snapshot == null)
         {
-            byte[]? initial;
-            Rect[] coverage;
-            lock (printLock) initial = CaptureShapedWindow(window, bounds, null, out coverage);
+            byte[]? initial = CaptureShapedWindow(window, bounds, null, out Rect[] coverage);
             if (initial == null) return null;
             snapshot = new WindowSnapshot { Width = width, Height = height, Pixels = initial, Coverage = coverage, Updated = now, Used = now };
             lock (snapshotLock)
@@ -1179,9 +1274,9 @@ internal static class WindowBackdropCapture
         lock (snapshotLock)
         {
             snapshot.Used = now;
-            if (!refreshingSnapshot && now - snapshot.Updated >= minimumRefreshMilliseconds)
+            if (!snapshot.Refreshing && now - snapshot.Updated >= minimumRefreshMilliseconds)
             {
-                refreshingSnapshot = true;
+                snapshot.Refreshing = true;
                 var pending = snapshot;
                 _ = Task.Run(() =>
                 {
@@ -1189,7 +1284,7 @@ internal static class WindowBackdropCapture
                     {
                         byte[]? fresh = null;
                         Rect[] coverage = Array.Empty<Rect>();
-                        lock (printLock)
+                        lock (pending.PrintLock)
                             if (IsWindowAvailable(window) && GetWindowRect(window, out Rect current) && current.Right - current.Left == width && current.Bottom - current.Top == height)
                                 fresh = CaptureShapedWindow(window, current, pending.Spare, out coverage);
                         lock (snapshotLock)
@@ -1203,7 +1298,7 @@ internal static class WindowBackdropCapture
                             pending.Updated = Environment.TickCount64;
                         }
                     }
-                    finally { lock (snapshotLock) refreshingSnapshot = false; }
+                    finally { lock (snapshotLock) pending.Refreshing = false; }
                 });
             }
         }
@@ -1344,7 +1439,7 @@ internal static class WindowBackdropCapture
             previous = SelectObject(dc, dib);
             if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return null;
 
-            if (!PrintWindow(window, dc, 2) && !PrintWindow(window, dc, 0) && !PrintWindow(window, dc, 3) && !PrintWindow(window, dc, 1)) return null;
+            if (!TryPrintWindowSafe(window, dc)) return null;
 
             var slice = new byte[checked(targetW * targetH * 4)];
             int validLeft = Math.Max(0, cropX);
@@ -1402,7 +1497,7 @@ internal static class WindowBackdropCapture
             if (dib == IntPtr.Zero || pixels == IntPtr.Zero) return null;
             previous = SelectObject(dc, dib);
             if (previous == IntPtr.Zero || previous == new IntPtr(-1)) return null;
-            if (!PrintWindow(window, dc, 2) && !PrintWindow(window, dc, 0) && !PrintWindow(window, dc, 3) && !PrintWindow(window, dc, 1)) return null;
+            if (!TryPrintWindowSafe(window, dc)) return null;
             int length = checked(width * height * 4);
             var bytes = reusable?.Length == length ? reusable : new byte[length];
             Marshal.Copy(pixels, bytes, 0, bytes.Length);
@@ -1461,7 +1556,30 @@ internal static class WindowBackdropCapture
     [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
+    private static bool TryPrintWindowSafe(IntPtr window, IntPtr dc)
+    {
+        long now = Environment.TickCount64;
+        lock (snapshotLock)
+        {
+            if (hungPrintUntil.TryGetValue(window, out long until) && now < until) return false;
+        }
+        if (SendMessageTimeoutW(window, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 50, out _) == IntPtr.Zero)
+        {
+            lock (snapshotLock)
+            {
+                if (hungPrintUntil.Count >= 64) hungPrintUntil.Clear();
+                hungPrintUntil[window] = now + 2000;
+            }
+            return false;
+        }
+        return PrintWindow(window, dc, 2) || PrintWindow(window, dc, 0);
+    }
+
     [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);
     [DllImport("user32.dll")] private static extern uint GetSysColor(int nIndex);
     [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern bool SystemParametersInfo(uint uAction, uint uParam, StringBuilder lpvParam, uint fuWinIni);

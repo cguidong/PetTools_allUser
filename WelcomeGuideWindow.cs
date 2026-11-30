@@ -52,21 +52,23 @@ internal sealed class WelcomeGuideWindow : Window
             try { frostedBackground.SystemBackdrop = new DesktopAcrylicBackdrop(); } catch { }
         }
 
-        var outerSurfaceBg = new SolidColorBrush(isDark ? Color.FromArgb(218, 28, 30, 36) : Color.FromArgb(228, 246, 247, 251));
-        var outerBorderBrush = new SolidColorBrush(isDark ? Color.FromArgb(46, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0));
-        var cardBg = new SolidColorBrush(isDark ? Color.FromArgb(185, 44, 46, 54) : Color.FromArgb(225, 255, 255, 255));
-        var cardBorder = new SolidColorBrush(isDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(16, 0, 0, 0));
-        var badgeBg = new SolidColorBrush(isDark ? Color.FromArgb(42, 10, 132, 255) : Color.FromArgb(22, 0, 122, 255));
-        var closeBg = new SolidColorBrush(isDark ? Color.FromArgb(24, 255, 255, 255) : Color.FromArgb(14, 0, 0, 0));
-        var closeHover = new SolidColorBrush(isDark ? Color.FromArgb(44, 255, 255, 255) : Color.FromArgb(28, 0, 0, 0));
-        var closePressed = new SolidColorBrush(isDark ? Color.FromArgb(62, 255, 255, 255) : Color.FromArgb(42, 0, 0, 0));
-        var inkBrush = new SolidColorBrush(isDark ? Color.FromArgb(255, 244, 246, 250) : Color.FromArgb(255, 26, 28, 34));
-        var subInkBrush = new SolidColorBrush(isDark ? Color.FromArgb(215, 198, 204, 214) : Color.FromArgb(215, 86, 92, 104));
-        var accentBrush = new SolidColorBrush(isDark ? Color.FromArgb(255, 64, 156, 255) : Color.FromArgb(255, 0, 122, 255));
-        var accentHover = new SolidColorBrush(isDark ? Color.FromArgb(255, 88, 170, 255) : Color.FromArgb(255, 0, 108, 230));
-        var accentPressed = new SolidColorBrush(isDark ? Color.FromArgb(255, 48, 138, 235) : Color.FromArgb(255, 0, 94, 204));
-        var whiteBrush = new SolidColorBrush(Colors.White);
-        var dividerBrush = new SolidColorBrush(isDark ? Color.FromArgb(28, 255, 255, 255) : Color.FromArgb(18, 0, 0, 0));
+        var outerSurfaceBg = new SolidColorBrush(isDark ? Color.FromArgb(232, 28, 29, 34) : Color.FromArgb(236, 247, 247, 245));
+        var outerBorderBrush = new SolidColorBrush(isDark ? Color.FromArgb(38, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0));
+        var cardBg = new SolidColorBrush(isDark ? Color.FromArgb(198, 42, 43, 50) : Color.FromArgb(232, 255, 255, 255));
+        var cardBorder = new SolidColorBrush(isDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(16, 0, 0, 0));
+        var keycapBg = new SolidColorBrush(isDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(255, 248, 248, 247));
+        var keycapBorder = new SolidColorBrush(isDark ? Color.FromArgb(42, 255, 255, 255) : Color.FromArgb(30, 0, 0, 0));
+        var closeBg = new SolidColorBrush(isDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(13, 0, 0, 0));
+        var closeHover = new SolidColorBrush(isDark ? Color.FromArgb(42, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0));
+        var closePressed = new SolidColorBrush(isDark ? Color.FromArgb(60, 255, 255, 255) : Color.FromArgb(40, 0, 0, 0));
+        var inkBrush = new SolidColorBrush(isDark ? Color.FromArgb(255, 244, 244, 246) : Color.FromArgb(255, 24, 24, 27));
+        var subInkBrush = new SolidColorBrush(isDark ? Color.FromArgb(225, 176, 179, 188) : Color.FromArgb(230, 99, 99, 105));
+        var muteInkBrush = new SolidColorBrush(isDark ? Color.FromArgb(215, 127, 131, 143) : Color.FromArgb(220, 142, 142, 147));
+        var ctaBg = new SolidColorBrush(isDark ? Color.FromArgb(255, 244, 244, 246) : Color.FromArgb(255, 24, 24, 27));
+        var ctaHover = new SolidColorBrush(isDark ? Color.FromArgb(255, 255, 255, 255) : Color.FromArgb(255, 44, 44, 48));
+        var ctaPressed = new SolidColorBrush(isDark ? Color.FromArgb(255, 220, 220, 224) : Color.FromArgb(255, 9, 9, 11));
+        var ctaFg = new SolidColorBrush(isDark ? Color.FromArgb(255, 20, 20, 22) : Colors.White);
+        var dividerBrush = new SolidColorBrush(isDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(17, 0, 0, 0));
 
         var root = new Grid
         {
@@ -85,21 +87,21 @@ internal sealed class WelcomeGuideWindow : Window
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-        var titleStack = new StackPanel { Spacing = 4 };
+        var titleStack = new StackPanel { Spacing = 5 };
         titleStack.Children.Add(new TextBlock
         {
-            Text = "欢迎来到「有盼」",
+            Text = "有盼 · 上手小抄",
             FontFamily = AppTypography.Ui,
-            FontSize = 19,
+            FontSize = 18,
             FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
             Foreground = inkBrush,
             IsTextScaleFactorEnabled = false
         });
         titleStack.Children.Add(new TextBlock
         {
-            Text = "把下班，设成期待——半分钟了解桌角藏着的好玩功能",
+            Text = "挂在桌角，陪你等到下班。先记住这几个顺手的操作：",
             FontFamily = AppTypography.Ui,
-            FontSize = 12,
+            FontSize = 12.5,
             Foreground = subInkBrush,
             TextWrapping = TextWrapping.Wrap,
             IsTextScaleFactorEnabled = false
@@ -158,98 +160,172 @@ internal sealed class WelcomeGuideWindow : Window
         headerGrid.PointerReleased += (_, e) => StopGuideDrag(e.Pointer);
         headerGrid.PointerCanceled += (_, e) => StopGuideDrag(e.Pointer);
         headerGrid.PointerCaptureLost += (_, __) => StopGuideDrag();
+        Closed += (_, __) => StopGuideDrag();
 
         Grid.SetRow(headerGrid, 0);
         root.Children.Add(headerGrid);
 
-        // Scrollable Guide Cards
+        // Scrollable minimal gallery-style guide sheets
         var cards = new StackPanel
         {
-            Spacing = 10,
-            Padding = new Thickness(18, 2, 18, 14)
+            Spacing = 14,
+            Padding = new Thickness(20, 0, 20, 14)
         };
 
-        Border BuildCard(string glyph, string title, params (string Lead, string Body)[] bullets)
+        TextBlock BuildSectionLabel(string text) => new()
         {
-            var stack = new StackPanel { Spacing = 7 };
+            Text = text,
+            FontFamily = AppTypography.Ui,
+            FontSize = 11.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+            Foreground = muteInkBrush,
+            Margin = new Thickness(4, 0, 4, 6),
+            IsTextScaleFactorEnabled = false
+        };
 
-            var head = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
-            head.Children.Add(new Border
+        Border BuildKeycap(string text) => new()
+        {
+            Background = keycapBg,
+            BorderBrush = keycapBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            MinWidth = 22,
+            Height = 22,
+            Padding = new Thickness(6.5, 0, 6.5, 0),
+            Child = new TextBlock
             {
-                Width = 24, Height = 24, CornerRadius = new CornerRadius(7),
-                Background = badgeBg,
-                Child = new FontIcon
-                {
-                    Glyph = glyph, FontSize = 12.5, Foreground = accentBrush,
-                    FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
-                    HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-                    IsTextScaleFactorEnabled = false
-                }
-            });
-            head.Children.Add(new TextBlock
-            {
-                Text = title, FontFamily = AppTypography.Ui, FontSize = 13.5,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush,
-                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
-            });
-            stack.Children.Add(head);
-
-            foreach (var (lead, body) in bullets)
-            {
-                var line = new TextBlock
-                {
-                    FontFamily = AppTypography.Ui, FontSize = 12.5, LineHeight = 19,
-                    Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap,
-                    IsTextScaleFactorEnabled = false
-                };
-                line.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = "• " });
-                line.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run
-                {
-                    Text = lead,
-                    Foreground = inkBrush,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold
-                });
-                line.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = body });
-                stack.Children.Add(line);
+                Text = text,
+                FontFamily = AppTypography.Numeric,
+                FontSize = 11,
+                FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                Foreground = inkBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                IsTextScaleFactorEnabled = false
             }
+        };
 
-            return new Border
+        FrameworkElement BuildShortcutRow(string desc, params string[] keys)
+        {
+            var row = new Grid
             {
-                Background = cardBg,
-                BorderBrush = cardBorder,
-                BorderThickness = new Thickness(1),
-                CornerRadius = new CornerRadius(14),
-                Padding = new Thickness(14, 11, 14, 11),
-                Child = stack
+                ColumnSpacing = 12,
+                Padding = new Thickness(0, 8, 0, 8)
             };
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            row.Children.Add(new TextBlock
+            {
+                Text = desc,
+                FontFamily = AppTypography.Ui,
+                FontSize = 12.5,
+                Foreground = inkBrush,
+                VerticalAlignment = VerticalAlignment.Center,
+                TextWrapping = TextWrapping.Wrap,
+                IsTextScaleFactorEnabled = false
+            });
+
+            var capStack = new StackPanel
+            {
+                Orientation = Orientation.Horizontal,
+                Spacing = 4,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            for (int i = 0; i < keys.Length; i++)
+            {
+                if (i > 0)
+                {
+                    capStack.Children.Add(new TextBlock
+                    {
+                        Text = "+",
+                        FontFamily = AppTypography.Ui,
+                        FontSize = 10.5,
+                        Foreground = muteInkBrush,
+                        VerticalAlignment = VerticalAlignment.Center,
+                        IsTextScaleFactorEnabled = false
+                    });
+                }
+                capStack.Children.Add(BuildKeycap(keys[i]));
+            }
+            Grid.SetColumn(capStack, 1);
+            row.Children.Add(capStack);
+            return row;
         }
 
-        cards.Children.Add(BuildCard(
-            "\uE7C9", "桌面上的小操作",
-            ("拖动与贴边：", "按住挂件空白处可自由拖动，靠近屏幕边缘会自动轻轻吸附对齐（按住 Alt 可自由微调）。"),
-            ("打开设置：", "双击挂件或右键菜单即可进入设置，支持浅色 / 深色 / 跟随系统。"),
-            ("底栏翻页：", "底部信息栏可上下滑动（或点右侧圆点），切换今日心愿、假期和发薪日。")
-        ));
+        // Section 1: Shortcut Keycap Sheet
+        var shortcutSec = new StackPanel();
+        shortcutSec.Children.Add(BuildSectionLabel("顺手快捷键"));
+        var shortcutList = new StackPanel();
+        var shortcuts = new (string Desc, string[] Keys)[]
+        {
+            ("打开设置（右键也行）", new[] { "双击挂件" }),
+            ("老板走近，一秒变时钟", new[] { "Ctrl", "Shift", "H" }),
+            ("取消吸边，自由微调", new[] { "Alt", "拖动" }),
+            ("拨着转 3D 地球和月球", new[] { "Alt", "左键" })
+        };
+        for (int i = 0; i < shortcuts.Length; i++)
+        {
+            if (i > 0) shortcutList.Children.Add(new Border { Height = 1, Background = dividerBrush, IsHitTestVisible = false });
+            shortcutList.Children.Add(BuildShortcutRow(shortcuts[i].Desc, shortcuts[i].Keys));
+        }
+        shortcutSec.Children.Add(new Border
+        {
+            Background = cardBg,
+            BorderBrush = cardBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(14, 2, 14, 2),
+            Child = shortcutList
+        });
+        cards.Children.Add(shortcutSec);
 
-        cards.Children.Add(BuildCard(
-            "\uEB51", "陪你上班的桌宠与心愿",
-            ("三位桌宠伙伴：", "内置狸花猫、熊猫、北极熊（也可隐藏只留极简小卡片），点一点会互动，久坐时还会弹出温柔的喝水与活动提醒。"),
-            ("今日心愿与薪资：", "完成心愿打勾会放小烟花并奖励金币；开启薪资后可看实时跳动的今日收入，支持独立密码保护隐私。")
-        ));
-
-        cards.Children.Add(BuildCard(
-            "\uE734", "攒金币，解锁 20 套桌面奇观",
-            ("自动攒金币：", "日常打字、互动桌宠、完成心愿都会往金币罐里掉金币。"),
-            ("3D 工笔锦鲤：", "点水面就能撒鱼食！支持单鱼养成与繁殖模式，每天喂食会长大，繁殖还有概率孵出隐藏款星尘鱼「琉璃金鲤」与「墨玉金龙」。"),
-            ("3D 地球 / 月球 & 声浪：", "按住 Alt + 左键（或中键）可 360° 拨动星球，拖动挂件也会惯性旋转；开启霓虹声浪后，放音乐时音符会随节奏跳动。")
-        ));
-
-        cards.Children.Add(BuildCard(
-            "\uE72E", "三个超实用的「摸鱼护身符」",
-            ("秒切防窥时钟：", "随时按 Ctrl + Shift + H（或右键菜单），挂件瞬间变身极简小时钟，再按一次恢复。"),
-            ("鼠标穿透：", "开启后点击挂件会直接透到下方软件，完全不挡办公；光标悬停片刻即可再次拖动。"),
-            ("息屏淡隐：", "鼠标移开后文字自动变淡或藏起，专注工作不打扰，靠近自动亮起。")
-        ));
+        // Section 2: Natural Human-Written Notes Sheet
+        var noteSec = new StackPanel();
+        noteSec.Children.Add(BuildSectionLabel("几个藏着的小心思"));
+        var noteList = new StackPanel();
+        var notes = new (string Head, string Body)[]
+        {
+            ("底栏可以上下滑", "翻一翻就能看今日心愿、法定调休和距发薪日，薪资支持密码锁。"),
+            ("点水面就能喂锦鲤", "平时打字攒金币免费解锁 20 套动效；锦鲤傍晚会透暖金光，繁殖有隐藏款。"),
+            ("息屏淡隐 & 鼠标穿透", "忙起来像块安静的玻璃，不挡下面点东西，鼠标凑近再亮起。"),
+            ("打游戏自动躲进托盘", "全屏玩游戏或看视频时自动藏起来暂停渲染，切回桌面秒恢复。")
+        };
+        for (int i = 0; i < notes.Length; i++)
+        {
+            if (i > 0) noteList.Children.Add(new Border { Height = 1, Background = dividerBrush, IsHitTestVisible = false });
+            var noteItem = new StackPanel { Spacing = 2, Padding = new Thickness(0, 8, 0, 8) };
+            noteItem.Children.Add(new TextBlock
+            {
+                Text = notes[i].Head,
+                FontFamily = AppTypography.Ui,
+                FontSize = 13,
+                FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                Foreground = inkBrush,
+                IsTextScaleFactorEnabled = false
+            });
+            noteItem.Children.Add(new TextBlock
+            {
+                Text = notes[i].Body,
+                FontFamily = AppTypography.Ui,
+                FontSize = 12,
+                LineHeight = 18,
+                Foreground = subInkBrush,
+                TextWrapping = TextWrapping.Wrap,
+                IsTextScaleFactorEnabled = false
+            });
+            noteList.Children.Add(noteItem);
+        }
+        noteSec.Children.Add(new Border
+        {
+            Background = cardBg,
+            BorderBrush = cardBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(14),
+            Padding = new Thickness(14, 2, 14, 2),
+            Child = noteList
+        });
+        cards.Children.Add(noteSec);
 
         var scroll = new ScrollViewer
         {
@@ -260,32 +336,43 @@ internal sealed class WelcomeGuideWindow : Window
         Grid.SetRow(scroll, 1);
         root.Children.Add(scroll);
 
-        // Footer CTA
+        // Footer CTA + quiet free-software footnote
         var startBtn = new Button
         {
-            Content = "知道了，开始使用",
+            Content = "开始使用",
             FontFamily = AppTypography.Ui,
-            FontSize = 13.5,
-            FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+            FontSize = 13,
+            FontWeight = Microsoft.UI.Text.FontWeights.Medium,
             Height = 38,
             HorizontalAlignment = HorizontalAlignment.Stretch,
             CornerRadius = new CornerRadius(11),
             BorderThickness = new Thickness(0),
-            Background = accentBrush,
-            Foreground = whiteBrush
+            Background = ctaBg,
+            Foreground = ctaFg
         };
-        startBtn.Resources.SetResource("ButtonBackgroundPointerOver", accentHover);
-        startBtn.Resources.SetResource("ButtonBackgroundPressed", accentPressed);
-        startBtn.Resources.SetResource("ButtonForegroundPointerOver", whiteBrush);
-        startBtn.Resources.SetResource("ButtonForegroundPressed", whiteBrush);
+        startBtn.Resources.SetResource("ButtonBackgroundPointerOver", ctaHover);
+        startBtn.Resources.SetResource("ButtonBackgroundPressed", ctaPressed);
+        startBtn.Resources.SetResource("ButtonForegroundPointerOver", ctaFg);
+        startBtn.Resources.SetResource("ButtonForegroundPressed", ctaFg);
         startBtn.Click += (_, __) => Close();
+
+        var footerStack = new StackPanel { Spacing = 8 };
+        footerStack.Children.Add(startBtn);
+        footerStack.Children.Add(new TextBlock
+        {
+            Text = "个人免费小工具 · 如为付费购得，请及时申请退款",
+            FontFamily = AppTypography.Ui,
+            FontSize = 11,
+            Foreground = muteInkBrush,
+            HorizontalAlignment = HorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center,
+            IsTextScaleFactorEnabled = false
+        });
 
         var footer = new Border
         {
-            BorderBrush = dividerBrush,
-            BorderThickness = new Thickness(0, 1, 0, 0),
-            Padding = new Thickness(18, 12, 18, 16),
-            Child = startBtn
+            Padding = new Thickness(20, 10, 20, 16),
+            Child = footerStack
         };
         Grid.SetRow(footer, 2);
         root.Children.Add(footer);
@@ -314,15 +401,20 @@ internal sealed class WelcomeGuideWindow : Window
         windowSurface.SizeChanged += (_, __) => UpdateWindowContour();
         root.Loaded += (_, __) => UpdateWindowContour();
 
+        UiTypography.Apply(windowSurface, isDark);
         Content = windowSurface;
         Closed += (_, __) =>
         {
+            hwnd = IntPtr.Zero;
             StopGuideDrag();
             renderFrameMonitor?.Dispose();
             frameMonitor?.Dispose();
             frostedBackground.SystemBackdrop = null;
             SystemBackdrop = null;
             try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(windowContent).Clip = null; } catch { }
+            var geo = windowGeometry;
+            windowGeometry = null;
+            try { geo?.Dispose(); } catch { }
             NotifyDismissed();
         };
         ConfigureWindow();
@@ -364,9 +456,10 @@ internal sealed class WelcomeGuideWindow : Window
         appWindow.Changed += (_, args) => { if (args.DidSizeChange) UpdateWindowContour(); };
 
         double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
-        int w = (int)Math.Round(456 * dpi);
-        int h = (int)Math.Round(604 * dpi);
+        int w = (int)Math.Round(480 * dpi);
+        int h = (int)Math.Round(676 * dpi);
         var area = DisplayArea.GetFromWindowId(windowId, DisplayAreaFallback.Primary).WorkArea;
+        w = Math.Min(w, Math.Max(320, area.Width - 32));
         h = Math.Min(h, Math.Max(420, area.Height - 48));
         int x = area.X + (area.Width - w) / 2;
         int y = area.Y + (area.Height - h) / 2;

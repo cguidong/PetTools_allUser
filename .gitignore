@@ -25,3 +25,4 @@ diagnostics/
 *.log
 .env
 .env.*
+publish/

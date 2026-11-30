@@ -38,6 +38,7 @@ public sealed partial class MainWindow
         foreach (var story in coinStories.ToArray()) story.Stop();
         coinStories.Clear();
         activeCoinUpgrade = null;
+        ClearActiveWishCelebration();
         coins.Children.Clear();
         if (popupSettleTimer == null)
         {
@@ -64,7 +65,7 @@ public sealed partial class MainWindow
             nudgeReturnTimer = DispatcherQueue.CreateTimer();
             nudgeReturnTimer.Interval = TimeSpan.FromMilliseconds(60);
             nudgeReturnTimer.IsRepeating = false;
-            nudgeReturnTimer.Tick += (_, __) => MoveCursorAbsolute(nudgeX, nudgeY);
+            nudgeReturnTimer.Tick += (_, __) => { if (!disposed && !exiting) MoveCursorAbsolute(nudgeX, nudgeY); };
         }
         nudgeReturnTimer.Start();
     }
@@ -97,6 +98,10 @@ public sealed partial class MainWindow
         shopEffectPreview = effect;
         UpdateActivityRegistration();
         nextAmbientEffectAt = elapsed.ElapsedMilliseconds;
+        // Apply immediately on the current dispatcher turn instead of waiting 0-100ms for the polling timer.
+        ShowAmbientShopEffect();
+        UpdateTextTransition();
+        UpdateStatsTransition();
     }
 
     void QueueAmbientPreview()
@@ -115,28 +120,79 @@ public sealed partial class MainWindow
 
 
     bool windowSleepPaused;
+    bool hiddenForFullscreen;
     bool batterySaverLowFps;
     long nextFullscreenCheckAt;
+
+    bool IsSameMonitorFullscreenForeground()
+    {
+        IntPtr fg = GetForegroundWindow();
+        if (fg == IntPtr.Zero || fg == hwnd || !IsWindowVisible(fg) || IsIconic(fg)) return false;
+        if (GetWindowThreadProcessId(fg, out uint fgPid) != 0 && fgPid == (uint)Environment.ProcessId) return false;
+        IntPtr widgetMonitor = MonitorFromWindow(hwnd, 2 /* MONITOR_DEFAULTTONEAREST */);
+        if (widgetMonitor == IntPtr.Zero || MonitorFromWindow(fg, 2) != widgetMonitor) return false;
+
+        var cls = new System.Text.StringBuilder(64);
+        if (GetClassName(fg, cls, cls.Capacity) > 0)
+        {
+            string c = cls.ToString();
+            if (c is "Progman" or "WorkerW" or "Shell_TrayWnd" or "Shell_SecondaryTrayWnd"
+                or "Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow")
+                return false;
+        }
+
+        // The foreground window itself must physically cover the full monitor (including taskbar area)
+        // before any fullscreen-hide rule can trigger, preventing global QUNS_BUSY (Focus Assist / DND /
+        // Wallpaper Engine) from hiding the widget whenever any normal app is focused.
+        var info = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+        if (!GetMonitorInfo(widgetMonitor, ref info) || !GetWindowRect(fg, out NativeClientRect fgRect))
+            return false;
+        var mon = info.MonitorRect;
+        var work = info.WorkRect;
+        bool coversFullMonitor =
+            fgRect.Left <= mon.Left + 2 && fgRect.Top <= mon.Top + 2 &&
+            fgRect.Right >= mon.Right - 2 && fgRect.Bottom >= mon.Bottom - 2;
+        if (!coversFullMonitor) return false;
+
+        // 1. Exclusive D3D fullscreen (3) or presentation mode (4) on this full-monitor foreground window.
+        // Intentionally excludes QUNS_BUSY (2), which fires globally under Windows Focus Assist / DND.
+        if (SHQueryUserNotificationState(out int state) == 0 && (state == 3 || state == 4))
+            return true;
+
+        // 2. When a visible taskbar exists on this monitor (work area strictly smaller than monitor rect),
+        // any non-shell foreground window covering the entire physical monitor (including over the taskbar)
+        // is genuinely fullscreen (Chrome/Edge f/F11 video, borderless-fullscreen games, PotPlayer/VLC).
+        // Chrome/Edge keep WS_MAXIMIZE when entering fullscreen from a maximized window, so do not reject WS_MAXIMIZE here.
+        bool hasVisibleTaskbar =
+            work.Left > mon.Left + 4 || work.Top > mon.Top + 4 ||
+            work.Right < mon.Right - 4 || work.Bottom < mon.Bottom - 4;
+        if (hasVisibleTaskbar) return true;
+
+        // 3. Auto-hide taskbar fallback (work == monitor): require non-maximized captionless or full-client window.
+        int fgStyle = GetWindowLong(fg, GWL_STYLE);
+        bool isMaximized = (fgStyle & 0x01000000 /* WS_MAXIMIZE */) != 0;
+        if (isMaximized) return false;
+        if ((fgStyle & 0x00C00000 /* WS_CAPTION */) == 0) return true;
+        if (GetClientRect(fg, out NativeClientRect clientRect))
+        {
+            int monW = mon.Right - mon.Left, monH = mon.Bottom - mon.Top;
+            if ((clientRect.Right - clientRect.Left) >= monW - 2 &&
+                (clientRect.Bottom - clientRect.Top) >= monH - 2)
+                return true;
+        }
+        return false;
+    }
 
     void UpdateWindowSleepState(bool force = false)
     {
         if (disposed || exiting) return;
         long now = elapsed.ElapsedMilliseconds;
         if (!force && now < nextFullscreenCheckAt) return;
-        nextFullscreenCheckAt = now + 1500;
+        nextFullscreenCheckAt = now + 800;
         bool fullscreenBusy = false;
         if (!activitySessionLocked)
         {
-            try
-            {
-                if (SHQueryUserNotificationState(out int state) == 0 && (state == 2 || state == 3 || state == 4))
-                {
-                    IntPtr fg = GetForegroundWindow();
-                    if (fg != IntPtr.Zero && fg != hwnd &&
-                        MonitorFromWindow(fg, 2 /* MONITOR_DEFAULTTONEAREST */) == MonitorFromWindow(hwnd, 2))
-                        fullscreenBusy = true;
-                }
-            }
+            try { fullscreenBusy = IsSameMonitorFullscreenForeground(); }
             catch { }
         }
         bool onBatterySaver = false;
@@ -146,20 +202,50 @@ public sealed partial class MainWindow
                 && power.ACLineStatus == 0 && (power.SystemStatusFlag & 1) != 0;
         }
         catch { }
-        // Battery saver or same-monitor fullscreen apps throttle effects smoothly to 30fps without freezing;
-        // only true session lock pauses rendering completely.
+
+        // Auto-hide to tray when a fullscreen / borderless-fullscreen game runs on this monitor,
+        // and restore automatically when the user leaves the game.
+        if (fullscreenBusy && !isDragging)
+        {
+            if (!hiddenForFullscreen && IsWindowVisible(hwnd))
+            {
+                hiddenForFullscreen = true;
+                koi3DHungryWindow?.Suspend();
+                native.Hide();
+                Diag("fullscreen-auto-hide");
+            }
+        }
+        else if (!fullscreenBusy && hiddenForFullscreen)
+        {
+            hiddenForFullscreen = false;
+            native.Show();
+            ApplyMouseClickThrough();
+            UpdateHoverDragMonitor();
+            try
+            {
+                SetWindowPos(hwnd, new IntPtr(settings.Topmost ? -1 : -2), 0, 0, 0, 0, 0x0013 /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE */);
+            }
+            catch { }
+            Diag("fullscreen-auto-restore");
+        }
+
+        bool fullscreenChanged = fullscreenAppActive != fullscreenBusy;
         fullscreenAppActive = fullscreenBusy;
         batterySaverLowFps = onBatterySaver || fullscreenBusy;
-        bool shouldSleep = activitySessionLocked || (fullscreenBusy && !settings.Topmost);
+        if (fullscreenChanged) UpdateActivityRegistration();
+        bool shouldSleep = activitySessionLocked || fullscreenBusy;
         if (shouldSleep == windowSleepPaused) return;
         windowSleepPaused = shouldSleep;
-        PauseAmbientStoriesForDrag(shouldSleep);
-        SetPetAnimationsDragPaused(shouldSleep);
+        bool pauseWork = shouldSleep || minimalIdleActive;
+        PauseAmbientStoriesForDrag(pauseWork);
+        if (!isDragging) SetPetAnimationsDragPaused(pauseWork);
+        SyncMusicMonitorSleepState(pauseWork);
         if (shouldSleep)
         {
+            koi3DHungryWindow?.Suspend();
             desktopSource.Pause();
         }
-        else if (!koi3DPausedGlass)
+        else if (!koi3DPausedGlass && IsWindowVisible(hwnd))
         {
             desktopSource.Resume();
         }
@@ -179,6 +265,7 @@ public sealed partial class MainWindow
     [DllImport("kernel32.dll")] static extern bool GetSystemPowerStatus(out SystemPowerStatus status);
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out NativeClientRect rect);
 
     void PauseAmbientStoriesForDrag(bool pause)
     {
@@ -384,10 +471,12 @@ public sealed partial class MainWindow
 
     async void EmitCoin(Point origin, int amount)
     {
-        if (EffectiveStealthMode || emittedCoins == int.MaxValue) return;
+        if (disposed || exiting || EffectiveStealthMode || emittedCoins == int.MaxValue) return;
         try { emittedCoins = Math.Max(emittedCoins, await privacy.WriteAsync(writer => writer.AddCoins(amount), PrivacyStore.Changes.Balance)); }
-        catch (IOException ex) { App.RecordEvent("coin save failed: " + ex.Message); return; }
-        if (disposed || exiting) return;
+        catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { App.RecordEvent("coin save failed: " + ex.Message); return; }
+        if (disposed || exiting || surface.XamlRoot == null) return;
+        try
+        {
         GlassProfile.Event("coin-emit");
         if (!uiSettings.AnimationsEnabled) return;
         if (EffectivePetId == "polar-bear")
@@ -415,15 +504,16 @@ public sealed partial class MainWindow
         double left = origin.X / PhysicalScale - halfCoin;
         double top = CoinHeadroom + origin.Y / PhysicalScale - coinSize;
         double landing = CoinHeadroom - coinSize - top;
-        double glassWidth = surface.Width / PhysicalScale;
+        double glassWidth = Math.Max(90, surface.Width / PhysicalScale);
+        double minHitX = 40, maxHitX = Math.Max(minHitX, glassWidth - 40);
         double startX = left + halfCoin;
         // A balanced fan of short arcs, with small variations instead of unrelated random parameters.
         int lane = (emittedCoins - 1) % 5;
         double offset = lane switch { 0 => -36, 1 => -12, 2 => 22, 3 => -24, _ => 10 };
-        double hitX = Math.Clamp(startX + offset + Random.Shared.NextDouble() * 6 - 3, 40, glassWidth - 40);
+        double hitX = Math.Clamp(startX + offset + Random.Shared.NextDouble() * 6 - 3, minHitX, maxHitX);
         double drift = Math.Sign(hitX - startX) * (7 + Random.Shared.NextDouble() * 3);
-        double secondX = Math.Clamp(hitX + drift * .7, 40, glassWidth - 40);
-        double finalX = Math.Clamp(hitX + drift, 40, glassWidth - 40);
+        double secondX = Math.Clamp(hitX + drift * .7, minHitX, maxHitX);
+        double finalX = Math.Clamp(hitX + drift, minHitX, maxHitX);
         int apexAt = Random.Shared.Next(240, 257), hitAt = Random.Shared.Next(515, 542);
         int secondAt = hitAt + 245, thirdAt = secondAt + 165;
         double jump = (lane == 0 ? 44 : lane == 2 ? 42 : 38) + Random.Shared.NextDouble() * 4 - 2 + tier * .5;
@@ -538,7 +628,7 @@ public sealed partial class MainWindow
             coins.Children.Remove(coin);
             foreach (var visual in burstBits) coins.Children.Remove(visual);
             foreach (var impact in impacts) coins.Children.Remove(impact);
-            if (coins.Children.Count == 0) CloseCoinLayer();
+            if (coins.Children.Count == 0 && activeWishCelebration == null) CloseCoinLayer();
         };
         coinStories.Add(storyboard);
         storyboard.Begin();
@@ -553,6 +643,11 @@ public sealed partial class MainWindow
         };
         Storyboard.SetTarget(lift, petClickLift); Storyboard.SetTargetProperty(lift, "Y");
         petClickAnimation = new Storyboard(); petClickAnimation.Children.Add(lift); petClickAnimation.Begin();
+        }
+        catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
+        {
+            App.RecordEvent("coin emit ui failed: " + ex.Message);
+        }
     }
 
     static FrameworkElement CreateShopStar(double size, bool lightBackground)
@@ -874,8 +969,10 @@ public sealed partial class MainWindow
                 };
                 Add(spark, x - 7, y - 7);
                 var movement = new CompositeTransform(); spark.RenderTransform = movement;
-                double endX = Math.Clamp(x + Math.Cos(angle) * distance, 10, coins.Width - 18) - x;
-                double endY = Math.Clamp(y + Math.Sin(angle) * distance, 48, coins.Height - 18) - y;
+                double maxSparkX = Math.Max(10, coins.Width - 18);
+                double maxSparkY = Math.Max(48, coins.Height - 18);
+                double endX = Math.Clamp(x + Math.Cos(angle) * distance, 10, maxSparkX) - x;
+                double endY = Math.Clamp(y + Math.Sin(angle) * distance, 48, maxSparkY) - y;
                 int duration = 950 + (i % 4) * 100;
                 Animate(movement, "TranslateX", 0, endX, 0, duration);
                 Animate(movement, "TranslateY", 0, endY, 0, duration);
@@ -937,15 +1034,35 @@ public sealed partial class MainWindow
             coinStories.Remove(story);
             if (ReferenceEquals(activeCoinUpgrade, label)) activeCoinUpgrade = null;
             foreach (var visual in visuals) coins.Children.Remove(visual);
-            if (coins.Children.Count == 0) CloseCoinLayer();
+            if (coins.Children.Count == 0 && activeWishCelebration == null) CloseCoinLayer();
         };
         coinStories.Add(story); story.Begin();
         GlassProfile.Event("coin-milestone " + count);
     }
 
+    void ClearActiveWishCelebration()
+    {
+        if (activeWishStory != null)
+        {
+            activeWishStory.Stop();
+            coinStories.Remove(activeWishStory);
+            activeWishStory = null;
+        }
+        if (activeWishVisuals != null)
+        {
+            foreach (var v in activeWishVisuals) coins.Children.Remove(v);
+            activeWishVisuals = null;
+        }
+        if (activeWishCelebration != null)
+        {
+            coinOverlay.Children.Remove(activeWishCelebration);
+            activeWishCelebration = null;
+        }
+    }
+
     void CelebrateWishCompleted(string name)
     {
-        if (!uiSettings.AnimationsEnabled) return;
+        if (disposed || exiting || !uiSettings.AnimationsEnabled || surface.XamlRoot == null) return;
         if (!trackingCoins)
         {
             coinPopup.XamlRoot = surface.XamlRoot;
@@ -954,11 +1071,18 @@ public sealed partial class MainWindow
             trackingCoins = true;
             CompositionTarget.Rendering += TrackCoinLayer;
         }
+        else
+        {
+            PositionCoinLayer();
+        }
+        double scale = Math.Max(.5, PhysicalScale);
+        double canvasW = coins.Width > 0 ? coins.Width : Math.Max(220, surface.Width / scale);
+        double overlayW = coinOverlay.Width > 0 ? coinOverlay.Width : Math.Max(220, surface.Width);
         var story = new Storyboard();
         var visuals = new System.Collections.Generic.List<UIElement>();
-        void Add(UIElement visual, double left, double top)
+        void AddSpark(UIElement visual, double left, double top)
         {
-            Canvas.SetLeft(visual, left); Canvas.SetTop(visual, top);
+            Canvas.SetLeft(visual, Math.Round(left)); Canvas.SetTop(visual, Math.Round(top));
             visuals.Add(visual); coins.Children.Add(visual);
         }
         void Animate(DependencyObject target, string property, double from, double to, int start, int duration, bool ease = true)
@@ -972,52 +1096,193 @@ public sealed partial class MainWindow
             Storyboard.SetTarget(animation, target); Storyboard.SetTargetProperty(animation, property);
             story.Children.Add(animation);
         }
-        bool paleBackground = textAppearanceInitialized && lightness < .5;
-        var gold = new SolidColorBrush(paleBackground ? Windows.UI.Color.FromArgb(255, 111, 79, 30) : Windows.UI.Color.FromArgb(255, 255, 232, 174));
-        var palette = new[] { Windows.UI.Color.FromArgb(255, 255, 214, 120), Windows.UI.Color.FromArgb(255, 255, 170, 200), Windows.UI.Color.FromArgb(255, 150, 200, 255) };
-        string display = string.IsNullOrWhiteSpace(name) ? "小心愿" : name.Trim();
-        double width = Math.Min(212, Math.Max(120, coins.Width - 32));
-        var label = new Border
+        void AddKeyFrames(DependencyObject target, string property, int beginMs, params (int Ms, double Value, EasingFunctionBase? Ease)[] frames)
         {
-            Width = width, IsHitTestVisible = false,
-            Child = new TextBlock
-            {
-                Text = "心愿达成 · " + display, FontSize = 15, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                Foreground = gold, TextAlignment = TextAlignment.Center, TextWrapping = TextWrapping.NoWrap,
-                TextTrimming = TextTrimming.CharacterEllipsis, IsTextScaleFactorEnabled = false
-            }
-        };
-        double centerX = coins.Width / 2;
-        double centerY = CoinHeadroom + Math.Max(24, (coins.Height - CoinHeadroom) * .6);
-        Add(label, centerX - width / 2, centerY - 14);
-        var labelMove = new TranslateTransform { Y = 8 }; label.RenderTransform = labelMove;
-        Animate(labelMove, "Y", 8, 0, 0, 260);
-        Animate(label, "Opacity", 1, 0, 2600, 400, false);
-        int sparks = 12;
-        for (int i = 0; i < sparks; i++)
-        {
-            double angle = Math.PI * 2 * i / sparks;
-            double distance = 26 + (i % 4) * 6;
-            var spark = new TextBlock
-            {
-                Text = i % 3 == 0 ? "✦" : "•", FontSize = i % 3 == 0 ? 13 : 10,
-                Foreground = new SolidColorBrush(palette[i % palette.Length]),
-                IsTextScaleFactorEnabled = false, RenderTransformOrigin = new Point(.5, .5)
-            };
-            Add(spark, centerX - 6, centerY - 6);
-            var movement = new CompositeTransform(); spark.RenderTransform = movement;
-            double endX = Math.Clamp(centerX + Math.Cos(angle) * distance, 8, coins.Width - 16) - centerX;
-            double endY = Math.Clamp(centerY + Math.Sin(angle) * distance * .7, CoinHeadroom + 8, coins.Height - 16) - centerY;
-            int duration = 900 + (i % 4) * 90;
-            Animate(movement, "TranslateX", 0, endX, 0, duration);
-            Animate(movement, "TranslateY", 0, endY, 0, duration);
-            Animate(spark, "Opacity", 1, 0, 180, duration, false);
+            var anim = new DoubleAnimationUsingKeyFrames { BeginTime = TimeSpan.FromMilliseconds(beginMs) };
+            foreach (var f in frames)
+                anim.KeyFrames.Add(new EasingDoubleKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(f.Ms)), Value = f.Value, EasingFunction = f.Ease });
+            Storyboard.SetTarget(anim, target); Storyboard.SetTargetProperty(anim, property);
+            story.Children.Add(anim);
         }
+
+        ClearActiveWishCelebration();
+
+        bool paleBackground = textAppearanceInitialized && lightness < .5;
+        var textColor = paleBackground ? Windows.UI.Color.FromArgb(245, 24, 24, 28) : Windows.UI.Color.FromArgb(250, 255, 255, 255);
+        var shadowColor = paleBackground ? Windows.UI.Color.FromArgb(46, 255, 255, 255) : Windows.UI.Color.FromArgb(140, 0, 0, 0);
+        var accentColor = paleBackground ? Windows.UI.Color.FromArgb(255, 10, 132, 255) : Windows.UI.Color.FromArgb(245, 186, 230, 253);
+        var palette = paleBackground
+            ? new[]
+            {
+                Windows.UI.Color.FromArgb(255, 10, 132, 255),
+                Windows.UI.Color.FromArgb(255, 56, 189, 248),
+                Windows.UI.Color.FromArgb(255, 99, 102, 241),
+                Windows.UI.Color.FromArgb(255, 245, 158, 11)
+            }
+            : new[]
+            {
+                Windows.UI.Color.FromArgb(245, 255, 255, 255),
+                Windows.UI.Color.FromArgb(245, 186, 230, 253),
+                Windows.UI.Color.FromArgb(240, 153, 246, 228),
+                Windows.UI.Color.FromArgb(240, 254, 243, 199)
+            };
+
+        // Delicate starlight bursts flanking the floating text in the headroom above the card
+        double centerX = canvasW / 2;
+        double spreadX = Math.Min(72, Math.Max(30, canvasW * .26));
+        var bursts = new (double X, double Y, int Delay)[]
+        {
+            (Math.Max(26, centerX - spreadX), 36, 40),
+            (Math.Min(canvasW - 26, centerX + spreadX), 30, 220)
+        };
+        for (int b = 0; b < bursts.Length; b++)
+        {
+            var (bx, by, delay) = bursts[b];
+            var halo = new Microsoft.UI.Xaml.Shapes.Ellipse
+            {
+                Width = 16, Height = 16, StrokeThickness = 1,
+                Stroke = new SolidColorBrush(palette[b % palette.Length]),
+                Opacity = 0, IsHitTestVisible = false, RenderTransformOrigin = new Point(.5, .5)
+            };
+            AddSpark(halo, bx - 8, by - 8);
+            var haloScale = new ScaleTransform { ScaleX = .35, ScaleY = .35 };
+            halo.RenderTransform = haloScale;
+            Animate(haloScale, "ScaleX", .35, 2.4, delay, 620);
+            Animate(haloScale, "ScaleY", .35, 2.4, delay, 620);
+            AddKeyFrames(halo, "Opacity", delay,
+                (0, 0, null),
+                (70, .48, new CubicEase { EasingMode = EasingMode.EaseOut }),
+                (620, 0, new CubicEase { EasingMode = EasingMode.EaseIn }));
+
+            const int sparksPerBurst = 10;
+            for (int i = 0; i < sparksPerBurst; i++)
+            {
+                double angle = Math.PI * 2 * i / sparksPerBurst + (b == 1 ? .22 : 0);
+                double dist = 18 + (i % 3) * 9;
+                bool isStar = i % 3 == 0;
+                var sparkBrush = new SolidColorBrush(palette[(i + b) % palette.Length]);
+                FrameworkElement spark;
+                double half;
+                if (isStar)
+                {
+                    spark = new TextBlock
+                    {
+                        Text = "✦", FontSize = 10, FontFamily = AppTypography.Ui, Foreground = sparkBrush,
+                        IsTextScaleFactorEnabled = false, IsHitTestVisible = false,
+                        Opacity = 0, RenderTransformOrigin = new Point(.5, .5)
+                    };
+                    half = 5;
+                }
+                else
+                {
+                    double dot = i % 2 == 0 ? 4 : 3;
+                    spark = new Microsoft.UI.Xaml.Shapes.Ellipse
+                    {
+                        Width = dot, Height = dot, Fill = sparkBrush,
+                        IsHitTestVisible = false, Opacity = 0, RenderTransformOrigin = new Point(.5, .5)
+                    };
+                    half = dot / 2;
+                }
+                AddSpark(spark, bx - half, by - half);
+                var movement = new TranslateTransform();
+                spark.RenderTransform = movement;
+                double endX = Math.Clamp(bx + Math.Cos(angle) * dist, 8, Math.Max(8, canvasW - 14)) - bx;
+                double peakY = Math.Clamp(by + Math.Sin(angle) * dist * .78, 6, CoinHeadroom + 14) - by;
+                double droopY = Math.Clamp(by + Math.Sin(angle) * dist * .78 + 14, 8, CoinHeadroom + 26) - by;
+                int dur = 1050 + (i % 3) * 140;
+                int peakMs = (int)(dur * .52);
+                Animate(movement, "X", 0, endX, delay, dur);
+                AddKeyFrames(movement, "Y", delay,
+                    (0, 0, null),
+                    (peakMs, peakY, new CubicEase { EasingMode = EasingMode.EaseOut }),
+                    (dur, droopY, new SineEase { EasingMode = EasingMode.EaseIn }));
+                AddKeyFrames(spark, "Opacity", delay,
+                    (0, 0, null),
+                    (60, .95, null),
+                    (peakMs, .82, null),
+                    (dur, 0, new CubicEase { EasingMode = EasingMode.EaseIn }));
+            }
+        }
+
+        // Borderless native-DPI floating text directly on coinOverlay (no ScaleTransform resampling, no opaque pill)
+        string display = string.IsNullOrWhiteSpace(name) ? "小心愿" : name.Trim();
+        string fullLabel = "心愿达成 · " + display;
+        double textSize = Math.Clamp(Math.Round(14 * scale), 12, 22);
+        double glyphSize = Math.Clamp(Math.Round(12 * scale), 10, 18);
+
+        Grid BuildLabelRow(Windows.UI.Color fg, Windows.UI.Color glyphFg)
+        {
+            var g = new Grid { ColumnSpacing = 6, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var star = new TextBlock
+            {
+                Text = "✦", FontSize = glyphSize, FontFamily = AppTypography.Ui, Foreground = new SolidColorBrush(glyphFg),
+                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+            };
+            var text = new TextBlock
+            {
+                Text = fullLabel, FontSize = textSize, FontFamily = caption.FontFamily,
+                Foreground = new SolidColorBrush(fg), TextWrapping = TextWrapping.NoWrap,
+                TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
+                IsTextScaleFactorEnabled = false
+            };
+            UiTypography.SetWeight(text, Microsoft.UI.Text.FontWeights.Normal, !paleBackground);
+            Grid.SetColumn(star, 0);
+            Grid.SetColumn(text, 1);
+            g.Children.Add(star);
+            g.Children.Add(text);
+            return g;
+        }
+
+        var labelStack = new Grid
+        {
+            HorizontalAlignment = HorizontalAlignment.Center,
+            MaxWidth = Math.Max(160, overlayW - 20),
+            IsHitTestVisible = false
+        };
+        var shadowRow = BuildLabelRow(shadowColor, shadowColor);
+        shadowRow.Margin = new Thickness(0, 1, 0, 0);
+        labelStack.Children.Add(shadowRow);
+        labelStack.Children.Add(BuildLabelRow(textColor, accentColor));
+
+        var host = new Grid
+        {
+            Width = Math.Round(overlayW), IsHitTestVisible = false,
+            UseLayoutRounding = true, Opacity = 0
+        };
+        host.Children.Add(labelStack);
+        activeWishCelebration = host;
+
+        double bannerTop = Math.Round(Math.Max(14 * scale, (CoinHeadroom - 32) * scale));
+        Canvas.SetLeft(host, 0);
+        Canvas.SetTop(host, bannerTop);
+        coinOverlay.Children.Add(host);
+
+        var hostMove = new TranslateTransform { Y = Math.Round(8 * scale) };
+        host.RenderTransform = hostMove;
+        AddKeyFrames(hostMove, "Y", 0,
+            (0, Math.Round(8 * scale), null),
+            (280, 0, new CubicEase { EasingMode = EasingMode.EaseOut }),
+            (2750, 0, null),
+            (3150, -Math.Round(5 * scale), new CubicEase { EasingMode = EasingMode.EaseIn }));
+        AddKeyFrames(host, "Opacity", 0,
+            (0, 0, null),
+            (220, 1, new CubicEase { EasingMode = EasingMode.EaseOut }),
+            (2750, 1, null),
+            (3150, 0, new CubicEase { EasingMode = EasingMode.EaseIn }));
+
+        activeWishStory = story;
+        activeWishVisuals = visuals;
         story.Completed += (_, __) =>
         {
             coinStories.Remove(story);
+            coinOverlay.Children.Remove(host);
             foreach (var visual in visuals) coins.Children.Remove(visual);
-            if (coins.Children.Count == 0) CloseCoinLayer();
+            if (ReferenceEquals(activeWishStory, story)) activeWishStory = null;
+            if (ReferenceEquals(activeWishVisuals, visuals)) activeWishVisuals = null;
+            if (ReferenceEquals(activeWishCelebration, host)) activeWishCelebration = null;
+            if (coins.Children.Count == 0 && activeWishCelebration == null) CloseCoinLayer();
         };
         coinStories.Add(story); story.Begin();
         GlassProfile.Event("wish-completed");

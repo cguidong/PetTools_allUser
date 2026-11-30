@@ -16,7 +16,7 @@ internal sealed class WidgetMenuWindow : Window
 {
     const double MenuWidth = 142, RowHeight = 28, MenuPadding = 4;
     const double DividerSpace = 7;
-    const double MenuHeight = RowHeight * 5 + DividerSpace + MenuPadding * 2;
+    const double MenuHeight = RowHeight * 6 + DividerSpace + MenuPadding * 2;
     readonly Action<uint> selected;
     readonly Action dismissed;
     readonly IntPtr hwnd;
@@ -25,7 +25,7 @@ internal sealed class WidgetMenuWindow : Window
     readonly StackPanel panel;
     readonly Border divider;
     readonly List<Button> items = new();
-    readonly Button clickThroughItem, stealthClockItem;
+    readonly Button clickThroughItem, stealthClockItem, idleTextDimItem;
     readonly AccessibilitySettings accessibility = new();
     readonly UISettings systemColors = new();
     readonly bool rounded = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
@@ -74,6 +74,7 @@ internal sealed class WidgetMenuWindow : Window
         AddItem(1, "设置", "\uE713");
         clickThroughItem = AddItem(4, "开启鼠标穿透", "\uE962");
         stealthClockItem = AddItem(5, "开启防窥时钟", "\uE823");
+        idleTextDimItem = AddItem(6, "开启息屏模式", "\uE708");
         AddItem(2, "隐藏到托盘", "\uED1A");
         divider = new Border { Height = 1 };
         panel.Children.Add(divider);
@@ -96,6 +97,7 @@ internal sealed class WidgetMenuWindow : Window
 
     internal void SetClickThrough(bool enabled)
     {
+        if (closed) return;
         string label = enabled ? "关闭鼠标穿透" : "开启鼠标穿透";
         if (clickThroughItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
             text.Text = label;
@@ -104,10 +106,20 @@ internal sealed class WidgetMenuWindow : Window
 
     internal void SetStealthClockMode(bool enabled)
     {
+        if (closed) return;
         string label = enabled ? "退出防窥时钟" : "开启防窥时钟";
         if (stealthClockItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
             text.Text = label;
         AutomationProperties.SetName(stealthClockItem, label);
+    }
+
+    internal void SetIdleTextDim(bool enabled)
+    {
+        if (closed) return;
+        string label = enabled ? "关闭息屏模式" : "开启息屏模式";
+        if (idleTextDimItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
+            text.Text = label;
+        AutomationProperties.SetName(idleTextDimItem, label);
     }
 
     Button AddItem(uint command, string label, string glyph)
@@ -177,7 +189,7 @@ internal sealed class WidgetMenuWindow : Window
         items[0].Focus(FocusState.Pointer);
         DispatcherQueue.TryEnqueue(() =>
         {
-            if (!IsOpen) return;
+            if (!IsOpen || closed) return;
             items[0].Focus(FocusState.Pointer);
         });
     }
@@ -196,6 +208,7 @@ internal sealed class WidgetMenuWindow : Window
         if (closed) return;
         shuttingDown = true;
         closed = true;
+        IsOpen = false;
         try { Close(); } catch { }
     }
 

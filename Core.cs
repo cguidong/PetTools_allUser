@@ -79,6 +79,7 @@ namespace OffWorkWidget
         public bool CompactCardWithoutPet = true;
         public bool ShowStatsCard = true;
         public bool IdleTextDimEnabled = false;
+        public bool IdleMinimalMode = false;
         public bool HideAllText = false;
         public int IdleTextOpacity = 25;
         public bool UseChinaHolidays = true;
