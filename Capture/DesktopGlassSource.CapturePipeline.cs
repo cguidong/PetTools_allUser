@@ -1,0 +1,437 @@
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
+using System.Threading.Tasks;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+
+namespace OffWorkWidget.WinUI;
+
+internal sealed partial class DesktopGlassSource
+{
+    internal void Capture()
+    {
+        long nowCheck = MotionClock;
+        if (nowCheck - lastUnavailableCheckAt >= 120)
+        {
+            lastUnavailableCheckAt = nowCheck;
+            if (HasUnavailableSource())
+            {
+                hasCapturedSceneStamp = false;
+                Volatile.Write(ref backgroundFrameWanted, 1);
+            }
+        }
+        if (followMovingHost)
+        {
+            if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return;
+            SampleDragSpeed(x, y);
+            // Reuse the uploaded pixels inside the atlas. Once outside it, avoid
+            // waiting an extra refresh interval after the previous capture finished.
+            long lastSample = AtlasCovers(x, y, w, h) ? lastCaptureAt : lastPassStart;
+            if (MotionClock - lastSample >= motionInterval) RequestFrame();
+            return;
+        }
+        int idleInterval = visualDrag || preparingWindowMove ||
+            (ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive) ? motionInterval : CaptureInterval;
+        if (MotionClock - lastCaptureAt >= idleInterval) RequestFrame();
+    }
+
+    async void RequestFrame()
+    {
+        try
+        {
+        // While a moving window is under the card, chain sampling passes with no
+        // idle gap: the timer cadence is only a floor, not the update rate.
+        if (inFlight)
+        {
+            long stuck = MotionClock - captureStartedAt;
+            int stuckLimit = followMovingHost ? 350 : StuckCaptureMilliseconds;
+            if (stuck <= stuckLimit)
+            {
+                Volatile.Write(ref backgroundFrameWanted, 1);
+                return;
+            }
+            // PrintWindow is a synchronous cross-process message: one hung source
+            // window can block the worker forever and freeze the glass on an old
+            // scene. Abandon that pass and stop using blocking sources for a while.
+            captureGeneration++;
+            inFlight = false;
+            blockingCooldownUntil = MotionClock + blockingCooldown;
+            // Retrying a hung source every second would pile up blocked workers.
+            blockingCooldown = Math.Min(300000, blockingCooldown * 2);
+            Volatile.Write(ref backgroundFrameWanted, 0);
+            try { App.RecordEvent("glass capture abandoned after " + stuck + "ms"); } catch { }
+            if (HasUnavailableSource()) hasCapturedSceneStamp = false;
+        }
+        if (disposed || frozen || paused || !IsActive || !IsWindowVisible(handle) || IsIconic(handle)) return;
+        UpdateRemoteBackdrop(triggerCapture: false);
+        bool droppedUnavailable = HasUnavailableSource();
+        Volatile.Write(ref backgroundFrameWanted, 0);
+        int pass = ++captureGeneration;
+        if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return;
+        long now = MotionClock;
+        SampleDragSpeed(x, y);
+        // A static, complete atlas only needs geometry probing every 32ms. Moving
+        // the sampling transform still happens every render, without a worker task.
+        bool usingScreenCapture = ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled;
+        if (usingScreenCapture)
+        {
+            // During active drag on Win10, reuse the uploaded atlas at full 1-144Hz via GPU matrix transform
+            // without stalling the UI thread on repeated multi-MB WriteableBitmap uploads, until the card
+            // approaches the atlas edge (40px guard) or a live video refresh window (120ms) elapses.
+            if (followMovingHost && atlas != null && !atlas.PendingRegion && AtlasCovers(x, y, w, h))
+            {
+                bool comfortablyInside =
+                    (x >= atlasX + 40 || atlasX <= GetSystemMetrics(76)) &&
+                    (y >= atlasY + 40 || atlasY <= GetSystemMetrics(77)) &&
+                    (x + w <= atlasX + atlas.Width - 40 || atlasX + atlas.Width >= GetSystemMetrics(76) + GetSystemMetrics(78)) &&
+                    (y + h <= atlasY + atlas.Height - 40 || atlasY + atlas.Height >= GetSystemMetrics(77) + GetSystemMetrics(79));
+                int dragReuseMs = ScreenCaptureExperiment.IsLiveActive ? 120 : 250;
+                if (comfortablyInside && Volatile.Read(ref windowMotionDirty) == 0 &&
+                    MotionClock - lastCaptureAt < dragReuseMs)
+                    return;
+            }
+        }
+        else if (followMovingHost && hasCapturedSceneStamp && atlas != null && !atlas.PendingRegion &&
+            AtlasCovers(x, y, w, h) && Volatile.Read(ref windowMotionDirty) == 0 &&
+            now >= Volatile.Read(ref layoutBurstUntil) &&
+            CompositorWindowCapture.Revision == capturedContentRevision)
+        {
+            // Keep a 40px edge-guard prefetch on Win11 (matching Win10) so fast drags start
+            // capturing the next atlas BEFORE hitting the boundary and stalling.
+            bool comfortablyInside =
+                (x >= atlasX + 40 || atlasX <= GetSystemMetrics(76)) &&
+                (y >= atlasY + 40 || atlasY <= GetSystemMetrics(77)) &&
+                (x + w <= atlasX + atlas.Width - 40 || atlasX + atlas.Width >= GetSystemMetrics(76) + GetSystemMetrics(78)) &&
+                (y + h <= atlasY + atlas.Height - 40 || atlasY + atlas.Height >= GetSystemMetrics(77) + GetSystemMetrics(79));
+            if (comfortablyInside &&
+                MotionClock - lastCaptureAt < (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ? 160 : 250))
+                return;
+        }
+        if (preparingWindowMove && !followMovingHost &&
+            MotionClock - lastCaptureAt < motionInterval) return;
+        if (followMovingHost) ObserveWindowMotion(x, y);
+        // Use a symmetric, hysteresis-stabilized margin tier so atlas dimensions stay constant across turns (zero mid-drag WriteableBitmap thrash).
+        bool dxgiWin10 = ScreenCaptureExperiment.Enabled && DxgiDesktopCapture.IsActive;
+        bool gdiWin10Fallback = ScreenCaptureExperiment.Enabled && !DxgiDesktopCapture.IsActive;
+        // Keep drag atlas margin constant across direction reversals to prevent repeated LOH WriteableBitmap reallocations & Gen2 GC pauses.
+        int movingMargin = gdiWin10Fallback
+            ? 128
+            : (dxgiWin10 ? Win10DxgiMovingMargin : MovingCaptureMargin);
+        int margin = followMovingHost || preparingWindowMove ? movingMargin : visualDrag ? CaptureMargin : 0;
+        int marginX = margin;
+        int marginY = margin;
+        int leadX = followMovingHost ? motionDirectionX * (movingMargin / 2) : 0;
+        int leadY = followMovingHost ? motionDirectionY * (movingMargin / 2) : 0;
+        int screenLeft = GetSystemMetrics(76), screenTop = GetSystemMetrics(77);
+        int screenRight = screenLeft + GetSystemMetrics(78), screenBottom = screenTop + GetSystemMetrics(79);
+        int left = Math.Min(x, Math.Max(screenLeft, x + leadX - marginX));
+        int top = Math.Min(y, Math.Max(screenTop, y + leadY - marginY));
+        int right = Math.Max(x + w, Math.Min(screenRight, x + w + leadX + marginX));
+        int bottom = Math.Max(y + h, Math.Min(screenBottom, y + h + leadY + marginY));
+        int probeX = Math.Clamp(x + leadX, screenLeft, Math.Max(screenLeft, screenRight - w));
+        int probeY = Math.Clamp(y + leadY, screenTop, Math.Max(screenTop, screenBottom - h));
+        if (right <= left || bottom <= top) return;
+        // Keep the scene screen-anchored while there is room to move inside it.
+        // Recentring every capture changes every pixel even on a static desktop.
+        if (followMovingHost && atlas != null && x >= atlasX && y >= atlasY &&
+            x + w <= atlasX + atlas.Width && y + h <= atlasY + atlas.Height &&
+            (probeX >= atlasX + 32 || atlasX <= screenLeft) &&
+            (probeY >= atlasY + 32 || atlasY <= screenTop) &&
+            (probeX + w <= atlasX + atlas.Width - 32 || atlasX + atlas.Width >= screenRight) &&
+            (probeY + h <= atlasY + atlas.Height - 32 || atlasY + atlas.Height >= screenBottom))
+        {
+            left = atlasX; top = atlasY;
+            right = left + atlas.Width; bottom = top + atlas.Height;
+        }
+        motionBounds = new Win32Rect { Left = left, Top = top, Right = right, Bottom = bottom };
+        bool motionHint = Interlocked.Exchange(ref windowMotionDirty, 0) != 0;
+        lastPassStart = now;
+        if (motionHint) GlassProfile.Event("window-motion-consumed");
+        var previous = atlas;
+        // Keep immutable published pixels separate from the reusable worker buffers.
+        var outputBuffer = spareScenePixels;
+        var scratchBuffer = sceneScratchPixels;
+        bool compareScene = left == atlasX && top == atlasY;
+        ulong sceneLayout = 0;
+        long sceneContent = 0;
+        bool movingScene = followMovingHost;
+        bool inBlockingCooldown = MotionClock < blockingCooldownUntil;
+        bool avoidBlockingSources = movingScene || preparingWindowMove ||
+            MotionClock < backgroundLayoutUntil || inBlockingCooldown;
+        bool capturedStamp = hasCapturedSceneStamp;
+        ulong previousLayout = capturedLayoutStamp;
+        long previousContent = capturedContentRevision;
+        bool recentlyCaptured = MotionClock - lastCaptureAt < CaptureInterval;
+        bool pendingGraceExpired = pendingSince != 0 && MotionClock - pendingSince >= PendingFillAfterMilliseconds;
+        bool atlasMissingCard = !AtlasCovers(x, y, w, h);
+        int cardX = x, cardY = y, cardWidth = w, cardHeight = h;
+        var regions = Volatile.Read(ref analysisRegions);
+        bool sampleMetrics = !FastDrag && ((!movingScene && MotionClock >= backgroundMotionUntil) ||
+            MotionClock - lastMetricsAt >= MetricsRefreshMilliseconds);
+        int previousAtlasX = atlasX, previousAtlasY = atlasY;
+        long startingContentRevision = CompositorWindowCapture.Revision;
+        inFlight = true;
+        captureStartedAt = MotionClock;
+        long gcPauseBefore = GlassProfile.Enabled ? (long)GC.GetTotalPauseDuration().TotalMilliseconds : 0;
+        bool retryLatestBounds = false;
+        try
+        {
+            var captured = await Task.Run(() =>
+            {
+                long composeStarted = GlassProfile.Timestamp();
+                double layoutMs = 0;
+                bool layoutProbed = false;
+                ulong? precomputedOrder = null;
+                sceneContent = CompositorWindowCapture.Revision;
+                if (movingScene && !ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.RemoteEnabled)
+                {
+                    long probeNow = MotionClock;
+                    int probeInterval = probeNow < Volatile.Read(ref layoutBurstUntil) ? 0 : MovingLayoutProbeInterval;
+                    layoutProbed = motionHint || probeNow - Volatile.Read(ref lastSceneProbeAt) >= probeInterval;
+                    if (layoutProbed)
+                    {
+                        ulong previousProbeLayout = lastSceneProbeLayout;
+                        long layoutStarted = GlassProfile.Timestamp();
+                        sceneLayout = WindowBackdropCapture.GetLayoutStamp(handle, left, top, right - left, bottom - top, out ulong probedOrder);
+                        precomputedOrder = probedOrder;
+                        layoutMs = GlassProfile.Ms(layoutStarted);
+                        Volatile.Write(ref lastSceneProbeAt, probeNow);
+                        lastSceneProbeLayout = sceneLayout;
+                        if (sceneLayout != previousProbeLayout) Volatile.Write(ref layoutBurstUntil, probeNow + LayoutBurstMilliseconds);
+                    }
+                    else sceneLayout = lastSceneProbeLayout;
+                    sceneContent = CompositorWindowCapture.Revision;
+                    // Only transform the existing texture when its screen-anchored scene is unchanged.
+                    if (capturedStamp && compareScene && previous != null && !previous.PendingRegion &&
+                        previous.Width == right - left && previous.Height == bottom - top &&
+                        sceneLayout == previousLayout && sceneContent == previousContent && recentlyCaptured)
+                    {
+                        double skippedCompose = GlassProfile.Ms(composeStarted);
+                        long skippedMetricsStarted = GlassProfile.Timestamp();
+                        var skippedMetrics = sampleMetrics ? ComputeMetrics(previous.PixelsBGRA, previous.Width, previous.Height,
+                            previousAtlasX, previousAtlasY, cardX, cardY, cardWidth, cardHeight, regions) : null;
+                        return (Frame: previous, Unchanged: true, Scratch: scratchBuffer, Skipped: true,
+                            ComposeMs: skippedCompose, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
+                            Analysis: skippedMetrics, MetricsMs: GlassProfile.Ms(skippedMetricsStarted));
+                    }
+                }
+                int byteCount = checked((right - left) * (bottom - top) * 4);
+                var scratch = scratchBuffer?.Length != byteCount ? new byte[byteCount] : scratchBuffer;
+                // A look-ahead crop can change while the displayed card is still covered by the
+                // previous complete texture. Hold it during GPU warm-up instead of flashing lower layers.
+                var fresh = WindowBackdropCapture.CaptureAt(handle, left, top, right - left, bottom - top,
+                    outputBuffer, scratch, preservePendingScene: true, avoidBlockingSources: avoidBlockingSources,
+                    // During a drag, hold the last complete texture while it still covers the card.
+                    // Once the card has moved past the old atlas and warm-up exceeds the grace window,
+                    // allow pending fallback so slower Win11 GPUs do not freeze the glass for the whole drag.
+                    allowPendingFill: droppedUnavailable || (pendingGraceExpired && (!movingScene || atlasMissingCard)),
+                    allowPrintFallback: !inBlockingCooldown,
+                    precomputedLayoutStamp: layoutProbed ? sceneLayout : null,
+                    precomputedSceneOrder: precomputedOrder);
+                double composeMs = GlassProfile.Ms(composeStarted);
+                long metricsStarted = GlassProfile.Timestamp();
+                // Adaptive ink metrics are not worth a full pixel sweep on every
+                // moving frame; the frame after settling refreshes them.
+                // Adaptive ink must not starve while a live wallpaper or video keeps
+                // the burst open: still refresh it a few times per second.
+                var analysis = fresh.Success && sampleMetrics
+                    ? ComputeMetrics(fresh.PixelsBGRA, fresh.Width, fresh.Height, left, top,
+                        cardX, cardY, cardWidth, cardHeight, regions)
+                    : null;
+                double metricsMs = GlassProfile.Ms(metricsStarted);
+                bool unchanged = compareScene && fresh.Success && previous != null &&
+                    fresh.Width == previous.Width && fresh.Height == previous.Height &&
+                    PixelsEqualFast(fresh.PixelsBGRA, previous.PixelsBGRA);
+                return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, Skipped: false,
+                    ComposeMs: composeMs, Pending: fresh.PendingRegion, LayoutMs: layoutMs, Probed: layoutProbed,
+                    Analysis: analysis, MetricsMs: metricsMs);
+            });
+            // An abandoned pass must never publish: its scene is older than the
+            // pass that replaced it.
+            if (pass != captureGeneration) return;
+            if (disposed || frozen || paused || !IsActive) return;
+            if (!TryGetRenderBounds(out int latestX, out int latestY, out int latestWidth, out int latestHeight)) return;
+            if (followMovingHost && captured.Frame.Success && captured.Frame.PendingRegion &&
+                AtlasCovers(latestX, latestY, latestWidth, latestHeight))
+            {
+                // A stationary capture may have started just before the first move; only discard
+                // if the existing complete atlas still covers the card's live position.
+                spareScenePixels = captured.Frame.PixelsBGRA;
+                sceneScratchPixels = captured.Scratch;
+                retryLatestBounds = true;
+                return;
+            }
+            bool movedDuringCapture = latestX != cardX || latestY != cardY ||
+                latestWidth != cardWidth || latestHeight != cardHeight;
+            // Validate against the live position even if the pointer was released while awaiting capture.
+            // This must precede metrics, backoff, and the unchanged-scene early return.
+            if ((captured.Frame.Success && !WindowBackdropCapture.FrameCovers(captured.Frame,
+                    latestX, latestY, latestWidth, latestHeight)) ||
+                (!captured.Frame.Success && movedDuringCapture))
+            {
+                if (!captured.Frame.Success && captured.Frame.PendingRegion) MarkPending("hold");
+                if (!captured.Skipped && captured.Frame.Success) spareScenePixels = captured.Frame.PixelsBGRA;
+                sceneScratchPixels = captured.Scratch;
+                retryLatestBounds = true;
+                return;
+            }
+            // Avoid running pixel luminance scans synchronously on the UI thread during high-Hz drag.
+            var currentAnalysis = movedDuringCapture && FastDrag ? null : captured.Analysis;
+            bool metricsChanged = false;
+            if (currentAnalysis != null)
+            {
+                lastMetricsAt = MotionClock;
+                var previousMetrics = Volatile.Read(ref metrics);
+                metricsChanged = currentAnalysis.Differs(previousMetrics);
+                Volatile.Write(ref metrics, currentAnalysis);
+            }
+            GlassProfile.Capture(captured.ComposeMs, captured.MetricsMs, captured.LayoutMs, captured.Probed,
+                captured.Pending, captured.Unchanged, captured.Skipped, captured.Frame.CapturedWindows);
+            if (GlassProfile.Enabled && (captured.ComposeMs > 20 || captured.LayoutMs > 20))
+            {
+                long gcPause = (long)GC.GetTotalPauseDuration().TotalMilliseconds - gcPauseBefore;
+                GlassProfile.Event($"capture-slow compose={captured.ComposeMs:F0} layout={captured.LayoutMs:F0} gc={gcPause} windows={captured.Frame.CapturedWindows} pending={captured.Pending}");
+            }
+            if (captured.Skipped)
+            {
+                if (metricsChanged) MetricsUpdated?.Invoke();
+                return;
+            }
+            lastCaptureAt = MotionClock;
+            var frame = captured.Frame;
+            if (disposed || frozen || !IsActive) return;
+            if (!frame.Success)
+            {
+                if (!frame.PendingRegion)
+                {
+                    bool wasReady = LastError == null;
+                    LastError = frame.Error;
+                    // Notify MainWindow so it can immediately switch to glassFallback on GPU device loss / black capture.
+                    if (wasReady) FrameUpdated?.Invoke();
+                }
+                else
+                {
+                    MarkPending("hold");
+                    pendingStreak++;
+                    if (pendingStreak == 50)
+                    {
+                        try { App.RecordEvent("glass pending x50 (holding previous scene) reason=" + (pendingReason ?? "-")); } catch { }
+                    }
+                }
+                return;
+            }
+            if (frame.PendingRegion)
+            {
+                MarkPending("fallback");
+                if (!pendingFillLogged)
+                {
+                    pendingFillLogged = true;
+                    try { App.RecordEvent("glass pending fill reason=" + (pendingReason ?? "-")); } catch { }
+                }
+                pendingStreak++;
+            }
+            else
+            {
+                if (pendingSince != 0)
+                {
+                    try { App.RecordEvent("glass pending resolved after " + (MotionClock - pendingSince) + "ms reason=" + (pendingReason ?? "-")); } catch { }
+                }
+                pendingSince = 0;
+                pendingReason = null;
+                pendingFillLogged = false;
+                pendingStreak = 0;
+            }
+            lastCaptureCompletedUtc = DateTime.UtcNow;
+            blockingCooldown = BlockingCooldownMilliseconds;
+            lastPublishAt = MotionClock;
+            // Static captures often contain the same compositor snapshot. Recycle
+            // the unconsumed result or old scene without reuploading unchanged pixels.
+            spareScenePixels = previous?.PixelsBGRA;
+            sceneScratchPixels = captured.Scratch;
+            // Moving does not invalidate this snapshot: each pixel has a screen position.
+            atlas = frame; // Adopt current source/layout metadata even when pixels are identical.
+            // Geometry-only movement can leave GPU pixels and Revision unchanged.
+            // Reuse capture metadata to sustain motion without a duplicate probe.
+            if (!followMovingHost && !visualDrag && previous != null &&
+                frame.ScreenX == previous.ScreenX && frame.ScreenY == previous.ScreenY &&
+                frame.Width == previous.Width && frame.Height == previous.Height &&
+                frame.LayoutStamp != previous.LayoutStamp)
+            {
+                backgroundMotionUntil = MotionClock + BackgroundMotionHoldMs;
+                backgroundLayoutUntil = backgroundMotionUntil;
+            }
+            if (!captured.Unchanged)
+            {
+                atlasX = left; atlasY = top;
+                atlasVersion++;
+            }
+            capturedContentRevision = sceneContent;
+            if (followMovingHost)
+            {
+                capturedLayoutStamp = sceneLayout;
+                hasCapturedSceneStamp = !frame.PendingRegion;
+            }
+            else hasCapturedSceneStamp = false;
+            CapturedWindows = frame.CapturedWindows;
+            if (!followMovingHost && !visualDrag && !preparingWindowMove)
+            {
+                bool win10Live = ScreenCaptureExperiment.Enabled && (frame.LiveUpdates || ScreenCaptureExperiment.IsLiveActive);
+                SyncWin10TimerPrecision(followMovingHost || win10Live);
+                if (win10Live)
+                {
+                    WakeRendering();
+                }
+                else if (!rendering)
+                {
+                    var interval = TimeSpan.FromMilliseconds(ScreenCaptureExperiment.Enabled
+                        ? CaptureInterval
+                        : (frame.LiveUpdates ? LiveIdleInterval : CaptureInterval));
+                    if (timer.Interval != interval) timer.Interval = interval;
+                }
+            }
+            LastError = null;
+            // The UI continuation can publish before the next render tick; do not hold a ready frame.
+            if (!captured.Unchanged || droppedUnavailable)
+            {
+                RenderLatest();
+                if (metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil)) MetricsUpdated?.Invoke();
+            }
+            else if (metricsChanged) MetricsUpdated?.Invoke();
+        }
+        catch (Exception ex)
+        {
+            if (!disposed) LastError = ex.GetType().Name;
+        }
+        finally
+        {
+            if (pass == captureGeneration)
+            {
+                inFlight = false;
+                if (retryLatestBounds && !disposed && !frozen && !paused && IsActive)
+                    surface.DispatcherQueue.TryEnqueue(RequestFrame);
+                else if (Volatile.Read(ref backgroundFrameWanted) != 0 &&
+                    ((followMovingHost && (!TryGetRenderBounds(out int cx, out int cy, out int cw, out int ch) || !AtlasCovers(cx, cy, cw, ch))) ||
+                    (!visualDrag && MotionClock < backgroundMotionUntil &&
+                    (ScreenCaptureExperiment.Enabled || Volatile.Read(ref windowMotionDirty) != 0 || CompositorWindowCapture.Revision != capturedContentRevision || CompositorWindowCapture.Revision != startingContentRevision))) &&
+                    !disposed && !frozen && !paused && IsActive &&
+                    MotionClock - lastPassStart >= motionInterval)
+                    surface.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, RequestFrame);
+            }
+        }
+        }
+        catch (Exception ex)
+        {
+            inFlight = false;
+            if (!disposed) LastError = ex.GetType().Name;
+        }
+    }
+
+
+}
