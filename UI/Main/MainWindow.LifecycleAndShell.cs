@@ -1,0 +1,465 @@
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Xml.Serialization;
+using Microsoft.UI;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Input;
+using Microsoft.UI.Windowing;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Animation;
+using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Foundation;
+using Windows.Graphics;
+
+namespace OffWorkWidget.WinUI;
+
+public sealed partial class MainWindow
+{
+    void BeginStartupReveal()
+    {
+        if (startupRevealStarted || disposed) return;
+        startupRevealStarted = true;
+        var wait = Stopwatch.StartNew();
+        startupRevealTimer = DispatcherQueue.CreateTimer();
+        startupRevealTimer.Interval = TimeSpan.FromMilliseconds(16);
+        startupRevealTimer.Tick += (_, __) =>
+        {
+            if (disposed) { startupRevealTimer.Stop(); return; }
+            // Give the first captured background a chance to arrive, without
+            // leaving the widget invisible when capture isn't available.
+            if (!desktopSource.IsReady && wait.ElapsedMilliseconds < 300) return;
+            startupRevealTimer.Stop();
+            if (settings.X == -1 && settings.Y == -1)
+            {
+                var area = DisplayArea.Primary.WorkArea;
+                native.Move(new PointInt32(area.X + Math.Max(0, (area.Width - native.Size.Width) / 2),
+                    area.Y + Math.Max(0, (area.Height - native.Size.Height) / 2)));
+                UpdateRenderViewport();
+                desktopSource.Capture();
+            }
+            RememberWindowPosition();
+            Save();
+            ClearTransparentHostBackground();
+            // Prepare the first settings window incrementally on the idle timer instead of
+            // synchronously building the entire visual tree inside the startup reveal tick.
+            PrepareSettingsWindow();
+            startupMaskActive = false;
+            SetLayeredWindowAttributes(hwnd, 0, 255, 2 /* LWA_ALPHA */);
+            UpdateRenderViewport();
+            desktopSource.Capture();
+            UpdatePetHoverMonitor();
+            nextAmbientEffectAt = 0;
+            ShowAmbientShopEffect();
+            if (!uiSettings.AnimationsEnabled) { hostSurface.Opacity = 1; ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); CheckShowFirstLaunchGuide(); return; }
+            var fade = new DoubleAnimation
+            {
+                From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(420)),
+                EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
+            };
+            Storyboard.SetTarget(fade, hostSurface); Storyboard.SetTargetProperty(fade, "Opacity");
+            var reveal = new Storyboard(); reveal.Children.Add(fade);
+            reveal.Completed += (_, __) => { hostSurface.Opacity = 1; reveal.Stop(); ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); CheckShowFirstLaunchGuide(); };
+            reveal.Begin();
+        };
+        startupRevealTimer.Start();
+    }
+
+    void CheckShowFirstLaunchGuide()
+    {
+        if (smoke || disposed || exiting) return;
+        if (settings.WelcomeHintDismissedVersion >= 4) return;
+        ShowWelcomeGuide(markDismissedOnClose: true);
+    }
+
+    internal void ShowWelcomeGuide(bool markDismissedOnClose = false)
+    {
+        if (disposed || exiting) return;
+        if (welcomeGuideWindow != null) { try { welcomeGuideWindow.Activate(); } catch { } return; }
+        var theme = settings.AutomaticAppearance ? ElementTheme.Default : (settings.NightMode ? ElementTheme.Dark : ElementTheme.Light);
+        var guide = new WelcomeGuideWindow(theme, () =>
+        {
+            welcomeGuideWindow = null;
+            if (markDismissedOnClose && !disposed && !exiting)
+            {
+                settings.WelcomeHintDismissed = true;
+                settings.WelcomeHintDismissedVersion = 4;
+                Save(false);
+            }
+        });
+        welcomeGuideWindow = guide;
+        guide.Activate();
+    }
+
+    void CheckShowJustUpdatedToast()
+    {
+        if (disposed || exiting) return;
+        string? ver = updateService?.ConsumeJustUpdatedVersion();
+        if (string.IsNullOrEmpty(ver)) return;
+        bool dark = surface.RequestedTheme == ElementTheme.Dark;
+        var pillStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        pillStack.Children.Add(new FontIcon
+        {
+            Glyph = "\uE73E", FontSize = 10.5,
+            FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+            Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(255, 74, 222, 128) : Windows.UI.Color.FromArgb(255, 22, 138, 68)),
+            VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+        });
+        pillStack.Children.Add(new TextBlock
+        {
+            Text = $"已更新至 v{ver}", FontFamily = AppTypography.Ui, FontSize = 11.5,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(240, 244, 245, 248) : Windows.UI.Color.FromArgb(235, 28, 30, 36)),
+            VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+        });
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(10, 4, 11, 4),
+            Margin = new Thickness(0, 10, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(215, 32, 34, 40) : Windows.UI.Color.FromArgb(228, 250, 251, 253)),
+            BorderBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(42, 255, 255, 255) : Windows.UI.Color.FromArgb(28, 0, 0, 0)),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
+            Opacity = 0,
+            OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(260) },
+            Child = pillStack
+        };
+        surface.Children.Add(pill);
+        DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) pill.Opacity = 1; });
+        var hideTimer = DispatcherQueue.CreateTimer();
+        hideTimer.Interval = TimeSpan.FromMilliseconds(3800);
+        hideTimer.IsRepeating = false;
+        hideTimer.Tick += (_, __) =>
+        {
+            if (disposed || exiting) return;
+            pill.Opacity = 0;
+            var rmTimer = DispatcherQueue.CreateTimer();
+            rmTimer.Interval = TimeSpan.FromMilliseconds(320);
+            rmTimer.IsRepeating = false;
+            rmTimer.Tick += (_, __) => { if (!disposed && !exiting) try { surface.Children.Remove(pill); } catch { } };
+            rmTimer.Start();
+        };
+        hideTimer.Start();
+    }
+
+    void HideSalary() { if (exiting || disposed) return; salaryPrivacy.Hide(settings); Refresh(); }
+
+    static IntPtr CreateContentRegion(int left, int top, int right, int bottom, int diameter, int guard)
+    {
+        IntPtr rounded = CreateRoundRectRgn(left - guard, top - guard, right + guard, bottom + guard,
+            diameter + guard * 2, diameter + guard * 2);
+        if (rounded == IntPtr.Zero) return IntPtr.Zero;
+        // Keep the rounded AA guard inside the real XAML viewport. The parent
+        // HWND has a spare top row that XAML never paints; exposing it shows a
+        // white native edge even when the entire XAML tree is transparent.
+        IntPtr content = CreateRectRgn(left, top, right, bottom);
+        if (content == IntPtr.Zero) { DeleteObject(rounded); return IntPtr.Zero; }
+        try
+        {
+            if (CombineRgn(rounded, rounded, content, 1 /* RGN_AND */) == 0)
+            { DeleteObject(rounded); return IntPtr.Zero; }
+            return rounded;
+        }
+        finally { DeleteObject(content); }
+    }
+
+    void TryRegisterSessionNotifications()
+    {
+        if (disposed) return;
+        nextSessionRegistrationAttempt = elapsed.Elapsed.TotalSeconds + 5;
+        sessionNotificationRegistered = WTSRegisterSessionNotification(hwnd, 0);
+    }
+
+    void OnLayoutHitTest(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
+    {
+        if ((!layoutHostActive && !scalePreviewHostActive) || args.Message.MessageId != 0x0084 /* WM_NCHITTEST */) return;
+        long position = args.Message.LParam.ToInt64();
+        double x = (short)(position & 0xffff) - (scalePreviewHostActive ? native.Position.X + scalePreviewInsetX : layoutCurrentX + layoutInsetX);
+        double y = (short)((position >> 16) & 0xffff) - native.Position.Y - (scalePreviewHostActive ? scalePreviewInsetY : layoutInsetY);
+        double width = Math.Max(1, scalePreviewHostActive ? scalePreviewWidth - scalePreviewInsetWidth : layoutCurrentWidth - layoutInsetWidth);
+        double height = Math.Max(1, scalePreviewHostActive ? scalePreviewHeight - scalePreviewInsetHeight : layoutTargetHeight - layoutInsetHeight);
+        double radius = Math.Min(36 * pixelScale, Math.Min(width, height) * .5);
+        if (Win32WindowGeometry.IsOutsideRoundedRect(x, y, width, height, radius))
+        {
+            args.Result = new IntPtr(-1); // HTTRANSPARENT: spare animation host is not interactive.
+            args.Handled = true;
+        }
+    }
+
+    void EnsureWidgetOnScreen()
+    {
+        if (disposed || exiting || isDragging) return;
+        var pos = native.Position;
+        var size = native.Size;
+        if (size.Width <= 0 || size.Height <= 0) return;
+        var area = DisplayArea.GetFromPoint(new PointInt32(pos.X + size.Width / 2, pos.Y + size.Height / 2), DisplayAreaFallback.Nearest).WorkArea;
+        var (x, y) = Win32WindowGeometry.ClampToWorkArea(pos.X, pos.Y, size.Width, size.Height, area.X, area.Y, area.Width, area.Height);
+        if (x != pos.X || y != pos.Y)
+        {
+            native.Move(new PointInt32(x, y));
+            settings.X = x;
+            settings.Y = y;
+            Save(false);
+        }
+    }
+
+    void OnSessionChanged(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
+    {
+        if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ || args.Message.MessageId == 0x02E0 /* WM_DPICHANGED */)
+        {
+            if (args.Message.MessageId == 0x007E) ScreenCaptureExperiment.Release();
+            desktopSource.NotifyDpiChanged();
+            if (args.Message.MessageId == 0x007E) DispatcherQueue.TryEnqueue(EnsureWidgetOnScreen);
+            return;
+        }
+        if (args.Message.MessageId == 0x0218 /* WM_POWERBROADCAST */)
+        {
+            long powerEvent = unchecked((long)args.Message.WParam);
+            if (powerEvent == 4 /* PBT_APMSUSPEND */)
+            {
+                CompositorWindowCapture.ReleaseAll();
+                ScreenCaptureExperiment.Release();
+                DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) desktopSource.Pause(); });
+            }
+            else if (powerEvent is 7 /* PBT_APMRESUMESUSPEND */ or 18 /* PBT_APMRESUMEAUTOMATIC */)
+            {
+                CompositorWindowCapture.ReleaseAll();
+                ScreenCaptureExperiment.Release();
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (disposed || exiting) return;
+                    desktopSource.NotifyDpiChanged();
+                    UpdateWindowSleepState(force: true);
+                    if (!windowSleepPaused && !koi3DPausedGlass && IsWindowVisible(hwnd)) desktopSource.Resume();
+                    Refresh();
+                });
+            }
+            return;
+        }
+        if (args.Message.MessageId != 0x02B1) return;
+        long change = unchecked((long)args.Message.WParam);
+        Diag("session-change " + change);
+        if (change is 1 or 2 or 3 or 4)
+        {
+            CompositorWindowCapture.ReleaseAll();
+            ScreenCaptureExperiment.Release();
+            DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) desktopSource.NotifyDpiChanged(); });
+        }
+        else if (change is 7 or 8)
+        {
+            activitySessionLocked = change == 7;
+            UpdateActivityRegistration();
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (activitySessionLocked) { EndDrag(null); HideSalary(); }
+                UpdateWindowSleepState(force: true);
+            });
+        }
+    }
+
+    void Diag(string note) => App.RecordEvent("widget " + note);
+
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int count);
+
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)] static extern bool WTSRegisterSessionNotification(IntPtr window, uint flags);
+    [DllImport("wtsapi32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)] static extern bool WTSUnRegisterSessionNotification(IntPtr window);
+
+    void OpenSettings()
+    {
+        if (exiting || disposed) return;
+        GlassProfile.Event("settings-opening");
+        settingsOpenRequested = true;
+        PrepareSettingsWindow();
+        if (settingsBuildTimer != null) settingsBuildTimer.Interval = TimeSpan.FromMilliseconds(16);
+        if (settingsBuild == null) ShowPreparedSettings();
+    }
+
+    void PrepareSettingsWindow()
+    {
+        if (settingsWindow != null || exiting || disposed) return;
+        settingsBuildFailed = false;
+        var bridge = EnsureSettingsBridge();
+        settingsWindow = new SettingsWindow(settings, privacy, bridge);
+        settingsWindow.Closed += (s, e) =>
+        {
+            settingsBuildTimer?.Stop();
+            settingsBuild?.Dispose();
+            settingsBuild = null;
+            settingsWindow = null;
+            settingsOpenRequested = false;
+            settingsShown = false;
+            if (disposed || exiting) return;
+            bridge.CancelAllPreviews();
+            // A failed build must wait for a manual retry rather than repeatedly
+            // constructing the same broken settings window in the background.
+            if (!settingsBuildFailed) _ = Task.Delay(1500).ContinueWith(_ =>
+            {
+                if (!disposed && !exiting && !settingsBuildFailed)
+                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                    {
+                        if (!disposed && !exiting && !settingsBuildFailed) PrepareSettingsWindow();
+                    });
+            }, TaskScheduler.Default);
+        };
+        settingsBuild = settingsWindow.BuildContent();
+        if (settingsBuildTimer == null)
+        {
+            settingsBuildTimer = DispatcherQueue.CreateTimer();
+            settingsBuildTimer.Tick += (_, __) => AdvanceSettingsBuild();
+        }
+        settingsBuildTimer.Interval = TimeSpan.FromMilliseconds(settingsOpenRequested ? 16 : 55);
+        settingsBuildTimer.Start();
+    }
+
+    void AdvanceSettingsBuild()
+    {
+        if (disposed || exiting || settingsWindow == null || settingsBuild == null)
+        {
+            settingsBuildTimer?.Stop();
+            settingsBuild?.Dispose();
+            settingsBuild = null;
+            return;
+        }
+        // Defer background settings pre-build chunks while actively dragging the widget.
+        if (isDragging && !settingsOpenRequested) return;
+        try
+        {
+            if (settingsBuild.MoveNext()) return;
+        }
+        catch (Exception ex)
+        {
+            App.RecordFailure(ex);
+            settingsBuildFailed = true;
+            settingsBuildTimer?.Stop();
+            var failedBuild = settingsBuild;
+            settingsBuild = null;
+            var failedWindow = settingsWindow;
+            settingsWindow = null;
+            settingsOpenRequested = false;
+            settingsShown = false;
+            try { failedBuild?.Dispose(); }
+            catch (Exception cleanupError) { App.RecordFailure(cleanupError); }
+            try { failedWindow?.Close(); }
+            catch (Exception cleanupError) { App.RecordFailure(cleanupError); }
+            return;
+        }
+        settingsBuild.Dispose();
+        settingsBuild = null;
+        settingsBuildTimer?.Stop();
+        GlassProfile.Event("settings-ready");
+        if (settingsOpenRequested) ShowPreparedSettings();
+    }
+
+    void ShowPreparedSettings()
+    {
+        if (settingsWindow == null || exiting || disposed) return;
+        settingsOpenRequested = false;
+        if (!settingsShown)
+        {
+            settingsShown = true;
+            settingsWindow.RefreshMouseClickThrough(settings.MouseClickThrough);
+            settingsWindow.RefreshStealthClockMode(settings.StealthClockMode);
+            settingsWindow.RefreshIdleTextDim(settings.IdleTextDimEnabled);
+        }
+        settingsWindow.BringToFront();
+        settingsWindow.ReportNonFatalFailure(protectedFeatureMessage);
+        GlassProfile.Event("settings-activated");
+    }
+
+    WinUIEx.Messaging.WindowMessageMonitor? renderEraseMonitor;
+    IntPtr eraseRenderHandle;
+
+    bool disposed;
+    void DisposeResources()
+    {
+        if (disposed) return;
+        try { EndDrag(null); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
+        disposed = true;
+        petAnimationLoads.Cancel();
+        petAnimationLoads.Dispose();
+        activityInput?.Dispose();
+        privacy.EffectUnlockedChanged -= RefreshActivityShopState;
+        // Exit already drained queued activity writes before native teardown.
+        coinBankTimer?.Stop();
+        appearancePreviewWakeTimer?.Stop();
+        pointerLeaveIdleTimer?.Stop();
+        minimalIdlePauseTimer?.Stop();
+        hoverDragArmed = false;
+        ResetHoverHold();
+        UnregisterStealthHotkey();
+        StopStealthTransition();
+        StopPetTransition();
+        HideHoverEffect();
+        hoverDragTimer?.Stop();
+        StopPausedDragRendering();
+        dragReleaseTimer?.Stop();
+        CloseCoinLayer();
+        ClearAmbientShopEffects();
+        petAnimationRevision++;
+        petHoverTimer?.Stop(); CancelSlack(false); slackAnimation?.Dispose(); slackAnimation = null; petAnimation?.Dispose(); petAnimation = null;
+        startWorkRevision++; startWorkActive = false;
+        startWorkAnimation?.Dispose(); startWorkAnimation = null;
+        coinPetActive = false;
+        coinPetAnimation?.Dispose(); coinPetAnimation = null;
+        reminderAnimationRevision++;
+        reminderAnimation?.Dispose(); reminderAnimation = null;
+        napRevision++; napActive = false; napPending = false;
+        napAnimation?.Dispose(); napAnimation = null;
+        popupSettleTimer?.Stop();
+        nudgeReturnTimer?.Stop();
+        settingsBuildTimer?.Stop();
+        settingsBuild?.Dispose(); settingsBuild = null;
+        try { welcomeGuideWindow?.Close(); } catch { } welcomeGuideWindow = null;
+        koi3DHungryWindow?.Shutdown(); koi3DHungryWindow = null;
+        CloseReminderPopup();
+        reminderPetActive = false; pendingReminders = reminderDue = 0;
+
+        layoutTransitionActive = false; layoutTransitionClock.Stop(); CompositionTarget.Rendering -= AnimateLayoutTransition;
+        timer?.Stop();
+        startupRevealTimer?.Stop();
+        scalePreviewSettleTimer?.Stop();
+        scalePreviewThrottleTimer?.Stop();
+        pendingScalePreview = null;
+        walkTimer?.Stop();
+        smokeTimer?.Stop();
+        if (sessionNotificationRegistered) { WTSUnRegisterSessionNotification(hwnd); sessionNotificationRegistered = false; }
+        sessionMonitor?.Dispose();
+        tray?.Dispose();
+        widgetMenu?.Shutdown(); widgetMenu = null;
+        installerExitWait?.Unregister(null);
+        installerExit?.Dispose();
+        activationWait?.Unregister(null);
+        activation?.Dispose();
+        // Keep the instance handle until process teardown so installers wait for all mapped files.
+        desktopSource.Dispose();
+        try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(surface).Clip = null; } catch { }
+        try { surfaceGeometry?.Dispose(); } catch { } surfaceGeometry = null;
+        renderEraseMonitor?.Dispose();
+        statsAppearanceClock.Stop(); textAppearanceClock.Stop(); glassAppearanceClock.Stop();
+        stats.Background = null;
+        glass.Dispose();
+        updateService?.Dispose();
+        cycleStartTimer?.Stop();
+        cycleTimer?.Stop();
+        privacy.BalanceChanged -= UpdateCoinJarFill;
+        privacy.EffectParametersChanged -= QueueAmbientPreview;
+        privacy.Dispose();
+        GlassProfile.Shutdown();
+    }
+
+}
