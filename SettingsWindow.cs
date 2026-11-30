@@ -3001,6 +3001,37 @@ namespace OffWorkWidget.WinUI
 
             salary = CreateInputBox("****", true);
             salary.GotFocus += async (_, __) => { try { if (!windowClosed && !salaryAuthorized) await RequestUnlockSalary(); } catch { } };
+            salary.LostFocus += (_, __) =>
+            {
+                if (windowClosed || !salaryAuthorized || privacyPromptOpen) return;
+                if (root.XamlRoot != null && ReferenceEquals(Microsoft.UI.Xaml.Input.FocusManager.GetFocusedElement(root.XamlRoot), eyeBtn)) return;
+                salaryDraft = salary.Text;
+                LockSalaryEditor(clearDraft: false);
+            };
+            static bool IsDescendantOf(object? source, DependencyObject ancestor)
+            {
+                var cur = source as DependencyObject;
+                while (cur != null)
+                {
+                    if (ReferenceEquals(cur, ancestor)) return true;
+                    cur = VisualTreeHelper.GetParent(cur);
+                }
+                return false;
+            }
+            PointerEventHandler onRootPointerPressedForSalary = (_, e) =>
+            {
+                if (windowClosed || !salaryAuthorized || privacyPromptOpen) return;
+                if (IsDescendantOf(e.OriginalSource, salary) || IsDescendantOf(e.OriginalSource, eyeBtn)) return;
+                salaryDraft = salary.Text;
+                LockSalaryEditor(clearDraft: false);
+                if (salary.FocusState != FocusState.Unfocused)
+                {
+                    salary.IsEnabled = false;
+                    salary.IsEnabled = true;
+                }
+            };
+            root.AddHandler(UIElement.PointerPressedEvent, onRootPointerPressedForSalary, true);
+            Closed += (_, __) => root.RemoveHandler(UIElement.PointerPressedEvent, onRootPointerPressedForSalary);
             salary.Width = 136;
             salary.TextChanged += (_, __) => MarkFormDirty();
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(salary, "月薪，元");

@@ -920,12 +920,15 @@ internal sealed class DesktopGlassSource : IDisposable
         ulong sceneLayout = 0;
         long sceneContent = 0;
         bool movingScene = followMovingHost;
+        bool inBlockingCooldown = MotionClock < blockingCooldownUntil;
         bool avoidBlockingSources = movingScene || preparingWindowMove ||
-            MotionClock < backgroundLayoutUntil || MotionClock < blockingCooldownUntil;
+            MotionClock < backgroundLayoutUntil || inBlockingCooldown;
         bool capturedStamp = hasCapturedSceneStamp;
         ulong previousLayout = capturedLayoutStamp;
         long previousContent = capturedContentRevision;
         bool recentlyCaptured = MotionClock - lastCaptureAt < CaptureInterval;
+        bool pendingGraceExpired = pendingSince != 0 && MotionClock - pendingSince >= PendingFillAfterMilliseconds;
+        bool atlasMissingCard = !AtlasCovers(x, y, w, h);
         int cardX = x, cardY = y, cardWidth = w, cardHeight = h;
         var regions = Volatile.Read(ref analysisRegions);
         bool sampleMetrics = !FastDrag && ((!movingScene && MotionClock >= backgroundMotionUntil) ||
@@ -983,10 +986,11 @@ internal sealed class DesktopGlassSource : IDisposable
                 // previous complete texture. Hold it during GPU warm-up instead of flashing lower layers.
                 var fresh = WindowBackdropCapture.CaptureAt(handle, left, top, right - left, bottom - top,
                     outputBuffer, scratch, preservePendingScene: true, avoidBlockingSources: avoidBlockingSources,
-                    // During a drag, a missing source crop must not be replaced by
-                    // the wallpaper or a lower window. Keep the last complete texture.
-                    allowPendingFill: droppedUnavailable || (!movingScene && pendingSince != 0 &&
-                        MotionClock - pendingSince >= PendingFillAfterMilliseconds),
+                    // During a drag, hold the last complete texture while it still covers the card.
+                    // Once the card has moved past the old atlas and warm-up exceeds the grace window,
+                    // allow pending fallback so slower Win11 GPUs do not freeze the glass for the whole drag.
+                    allowPendingFill: droppedUnavailable || (pendingGraceExpired && (!movingScene || atlasMissingCard)),
+                    allowPrintFallback: !inBlockingCooldown,
                     precomputedLayoutStamp: layoutProbed ? sceneLayout : null,
                     precomputedSceneOrder: precomputedOrder);
                 double composeMs = GlassProfile.Ms(composeStarted);
@@ -1011,15 +1015,17 @@ internal sealed class DesktopGlassSource : IDisposable
             // pass that replaced it.
             if (pass != captureGeneration) return;
             if (disposed || frozen || paused || !IsActive) return;
-            if (followMovingHost && captured.Frame.Success && captured.Frame.PendingRegion)
+            if (!TryGetRenderBounds(out int latestX, out int latestY, out int latestWidth, out int latestHeight)) return;
+            if (followMovingHost && captured.Frame.Success && captured.Frame.PendingRegion &&
+                AtlasCovers(latestX, latestY, latestWidth, latestHeight))
             {
-                // A stationary capture may have started just before the first move.
+                // A stationary capture may have started just before the first move; only discard
+                // if the existing complete atlas still covers the card's live position.
                 spareScenePixels = captured.Frame.PixelsBGRA;
                 sceneScratchPixels = captured.Scratch;
                 retryLatestBounds = true;
                 return;
             }
-            if (!TryGetRenderBounds(out int latestX, out int latestY, out int latestWidth, out int latestHeight)) return;
             bool movedDuringCapture = latestX != cardX || latestY != cardY ||
                 latestWidth != cardWidth || latestHeight != cardHeight;
             // Validate against the live position even if the pointer was released while awaiting capture.
@@ -1028,6 +1034,7 @@ internal sealed class DesktopGlassSource : IDisposable
                     latestX, latestY, latestWidth, latestHeight)) ||
                 (!captured.Frame.Success && movedDuringCapture))
             {
+                if (!captured.Frame.Success && captured.Frame.PendingRegion) MarkPending("hold");
                 if (!captured.Skipped && captured.Frame.Success) spareScenePixels = captured.Frame.PixelsBGRA;
                 sceneScratchPixels = captured.Scratch;
                 retryLatestBounds = true;

@@ -40,6 +40,7 @@ namespace OffWorkWidget.WinUI
             details.Children.Add(coinJarRow);
 
             var activeLabel = new TextBlock { FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal, VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false };
+            Border? animationsDisabledBanner = null;
             var notice = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
             void SetNotice(string message)
             {
@@ -2050,10 +2051,74 @@ namespace OffWorkWidget.WinUI
                 Child = shopSubCardStack
             };
             details.Children.Add(shopSubCard);
+
+            // Only shown when Windows system "Animation effects" is disabled; zero footprint otherwise.
+            var animHintGrid = new Grid { ColumnSpacing = 8 };
+            animHintGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            animHintGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            animHintGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var animHintIcon = new FontIcon
+            {
+                Glyph = "\uE946", FontSize = 12,
+                FontFamily = new FontFamily("Segoe Fluent Icons, Segoe MDL2 Assets"),
+                Foreground = subInkBrush, VerticalAlignment = VerticalAlignment.Center,
+                IsTextScaleFactorEnabled = false
+            };
+            var animHintText = new TextBlock
+            {
+                Text = "系统已关闭「动画效果」，特效预览与动态效果已暂停",
+                FontSize = 11.5, Foreground = subInkBrush,
+                TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center,
+                IsTextScaleFactorEnabled = false
+            };
+            var animHintBtn = new Button
+            {
+                Content = "去开启", Height = 24, MinWidth = 0, Padding = new Thickness(10, 0, 10, 0),
+                CornerRadius = new CornerRadius(12), BorderThickness = new Thickness(0),
+                FontSize = 11.5, Background = timeHoverBrush, Foreground = inkBrush,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            animHintBtn.Resources.SetResource("ButtonBackgroundPointerOver", timePressedBrush);
+            animHintBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+            animHintBtn.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
+            animHintBtn.Resources.SetResource("ButtonForegroundPressed", inkBrush);
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(animHintBtn, "前往 Windows 视觉效果设置开启动画效果");
+            animHintBtn.Click += async (_, __) =>
+            {
+                if (windowClosed) return;
+                try
+                {
+                    await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-settings:easeofaccess-visualeffects"));
+                }
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
+                {
+                    if (!windowClosed) SetNotice("请手动打开 Windows「设置 → 辅助功能 → 视觉效果」开启「动画效果」。");
+                }
+            };
+            Grid.SetColumn(animHintIcon, 0); animHintGrid.Children.Add(animHintIcon);
+            Grid.SetColumn(animHintText, 1); animHintGrid.Children.Add(animHintText);
+            Grid.SetColumn(animHintBtn, 2); animHintGrid.Children.Add(animHintBtn);
+            animationsDisabledBanner = new Border
+            {
+                CornerRadius = new CornerRadius(10),
+                Background = inputBackgroundBrush,
+                Padding = new Thickness(10, 7, 8, 7),
+                Child = animHintGrid,
+                Visibility = Visibility.Collapsed
+            };
+            void SyncAnimationsBanner()
+            {
+                if (windowClosed || animationsDisabledBanner == null) return;
+                bool enabled = true;
+                try { enabled = animationSettings.AnimationsEnabled; } catch { }
+                animationsDisabledBanner.Visibility = enabled ? Visibility.Collapsed : Visibility.Visible;
+            }
+            details.Children.Add(animationsDisabledBanner);
             details.Children.Add(notice);
 
             void SyncShopDynamicState(bool animateUnlock)
             {
+                SyncAnimationsBanner();
                 int selected = privacy.SelectedEffect;
                 int selIdx = Math.Max(0, Array.FindIndex(effects, e => e.Id == selected));
                 int browsing = effects[selectedIndex].Id;
@@ -2164,10 +2229,24 @@ namespace OffWorkWidget.WinUI
             }
             refreshEffectShop = () => { SyncShopDynamicState(animateUnlock: false); RefreshEffects(); };
             void OnShopThemeChanged(FrameworkElement s, object e) { if (!windowClosed) SyncShopDynamicState(animateUnlock: false); }
+            void OnAnimationsEnabledChanged(Windows.UI.ViewManagement.UISettings sender, Windows.UI.ViewManagement.UISettingsAnimationsEnabledChangedEventArgs args)
+            {
+                if (windowClosed) return;
+                DispatcherQueue.TryEnqueue(SyncAnimationsBanner);
+            }
+            void OnShopWindowActivated(object sender, WindowActivatedEventArgs args)
+            {
+                if (!windowClosed && args.WindowActivationState != WindowActivationState.Deactivated)
+                    SyncAnimationsBanner();
+            }
             root.ActualThemeChanged += OnShopThemeChanged;
+            animationSettings.AnimationsEnabledChanged += OnAnimationsEnabledChanged;
+            Activated += OnShopWindowActivated;
             Closed += (_, __) =>
             {
                 root.ActualThemeChanged -= OnShopThemeChanged;
+                animationSettings.AnimationsEnabledChanged -= OnAnimationsEnabledChanged;
+                Activated -= OnShopWindowActivated;
                 if (unlockAnimating) { CompositionTarget.Rendering -= AnimateUnlockReveal; unlockAnimating = false; }
                 unlockClock.Stop();
             };

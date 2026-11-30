@@ -360,7 +360,8 @@ internal static class WindowBackdropCapture
     internal static Frame CaptureAt(IntPtr excludedHandle, int targetX, int targetY, int width, int height,
         byte[]? reusableOutput = null, byte[]? sliceBuffer = null, bool preservePendingScene = true,
         bool avoidBlockingSources = false, bool allowPendingFill = false,
-        ulong? precomputedLayoutStamp = null, ulong? precomputedSceneOrder = null)
+        ulong? precomputedLayoutStamp = null, ulong? precomputedSceneOrder = null,
+        bool allowPrintFallback = true)
     {
         // Capture underlying windows individually so the widget can remain visible
         // to remote desktop and screenshots without sampling itself.
@@ -476,11 +477,11 @@ internal static class WindowBackdropCapture
                     // the active frame; only inspect valid pixel bytes so zero/stale tail never forces alpha.
                     int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
                     requiresAlpha |= HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
-                    // Overlay tools can expose an empty black GPU surface even when
-                    // their desktop overlay is visually transparent. Check cheap overlay
-                    // eligibility BEFORE scanning all frame pixels for blackness.
-                    bool transparentToolOverlay = (exStyle & (0x20 /* TRANSPARENT */ | 0x80 /* TOOLWINDOW */)) == (0x20 | 0x80);
-                    blackOverlay = (transparentToolOverlay || IsKnownCaptureOverlayWindow(window)) &&
+                    // Overlay tools and floating widgets (e.g. Thunder/迅雷 floating ball, speed balls) can expose
+                    // an empty pure-black GPU surface even when visually transparent. Check cheap overlay eligibility
+                    // BEFORE scanning frame pixels for strict RGB(0,0,0) blackness.
+                    bool floatingToolOverlay = (exStyle & (0x80 /* TOOLWINDOW */ | 0x08000000 /* NOACTIVATE */ | 0x00080000 /* LAYERED */)) != 0;
+                    blackOverlay = (floatingToolOverlay || IsKnownCaptureOverlayWindow(window)) &&
                         IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
                             new Rect(0, 0, frame.PixelWidth, frame.PixelHeight), requireOpaque: false);
                     if (blackOverlay) return true;
@@ -551,16 +552,30 @@ internal static class WindowBackdropCapture
                         return uncovered.Count > 0;
                     }
                 }
+                string classText = windowClass.ToString();
+                if (classText.Equals("popupshadow", StringComparison.OrdinalIgnoreCase) ||
+                    classText.Equals("SysShadow", StringComparison.OrdinalIgnoreCase))
+                    return true;
+                bool isFloatingTool = (exStyle & 0x00000080 /* WS_EX_TOOLWINDOW */) != 0;
+                bool clickThroughOrOverlay = (exStyle & 0x00000020 /* WS_EX_TRANSPARENT */) != 0 ||
+                    (isFloatingTool && requiresAlpha) ||
+                    IsKnownCaptureOverlayWindow(window);
+                bool noRedirection = (exStyle & 0x00200000 /* WS_EX_NOREDIRECTIONBITMAP */) != 0 ||
+                    classText == "WinUIDesktopWin32WindowClass";
+                // On Win11, PrintWindow(PW_RENDERFULLCONTENT) can capture modern Explorer / WinUI / Store
+                // windows when WGC stalls; if a window returns pure black, line 644 skips it safely.
+                bool canFallbackToPrintWindow = allowPendingFill && allowPrintFallback && !blackOverlay && !clickThroughOrOverlay &&
+                    (AllowBorderlessWgc || !noRedirection);
+
                 // Keep a still-valid scene during GPU warm-up; otherwise fill from lower layers. PrintWindow
                 // can synchronously stall the source app's UI (notably Qt windows).
                 if (blackOverlay && (requiresAlpha || avoidBlockingSources)) return true;
                 if (AllowBorderlessWgc && !blackOverlay && !IsTrayOverflowWindow(window) && CompositorWindowCapture.IsStarting(window))
                 {
                     MarkPending("starting", window);
-                    // After the brief 150ms warm-up grace window on a stationary frame, let ordinary opaque
-                    // windows (such as Windows Remote Desktop / VMware / ToDesk) fall through to PrintWindow
-                    // instead of skipping them and exposing the stale window underneath.
-                    if (allowPendingFill && !avoidBlockingSources && !requiresAlpha)
+                    // After the brief 150ms warm-up grace window, let real foreground app windows fall through
+                    // to cached PrintWindow instead of skipping them and penetrating to desktop icons / lower windows.
+                    if (canFallbackToPrintWindow)
                     {
                         // Fall through to AvoidBrowserPrintFallback / CaptureWindowSlice below.
                     }
@@ -572,7 +587,7 @@ internal static class WindowBackdropCapture
                 }
                 // PrintWindow sends paint requests into the source browser. On Windows 10
                 // keep the last valid glass scene instead of repeatedly repainting Chromium.
-                if (AvoidBrowserPrintFallback(windowClass.ToString(), OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)))
+                if (AvoidBrowserPrintFallback(classText, OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)))
                 {
                     MarkPending("browser", window);
                     if (allowPendingFill) return true;
@@ -580,15 +595,20 @@ internal static class WindowBackdropCapture
                 }
 
                 // PrintWindow flattens transparent screenshot/glass windows onto black.
-                // Only ordinary opaque windows may use it while compositor capture warms up.
+                // Only ordinary foreground windows may fall back to PrintWindow after WGC warm-up times out.
                 if (requiresAlpha)
                 {
                     if (!AllowBorderlessWgc)
                     {
-                        bool noRedirection = (exStyle & 0x00200000 /* WS_EX_NOREDIRECTIONBITMAP */) != 0 ||
-                            windowClass.ToString() == "WinUIDesktopWin32WindowClass";
                         if (noRedirection) return true; // Skip immediately with 0ms stall (no WGC on Win10)
                         // ConsoleWindowClass / ordinary WS_EX_LAYERED windows can use cached PrintWindow slice
+                    }
+                    else if (canFallbackToPrintWindow)
+                    {
+                        // Ordinary WS_EX_LAYERED foreground windows (e.g. Electron / Chromium) whose WGC
+                        // did not deliver a frame within the grace window: fall through to cached PrintWindow
+                        // instead of penetrating through them to desktop icons or lower windows.
+                        MarkPending("alpha", window);
                     }
                     else
                     {
@@ -611,20 +631,21 @@ internal static class WindowBackdropCapture
                 {
                     // PrintWindow is synchronous and can stall the source app (notably
                     // Qt) while it is moving behind the widget. Hold the previous
-                    // complete scene instead of repainting a moving source.
-                    if (avoidBlockingSources && AllowBorderlessWgc)
+                    // complete scene during the initial grace window; once expired, fall back
+                    // to cached PrintWindow for real foreground windows instead of penetrating.
+                    if (avoidBlockingSources && AllowBorderlessWgc && !canFallbackToPrintWindow)
                     {
                         MarkPending("blocking", window);
                         if (allowPendingFill) return true;
                         return !preservePendingScene;
                     }
                     byte[]? slice = CaptureWindowSlice(window, bounds, target, sliceBuffer, trayCoverage, windowCoverage,
-                        minimumRefreshMilliseconds: StoreEnvironment.IsPackaged ? 200 : (avoidBlockingSources ? 500 : 100));
+                        minimumRefreshMilliseconds: (StoreEnvironment.IsPackaged || avoidBlockingSources) ? 200 : 100);
                     // PrintWindow supplies BGR pixels, but its alpha byte is undefined.
                     if (slice != null && Intersect(target, nativeHit, out var screenCrop) &&
                         IsBlackCapture(slice, width, new Rect(screenCrop.Left - target.Left, screenCrop.Top - target.Top,
                             screenCrop.Right - target.Left, screenCrop.Bottom - target.Top), requireOpaque: false) &&
-                        (blackOverlay || (exStyle & 0x00000020 /* WS_EX_TRANSPARENT */) != 0 || IsKnownCaptureOverlayWindow(window)))
+                        (blackOverlay || clickThroughOrOverlay || requiresAlpha || isFloatingTool))
                         return true;
                     if (slice != null && IsWindowAvailable(window))
                     {
@@ -1124,6 +1145,8 @@ internal static class WindowBackdropCapture
                 name.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("UUremote", StringComparison.OrdinalIgnoreCase) ||
                 name.StartsWith("ToDesk", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("Thunder", StringComparison.OrdinalIgnoreCase) ||
+                name.StartsWith("Xunlei", StringComparison.OrdinalIgnoreCase) ||
                 IsDriverOrGameOverlay(name, GetWindowLong(window, -20))));
     }
 
@@ -1298,6 +1321,7 @@ internal static class WindowBackdropCapture
                             pending.Updated = Environment.TickCount64;
                         }
                     }
+                    catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                     finally { lock (snapshotLock) pending.Refreshing = false; }
                 });
             }

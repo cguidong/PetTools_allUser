@@ -114,8 +114,7 @@ public sealed partial class MainWindow
     bool UsesDayEffectPalette()
     {
         if (!settings.AutomaticAppearance) return !settings.NightMode;
-        return glassAppearanceInitialized ? glassTargetTone < .5 :
-            uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background).R >= 128;
+        return glassAppearanceInitialized ? glassTargetTone < .5 : !SystemTheme.IsDark();
     }
 
 

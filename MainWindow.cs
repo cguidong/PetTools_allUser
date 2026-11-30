@@ -3073,8 +3073,9 @@ public sealed partial class MainWindow : Window
         coinBankBalance.Padding = new Thickness(Size(9), Size(5), Size(9), Size(5));
         coinBankBalanceText.FontSize = Size(13);
         var statAlign = HorizontalAlignment.Center;
+        double smallScaleT = Math.Clamp((1.0 - EffectiveScale) / 0.5, 0.0, 1.0);
         caption.FontSize = Size(15); caption.CharacterSpacing = 0;
-        countdown.FontSize = Size(31); countdown.CharacterSpacing = -15; Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(countdown, FontNumeralAlignment.Tabular); countdown.Margin = new Thickness(0, Size(3), 0, Size(8)); ApplyCountdownWeight(animate: false);
+        countdown.FontSize = Size(31); countdown.CharacterSpacing = -15; Microsoft.UI.Xaml.Documents.Typography.SetNumeralAlignment(countdown, FontNumeralAlignment.Tabular); countdown.Margin = new Thickness(0, Size(3 - 2 * smallScaleT), 0, Size(8 - 5 * smallScaleT)); ApplyCountdownWeight(animate: false);
         if (salaryHeader != null)
         {
             salaryHeader.HorizontalAlignment = statAlign;
@@ -3141,9 +3142,10 @@ public sealed partial class MainWindow : Window
         caption.IsTextScaleFactorEnabled = false; countdown.IsTextScaleFactorEnabled = false;
         if (card.Child is Grid body)
         {
+            double bodyVMargin = Size(18 - 8 * smallScaleT);
             body.Margin = PetHidden
-                ? new Thickness(Size(20), Size(18), Size(20), Size(18))
-                : new Thickness(Size(20), Size(18), Size(6), Size(18));
+                ? new Thickness(Size(20), bodyVMargin, Size(20), bodyVMargin)
+                : new Thickness(Size(20), bodyVMargin, Size(6), bodyVMargin);
             body.ColumnDefinitions[1].Width = new GridLength(PetHidden ? 0 : 132 * scale);
             body.ColumnSpacing = 0;
         }
@@ -3159,7 +3161,8 @@ public sealed partial class MainWindow : Window
         statsGlass.GlareRange = 30 * Math.Sqrt(scale);
         statsGlass.RefFresnelRange = 30 * Math.Sqrt(scale);
         statsGlass.GlareHardness = statsGlass.RefFresnelHardness = 0;
-        stats.Padding = (settings.ShowSalaryLayout && !EffectiveStealthMode) ? new Thickness(Size(6), Size(7), Size(6), Size(7)) : new Thickness(Size(10), Size(7), Size(10), Size(7));
+        double statsVPadding = Size(7 - 3 * smallScaleT);
+        stats.Padding = (settings.ShowSalaryLayout && !EffectiveStealthMode) ? new Thickness(Size(6), statsVPadding, Size(6), statsVPadding) : new Thickness(Size(10), statsVPadding, Size(10), statsVPadding);
         stats.Margin = new Thickness(0); stats.CornerRadius = new CornerRadius(20 * scale);
         SynchronizeStatsGeometry();
         foreach (var page in wishPagePanels) { page.Spacing = Size(4); page.Margin = new Thickness(Size(12), 0, Size(12), 0); }
@@ -4175,7 +4178,7 @@ public sealed partial class MainWindow : Window
             }
             else
             {
-                double sysDark = uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background).R < 128 ? 1.0 : 0.0;
+                double sysDark = SystemTheme.IsDark() ? 1.0 : 0.0;
                 textTarget = sysDark;
                 glassTarget = sysDark;
             }
@@ -4190,7 +4193,7 @@ public sealed partial class MainWindow : Window
                 double textLight = desktopSource.TextRegionLuminance ?? desktopSource.TextLuminance;
                 textTarget = textLight < .51 ? 1 : textLight > .60 ? 0 : textAppearanceInitialized ? textTargetTone : textLight < .55 ? 1 : 0;
             }
-            else textTarget = uiSettings.GetColorValue(Windows.UI.ViewManagement.UIColorType.Background).R < 128 ? 1.0 : 0.0;
+            else textTarget = SystemTheme.IsDark() ? 1.0 : 0.0;
         }
 
         if (!textAppearanceInitialized)
@@ -4479,7 +4482,10 @@ public sealed partial class MainWindow : Window
 
     async Task<bool> RevealSalary(XamlRoot root)
     {
-        bool unlocked = await PrivacyPrompts.UnlockAsync(root, privacy, settings.AutomaticAppearance ? surface.ActualTheme : settings.NightMode ? ElementTheme.Dark : ElementTheme.Light);
+        var promptTheme = settings.AutomaticAppearance
+            ? (SystemTheme.IsDark() ? ElementTheme.Dark : ElementTheme.Light)
+            : (settings.NightMode ? ElementTheme.Dark : ElementTheme.Light);
+        bool unlocked = await PrivacyPrompts.UnlockAsync(root, privacy, promptTheme);
         if (exiting || disposed) return false;
         decimal storedSalary = privacy.LoadSalary();
         if (settings.Salary != storedSalary) { settings.Salary = storedSalary; HideSalary(); }
@@ -4882,8 +4888,15 @@ public sealed partial class MainWindow : Window
         settingsBuildFailed = false;
         settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => {
             bool petChanged = NormalizePet(next.PetId) != NormalizePet(settings.PetId) || previewPetId != null;
+            int prevAmountVisibleSeconds = settings.AmountVisibleSeconds;
             AppUpdateService.CopyUpdateState(settings, next);
             settings = next;
+            if (!settings.HideAmount && settings.AmountVisibleSeconds != prevAmountVisibleSeconds)
+            {
+                revealedUntil = settings.AmountVisibleSeconds == 0
+                    ? DateTime.MaxValue
+                    : DateTime.Now.AddSeconds(settings.AmountVisibleSeconds);
+            }
             updateService.UpdateSettingsReference(settings);
             ClearAppearancePreviewWake(); presentation.ClearAllPreviews();
             previewCustomGoal = null;
