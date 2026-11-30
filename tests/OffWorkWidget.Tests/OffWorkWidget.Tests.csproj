@@ -17,4 +17,11 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\OffWorkWidget.Core\OffWorkWidget.Core.csproj" />
   </ItemGroup>
+
+  <!-- Include pure SQLite + DPAPI PrivacyStore sources for real end-to-end storage integration tests -->
+  <ItemGroup>
+    <Compile Include="..\..\NativeDataProtection.cs" Link="StorageProd\NativeDataProtection.cs" />
+    <Compile Include="..\..\PrivacyStore.cs" Link="StorageProd\PrivacyStore.cs" />
+    <Compile Include="..\..\Storage\*.cs" Link="StorageProd\%(Filename)%(Extension)" />
+  </ItemGroup>
 </Project>

@@ -1072,10 +1072,10 @@ public sealed partial class MainWindow : Window
             }
             if (settings.UseChinaHolidays)
             {
-                // Upcoming years can be published early; keep two years ahead warm.
-                _ = calendar.RefreshAsync(now.Year, false);
-                _ = calendar.RefreshAsync(now.Year + 1, false);
-                _ = calendar.RefreshAsync(now.Year + 2, false);
+                // Advance to next year automatically once all current-year holidays have passed.
+                int baseYear = calendar.EffectiveYear(now);
+                _ = calendar.RefreshAsync(baseYear, false);
+                _ = calendar.RefreshAsync(baseYear + 1, false);
             }
         }
     }

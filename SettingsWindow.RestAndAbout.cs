@@ -815,6 +815,7 @@ namespace OffWorkWidget.WinUI
             holidayRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var holidayTitle = new TextBlock { Text = "中国节假日与调休", FontSize = 14, FontWeight = Microsoft.UI.Text.FontWeights.Medium, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
             holidays = CreateGreenSwitch(current.UseChinaHolidays);
+            holidays.Toggled += (_, __) => MarkFormDirty();
             Grid.SetColumn(holidayTitle, 0); holidayRow.Children.Add(holidayTitle);
             Grid.SetColumn(holidays, 1); holidayRow.Children.Add(holidays);
 
@@ -822,8 +823,8 @@ namespace OffWorkWidget.WinUI
             var holidayStatusRow = new Grid();
             holidayStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             holidayStatusRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            int calendarYear = DateTime.Now.Year;
-            holidayStatus = new TextBlock { Text = current.Calendar == null ? "节假日数据未加载" : current.Calendar.Status(calendarYear), FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
+            int TargetHolidayYear() => current.Calendar?.EffectiveYear(DateTime.Today) ?? DateTime.Today.Year;
+            holidayStatus = new TextBlock { Text = current.Calendar == null ? "节假日数据未加载" : current.Calendar.Status(TargetHolidayYear()), FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center };
             var updateBtn = new Button { Content = "更新", Height = 32, MinWidth = 64, Padding = new Thickness(12, 4, 12, 4), CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0), Background = inputBackgroundBrush, Foreground = inkBrush, FontSize = 13 };
             updateBtn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
             updateBtn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
@@ -833,17 +834,23 @@ namespace OffWorkWidget.WinUI
                 updateBtn.IsEnabled = false; holidayStatus.Text = "正在更新节假日…";
                 try
                 {
-                    // Next year's schedule is often published late in the current
-                    // year, so refresh both instead of only the calendar year.
+                    // Once the current year's holidays have all passed, jump straight to next year.
+                    int targetYear = TargetHolidayYear();
                     await Task.WhenAll(
-                        current.Calendar.RefreshAsync(calendarYear, true),
-                        current.Calendar.RefreshAsync(calendarYear + 1, true),
-                        current.Calendar.RefreshAsync(calendarYear + 2, true));
-                    if (!windowClosed) holidayStatus.Text = current.Calendar.Status(calendarYear);
+                        current.Calendar.RefreshAsync(targetYear, true),
+                        current.Calendar.RefreshAsync(targetYear + 1, true));
+                    if (!windowClosed) holidayStatus.Text = current.Calendar.Status(TargetHolidayYear());
                 }
                 catch { if (!windowClosed) holidayStatus.Text = "更新失败，继续使用本地安排。"; }
                 finally { if (!windowClosed) updateBtn.IsEnabled = true; }
             };
+            void OnHolidayWindowActivated(object sender, WindowActivatedEventArgs args)
+            {
+                if (windowClosed || current.Calendar == null || !updateBtn.IsEnabled) return;
+                holidayStatus.Text = current.Calendar.Status(TargetHolidayYear());
+            }
+            Activated += OnHolidayWindowActivated;
+            Closed += (_, __) => Activated -= OnHolidayWindowActivated;
             Grid.SetColumn(holidayStatus, 0); holidayStatusRow.Children.Add(holidayStatus);
             Grid.SetColumn(updateBtn, 1); holidayStatusRow.Children.Add(updateBtn);
 

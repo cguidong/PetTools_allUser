@@ -77,6 +77,27 @@ namespace OffWorkWidget
         {
             lock(gate) return snapshot.TryGetValue(date.Date, out workday);
         }
+        /// <summary>
+        /// Returns the active display/refresh holiday year for <paramref name="today"/>.
+        /// Once every official holiday/make-up date in the current year has already passed
+        /// (e.g. after National Day in October), automatically advances to <c>today.Year + 1</c>.
+        /// </summary>
+        internal int EffectiveYear(DateTime today)
+        {
+            DateTime date = today.Date;
+            int year = date.Year;
+            lock(gate)
+            {
+                if(years.TryGetValue(year, out var rules) && rules.Count > 0)
+                {
+                    DateTime lastDate = DateTime.MinValue;
+                    foreach(DateTime d in rules.Keys)
+                        if(d > lastDate) lastDate = d;
+                    if(lastDate < date) return year + 1;
+                }
+            }
+            return year;
+        }
         internal string Status(int year)
         {
             lock(gate)
