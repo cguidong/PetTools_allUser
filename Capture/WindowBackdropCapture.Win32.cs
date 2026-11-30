@@ -73,6 +73,26 @@ internal static partial class WindowBackdropCapture
     [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern IntPtr FindWindow(string? lpClassName, string? lpWindowName);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern IntPtr FindWindowEx(IntPtr hwndParent, IntPtr hwndChildAfter, string? lpszClass, string? lpszWindow);
+    [StructLayout(LayoutKind.Sequential)] private struct Win32Point { internal int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] private struct MonitorInfo
+    {
+        internal int Size;
+        internal Rect MonitorRect;
+        internal Rect WorkRect;
+        internal uint Flags;
+    }
+    [DllImport("user32.dll")] private static extern IntPtr MonitorFromPoint(Win32Point pt, uint flags);
+    [DllImport("user32.dll")] private static extern bool GetMonitorInfo(IntPtr monitor, ref MonitorInfo info);
+    private static bool TryGetMonitorRectAt(int x, int y, out Rect monitorRect)
+    {
+        monitorRect = default;
+        IntPtr mon = MonitorFromPoint(new Win32Point { X = x, Y = y }, 2 /* MONITOR_DEFAULTTONEAREST */);
+        if (mon == IntPtr.Zero) return false;
+        var info = new MonitorInfo { Size = Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(mon, ref info)) return false;
+        monitorRect = info.MonitorRect;
+        return monitorRect.Right > monitorRect.Left && monitorRect.Bottom > monitorRect.Top;
+    }
     private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
 }

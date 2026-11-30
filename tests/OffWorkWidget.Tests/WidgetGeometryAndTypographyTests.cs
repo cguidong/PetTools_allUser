@@ -51,4 +51,16 @@ public sealed class WidgetGeometryAndTypographyTests
         var (x2, y2) = Win32WindowGeometry.ClampToWorkArea(1800, 1000, 300, 150, 0, 0, 1920, 1040);
         Assert.Equal((1620, 890), (x2, y2));
     }
+
+    [Fact]
+    public void MapMonitorWallpaperPixel_HandlesPrimaryAndNegativeHeterogeneousSecondaryMonitors()
+    {
+        // Primary monitor (0,0, 2560x1440) matching decoded wallpaper 2560x1440 -> 1:1 exact
+        Assert.Equal((1234, 567), Win32WindowGeometry.MapMonitorWallpaperPixel(1234, 567, 0, 0, 2560, 1440, 2560, 1440));
+
+        // Secondary monitor to the left (-1920,0, 1920x1080) with 2560x1440 wallpaper -> maps smoothly
+        Assert.Equal((0, 0), Win32WindowGeometry.MapMonitorWallpaperPixel(-1920, 0, -1920, 0, 1920, 1080, 2560, 1440));
+        Assert.Equal((1280, 720), Win32WindowGeometry.MapMonitorWallpaperPixel(-960, 540, -1920, 0, 1920, 1080, 2560, 1440));
+        Assert.Equal((2559, 1439), Win32WindowGeometry.MapMonitorWallpaperPixel(-1, 1079, -1920, 0, 1920, 1080, 2560, 1440));
+    }
 }

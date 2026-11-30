@@ -71,7 +71,7 @@ namespace OffWorkWidget.WinUI
                 CharacterSpacing = 25, Foreground = subInkBrush,
                 Margin = new Thickness(8, first ? 2 : 12, 0, 5)
             };
-            customGoalSection = new CustomGoalSection(current, palette, bridge, CreateCardBorder, HideTextBoxClearButton);
+            customGoalSection = new CustomGoalSection(current, palette, bridge, CreateCardBorder, HideTextBoxClearButton, MarkFormDirty);
 
             // Top dual-mode switcher: 下班倒计时 | 目标倒计时
             var modeTrack = new Border
@@ -243,6 +243,7 @@ namespace OffWorkWidget.WinUI
                 bool nextGoal = choice == 1;
                 if (customGoalSection.Enabled == nextGoal) return;
                 customGoalSection.Enabled = nextGoal;
+                MarkFormDirty();
                 SyncTopModeUi(animate: true);
                 customGoalSection.EmitPreview();
             }

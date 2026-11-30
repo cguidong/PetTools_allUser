@@ -491,6 +491,10 @@ internal static partial class WindowBackdropCapture
                     EnsureWallpaperLoaded();
                     byte[]? wall = wallpaperPixels;
                     int wallW = wallpaperWidth, wallH = wallpaperHeight;
+                    Rect monRect = default;
+                    bool hasMon = wall != null && TryGetMonitorRectAt(target.Left + width / 2, target.Top + height / 2, out monRect);
+                    int monLeft = hasMon ? monRect.Left : 0, monTop = hasMon ? monRect.Top : 0;
+                    int monW = hasMon ? monRect.Right - monRect.Left : 0, monH = hasMon ? monRect.Bottom - monRect.Top : 0;
                     uint sysColor = GetSysColor(1 /* COLOR_DESKTOP */);
                     byte fbB = (byte)((sysColor >> 16) & 0xFF), fbG = (byte)((sysColor >> 8) & 0xFF), fbR = (byte)(sysColor & 0xFF);
 
@@ -532,8 +536,7 @@ internal static partial class WindowBackdropCapture
                                 // 2. Fill background with wallpaper
                                 if (wall != null && wallW > 0 && wallH > 0)
                                 {
-                                    int srcX = ((x % wallW) + wallW) % wallW;
-                                    int srcY = ((y % wallH) + wallH) % wallH;
+                                    var (srcX, srcY) = Win32WindowGeometry.MapMonitorWallpaperPixel(x, y, monLeft, monTop, monW, monH, wallW, wallH);
                                     int srcOffset = (srcY * wallW + srcX) * 4;
                                     if (srcOffset >= 0 && srcOffset + 3 < wall.Length)
                                     {

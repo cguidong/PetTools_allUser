@@ -34,4 +34,24 @@ internal static class Win32WindowGeometry
         int maxY = Math.Max(areaY, areaY + areaHeight - winHeight);
         return (Math.Clamp(posX, areaX, maxX), Math.Clamp(posY, areaY, maxY));
     }
+
+    /// <summary>
+    /// Maps a virtual-desktop screen pixel (x, y) into decoded wallpaper coordinates (wallW, wallH)
+    /// relative to the containing monitor bounds so heterogeneous multi-monitor setups (including
+    /// negative coordinates to the left/above the primary monitor) sample smoothly without tiling seams.
+    /// </summary>
+    internal static (int SrcX, int SrcY) MapMonitorWallpaperPixel(
+        int x, int y,
+        int monLeft, int monTop, int monWidth, int monHeight,
+        int wallWidth, int wallHeight)
+    {
+        if (wallWidth <= 0 || wallHeight <= 0) return (0, 0);
+        if (monWidth > 0 && monHeight > 0)
+        {
+            int sx = (int)(((long)(x - monLeft) * 2 + 1) * wallWidth / (monWidth * 2L));
+            int sy = (int)(((long)(y - monTop) * 2 + 1) * wallHeight / (monHeight * 2L));
+            return (Math.Clamp(sx, 0, wallWidth - 1), Math.Clamp(sy, 0, wallHeight - 1));
+        }
+        return (((x % wallWidth) + wallWidth) % wallWidth, ((y % wallHeight) + wallHeight) % wallHeight);
+    }
 }

@@ -22,7 +22,7 @@ $vcRuntime = Join-Path $root 'prerequisites\vc-runtime-x64'
 if (Test-Path -LiteralPath $vcRuntime) {
     Copy-Item -Path (Join-Path $vcRuntime '*.dll') -Destination $PayloadDir -Force
 }
-foreach ($required in @('OffWorkWidget.WinUI.exe','OffWorkWidget.WinUI.dll','App.xbf','OffWorkWidget.WinUI.pri','OffWorkWidget.WinUI.runtimeconfig.json','coreclr.dll','Microsoft.UI.Xaml.dll','CustomEffectRuntimeNative.dll','vcruntime140.dll','msvcp140.dll','assets\app-icon.ico','assets\polar-bear-idle.frames.br','assets\polar-bear-nap.frames.br','assets\polar-bear-start-work.frames.br')) {
+foreach ($required in @('OffWorkWidget.WinUI.exe','OffWorkWidget.WinUI.dll','OffWorkWidget.Core.dll','App.xbf','OffWorkWidget.WinUI.pri','OffWorkWidget.WinUI.runtimeconfig.json','coreclr.dll','Microsoft.UI.Xaml.dll','CustomEffectRuntimeNative.dll','vcruntime140.dll','msvcp140.dll','assets\app-icon.ico','assets\polar-bear-idle.frames.br','assets\polar-bear-nap.frames.br','assets\polar-bear-start-work.frames.br')) {
     if (!(Test-Path -LiteralPath (Join-Path $PayloadDir $required))) { throw "发布包缺少 $required" }
 }
 # WinUI ships MUI files for every Windows language. Keep Chinese, English and the app assets only.

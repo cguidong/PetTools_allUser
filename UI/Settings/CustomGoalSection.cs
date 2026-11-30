@@ -18,6 +18,7 @@ internal sealed class CustomGoalSection : ISettingsSection
     private readonly IWidgetSettingsBridge bridge;
     private readonly Func<Thickness?, Border> createCardBorder;
     private readonly Action<TextBox> hideClearButton;
+    private readonly Action onChanged;
 
     private TextBox? nameBox;
     private CalendarDatePicker? datePicker;
@@ -29,13 +30,15 @@ internal sealed class CustomGoalSection : ISettingsSection
         SettingsThemePalette palette,
         IWidgetSettingsBridge bridge,
         Func<Thickness?, Border> createCardBorder,
-        Action<TextBox> hideClearButton)
+        Action<TextBox> hideClearButton,
+        Action onChanged)
     {
         this.initial = initial;
         this.palette = palette;
         this.bridge = bridge;
         this.createCardBorder = createCardBorder;
         this.hideClearButton = hideClearButton;
+        this.onChanged = onChanged;
         Enabled = initial.CustomGoalEnabled;
     }
 
@@ -135,8 +138,8 @@ internal sealed class CustomGoalSection : ISettingsSection
             Margin = new Thickness(0, 2, 0, 0)
         });
 
-        nameBox.TextChanged += (_, __) => EmitPreview();
-        datePicker.DateChanged += (_, __) => EmitPreview();
+        nameBox.TextChanged += (_, __) => { onChanged(); EmitPreview(); };
+        datePicker.DateChanged += (_, __) => { onChanged(); EmitPreview(); };
 
         card.Child = panel;
         return card;
