@@ -199,8 +199,8 @@ public sealed partial class MainWindow : Window
     readonly System.Collections.Generic.List<ColumnDefinition> wishBarFillColumns = new();
     readonly System.Collections.Generic.List<ColumnDefinition> wishBarRestColumns = new();
     bool statsWishMode;
-    (bool Enabled, string Name, string Date, string StartDate)? previewCustomGoal;
-    (bool Enabled, string Allocation, System.Collections.Generic.List<WishEntry> Wishes)? previewWishes;
+    CustomGoalPreview? previewCustomGoal;
+    WishesPreview? previewWishes;
     readonly System.Collections.Generic.HashSet<string> completedWishKeys = new();
     bool wishCompletionPrimed;
     string statsWishSignature = "";
@@ -281,7 +281,8 @@ public sealed partial class MainWindow : Window
     RegisteredWaitHandle? activationWait;
     EventWaitHandle? installerExit;
     RegisteredWaitHandle? installerExitWait;
-    DateTime revealedUntil = DateTime.MaxValue, reminderUntil;
+    readonly SalaryPrivacyController salaryPrivacy = new SalaryPrivacyController();
+    DateTime reminderUntil;
     DateTime holidayDay;
     bool exiting;
     string exitReason = "unspecified";
@@ -2242,7 +2243,7 @@ public sealed partial class MainWindow : Window
         UpdateTextIdleOpacity();
     }
 
-    void PreviewCustomGoal((bool Enabled, string Name, string Date, string StartDate)? preview)
+    void PreviewCustomGoal(CustomGoalPreview? preview)
     {
         if (disposed || exiting) return;
         previewCustomGoal = preview;
@@ -2250,7 +2251,7 @@ public sealed partial class MainWindow : Window
         Refresh();
     }
 
-    void PreviewWishes((bool Enabled, string Allocation, System.Collections.Generic.List<WishEntry> Wishes)? preview)
+    void PreviewWishes(WishesPreview? preview)
     {
         if (disposed || exiting) return;
         previewWishes = preview;
@@ -3417,7 +3418,7 @@ public sealed partial class MainWindow : Window
     void Refresh()
     {
         DateTime now = DateTime.Now;
-        if (!settings.HideAmount && now >= revealedUntil) HideSalary();
+        if (salaryPrivacy.ShouldAutoHide(settings, now)) HideSalary();
         bool work = Logic.WorkingDay(now, settings); var hours = Logic.WorkHours(now, settings); TimeSpan start = hours.Start, end = hours.End;
         DateTime workEnd = now.Date + end;
         bool workingNow = work && now.TimeOfDay >= start && now < workEnd;
@@ -4482,15 +4483,18 @@ public sealed partial class MainWindow : Window
 
     async Task<bool> RevealSalary(XamlRoot root)
     {
-        var promptTheme = settings.AutomaticAppearance
-            ? (SystemTheme.IsDark() ? ElementTheme.Dark : ElementTheme.Light)
-            : (settings.NightMode ? ElementTheme.Dark : ElementTheme.Light);
+        var promptTheme = SalaryPrivacyController.ResolvePromptDarkMode(settings, SystemTheme.IsDark())
+            ? ElementTheme.Dark
+            : ElementTheme.Light;
         bool unlocked = await PrivacyPrompts.UnlockAsync(root, privacy, promptTheme);
         if (exiting || disposed) return false;
         decimal storedSalary = privacy.LoadSalary();
         if (settings.Salary != storedSalary) { settings.Salary = storedSalary; HideSalary(); }
         if (!unlocked) return false;
-        settings.HideAmount = false; settings.Salary = privacy.LoadSalary(); revealedUntil = settings.AmountVisibleSeconds == 0 ? DateTime.MaxValue : DateTime.Now.AddSeconds(settings.AmountVisibleSeconds); Refresh(); return true;
+        settings.Salary = privacy.LoadSalary();
+        salaryPrivacy.MarkRevealed(settings, DateTime.Now);
+        Refresh();
+        return true;
     }
 
     void ToggleSalaryLayout()
@@ -4744,7 +4748,7 @@ public sealed partial class MainWindow : Window
         FitCountdownToColumn();
     }
 
-    void HideSalary() { if (exiting || disposed) return; settings.HideAmount = true; Refresh(); }
+    void HideSalary() { if (exiting || disposed) return; salaryPrivacy.Hide(settings); Refresh(); }
 
     static IntPtr CreateContentRegion(int left, int top, int right, int bottom, int diameter, int guard)
     {
@@ -4886,24 +4890,8 @@ public sealed partial class MainWindow : Window
     {
         if (settingsWindow != null || exiting || disposed) return;
         settingsBuildFailed = false;
-        settingsWindow = new SettingsWindow(settings, privacy, ToggleSalaryLayout, HideSalary, next => {
-            bool petChanged = NormalizePet(next.PetId) != NormalizePet(settings.PetId) || previewPetId != null;
-            int prevAmountVisibleSeconds = settings.AmountVisibleSeconds;
-            AppUpdateService.CopyUpdateState(settings, next);
-            settings = next;
-            if (!settings.HideAmount && settings.AmountVisibleSeconds != prevAmountVisibleSeconds)
-            {
-                revealedUntil = settings.AmountVisibleSeconds == 0
-                    ? DateTime.MaxValue
-                    : DateTime.Now.AddSeconds(settings.AmountVisibleSeconds);
-            }
-            updateService.UpdateSettingsReference(settings);
-            ClearAppearancePreviewWake(); presentation.ClearAllPreviews();
-            previewCustomGoal = null;
-            previewWishes = null;
-            ApplySettings(reloadPet: petChanged);
-            Save();
-        }, SetShopEffectPreview, PreviewScale, updateService, PreviewPet, PreviewStealthMode, () => ShowWelcomeGuide(markDismissedOnClose: false), PreviewCompactCardWithoutPet, PreviewShowStatsCard, TriggerKoi3DBirthCeremony, PingKoi3DFish, PreviewIdleTextOpacity, PreviewShowCoinJar, PreviewMinimalIdle, PreviewCustomGoal, PreviewWishes);
+        var bridge = EnsureSettingsBridge();
+        settingsWindow = new SettingsWindow(settings, privacy, bridge);
         settingsWindow.Closed += (s, e) =>
         {
             settingsBuildTimer?.Stop();
@@ -4913,34 +4901,7 @@ public sealed partial class MainWindow : Window
             settingsOpenRequested = false;
             settingsShown = false;
             if (disposed || exiting) return;
-            SetShopEffectPreview(null);
-            if (previewPetId != null && !disposed && !exiting)
-            {
-                StopPetTransition();
-                previewPetId = null;
-                previewCompactCardWithoutPet = null;
-                ApplyWidgetSize();
-                LoadPet();
-                Refresh();
-            }
-            ClearAppearancePreviewWake();
-            if (presentation.PreviewMinimalIdleActive.HasValue) PreviewMinimalIdle(null);
-            if (previewCustomGoal.HasValue) PreviewCustomGoal(null);
-            if (previewWishes.HasValue) PreviewWishes(null);
-            if (previewCompactCardWithoutPet.HasValue) PreviewCompactCardWithoutPet(null);
-            if (previewShowStatsCard.HasValue) PreviewShowStatsCard(null);
-            if (previewIdleTextOpacity.HasValue) PreviewIdleTextOpacity(null);
-            if (previewShowCoinJar.HasValue) PreviewShowCoinJar(null);
-            if (previewStealthMode.HasValue && !disposed && !exiting) PreviewStealthMode(null);
-            if ((previewScale.HasValue || (scalePreviewHostActive && !petTransitionActive && !stealthTransitionActive)) && !disposed && !exiting)
-            {
-                scalePreviewThrottleTimer?.Stop();
-                pendingScalePreview = null;
-                previewScale = null;
-                EndScalePreviewHost();
-                ApplyWidgetSize();
-                Refresh();
-            }
+            bridge.CancelAllPreviews();
             // A failed build must wait for a manual retry rather than repeatedly
             // constructing the same broken settings window in the background.
             if (!settingsBuildFailed) _ = Task.Delay(1500).ContinueWith(_ =>

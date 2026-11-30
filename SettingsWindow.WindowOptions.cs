@@ -573,7 +573,7 @@ namespace OffWorkWidget.WinUI
             {
                 UpdatePrefSummary();
                 UpdateStealthLinkages();
-                if (!syncingStealthClock) previewStealth?.Invoke(stealthClock.IsOn);
+                if (!syncingStealthClock) bridge.PreviewStealthMode(stealthClock.IsOn);
             };
             startup.Toggled += (_, __) => UpdatePrefSummary();
             UpdatePrefSummary();

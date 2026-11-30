@@ -34,7 +34,7 @@ namespace OffWorkWidget.WinUI
             coinJarLabels.Children.Add(coinJarStealthHint);
             coinJarRow.Children.Add(coinJarLabels);
             showCoinJar = CreateGreenSwitch(current.ShowCoinJar);
-            showCoinJar.Toggled += (_, __) => previewShowCoinJar?.Invoke(showCoinJar.IsOn);
+            showCoinJar.Toggled += (_, __) => bridge.PreviewShowCoinJar(showCoinJar.IsOn);
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(showCoinJar, "显示金币罐");
             Grid.SetColumn(showCoinJar, 1); coinJarRow.Children.Add(showCoinJar);
             details.Children.Add(coinJarRow);
@@ -586,7 +586,7 @@ namespace OffWorkWidget.WinUI
                                 int rareVar = birth.Variant;
                                 if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
                                 {
-                                    onKoiBirthConfirmed?.Invoke(outcome, rareVar);
+                                    bridge.TriggerKoi3DBirthCeremony(outcome, rareVar);
                                     lastPondDisplayedCount = -1;
                                     syncKoiGrowthRow?.Invoke();
                                 }
@@ -682,7 +682,7 @@ namespace OffWorkWidget.WinUI
                                     CloseBirthPreview(animate: true);
                                     if (outcome != OffWorkWidget.PrivacyStore.Koi3DBirthOutcome.None)
                                     {
-                                        onKoiBirthConfirmed?.Invoke(outcome, rareVar);
+                                        bridge.TriggerKoi3DBirthCeremony(outcome, rareVar);
                                         lastPondDisplayedCount = -1;
                                         syncKoiGrowthRow?.Invoke();
                                     }
@@ -1351,7 +1351,7 @@ namespace OffWorkWidget.WinUI
                             pingBtn.Resources.SetResource("ButtonBackgroundPointerOver", softBlueHover);
                             pingBtn.Resources.SetResource("ButtonBackgroundPressed", softBlueHover);
                             ToolTipService.SetToolTip(pingBtn, "在鱼池中定位");
-                            pingBtn.Click += (_, __) => { onPingKoiFish?.Invoke(capturedIdx); PopSoftPill(pingBtn); };
+                            pingBtn.Click += (_, __) => { bridge.PingKoi3DFish(capturedIdx); PopSoftPill(pingBtn); };
                             actions.Children.Add(pingBtn);
 
                             if (canRemove)
@@ -2010,19 +2010,19 @@ namespace OffWorkWidget.WinUI
                         {
                             if (privacy.SelectedEffect != effect) await privacy.WriteAsync(writer => writer.SelectEffect(effect));
                             if (windowClosed || selectedIndex != index) return;
-                            previewShopEffect(null);
+                            bridge.PreviewShopEffect(null);
                             SetNotice("");
                         }
                         catch (Exception _shopEx) when (FeatureFaultBoundary.IsRecoverable(_shopEx))
                         {
                             if (windowClosed || selectedIndex != index) return;
-                            previewShopEffect(effect == privacy.SelectedEffect ? null : effect);
+                            bridge.PreviewShopEffect(effect == privacy.SelectedEffect ? null : effect);
                             SetNotice("保存失败，请稍后重试。");
                         }
                     }
                     else
                     {
-                        previewShopEffect(effect);
+                        bridge.PreviewShopEffect(effect);
                         SetNotice("");
                     }
                     if (!windowClosed) RefreshEffects();
@@ -2193,14 +2193,14 @@ namespace OffWorkWidget.WinUI
                         }, OffWorkWidget.PrivacyStore.Changes.Balance | OffWorkWidget.PrivacyStore.Changes.Unlocks | OffWorkWidget.PrivacyStore.Changes.Parameters);
                         if (windowClosed) return;
                         if (!unlocked) { SetNotice("金币不足，继续收集金币吧。"); return; }
-                        previewShopEffect(null);
+                        bridge.PreviewShopEffect(null);
                         SetNotice(effect.Name + "已解锁并使用。");
                     }
                     else
                     {
                         await privacy.WriteAsync(writer => writer.SelectEffect(effect.Id));
                         if (windowClosed) return;
-                        previewShopEffect(null);
+                        bridge.PreviewShopEffect(null);
                         SetNotice("");
                     }
                     RefreshEffects();

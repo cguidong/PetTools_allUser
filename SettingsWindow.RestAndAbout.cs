@@ -100,7 +100,7 @@ namespace OffWorkWidget.WinUI
             };
             guideButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
             guideButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
-            guideButton.Click += (_, __) => { PopSpringElement(guideButton); onOpenWelcomeGuide?.Invoke(); };
+            guideButton.Click += (_, __) => { PopSpringElement(guideButton); bridge.OpenWelcomeGuide(); };
             Grid.SetColumn(guideButton, 1);
             guideRow.Children.Add(guideButton);
             body.Children.Add(guideRow);

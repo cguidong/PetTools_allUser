@@ -28,6 +28,7 @@
     <Compile Include="..\..\WidgetDragPhysics.cs" Link="Prod\WidgetDragPhysics.cs" />
     <Compile Include="..\..\FeatureFaultBoundary.cs" Link="Prod\FeatureFaultBoundary.cs" />
     <Compile Include="..\..\Capture\OverlayFilterPolicy.cs" Link="Prod\Capture\OverlayFilterPolicy.cs" />
+    <Compile Include="..\..\Core\SalaryPrivacyController.cs" Link="Prod\Core\SalaryPrivacyController.cs" />
     <EmbeddedResource Include="..\..\assets\china-holidays-2026.json" LogicalName="china-holidays-2026.json" />
   </ItemGroup>
 </Project>

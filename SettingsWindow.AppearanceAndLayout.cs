@@ -168,7 +168,7 @@ namespace OffWorkWidget.WinUI
                 string id = pendingPetPreview;
                 pendingPetPreview = null;
                 SyncCompactCardWithoutPetState();
-                previewPet?.Invoke(id);
+                bridge.PreviewPet(id);
             }
             petPreviewTimer.Tick += (_, __) => FlushPetPreview();
             Closed += (_, __) => petPreviewTimer.Stop();
@@ -622,8 +622,8 @@ namespace OffWorkWidget.WinUI
                 }
                 if (emitPreview)
                 {
-                    previewMinimalIdle?.Invoke(idleTextDimEnabled && idleMinimalMode);
-                    previewIdleTextOpacity?.Invoke(!idleTextDimEnabled ? 100 : (hideAllText ? -1 : idleTextOpacity));
+                    bridge.PreviewMinimalIdle(idleTextDimEnabled && idleMinimalMode);
+                    bridge.PreviewIdleTextOpacity(!idleTextDimEnabled ? 100 : (hideAllText ? -1 : idleTextOpacity));
                 }
             }
 
@@ -970,7 +970,6 @@ namespace OffWorkWidget.WinUI
 
             void EmitCustomGoalPreview()
             {
-                if (previewCustomGoal == null) return;
                 string n = (customGoalNameBox.Text ?? "").Trim();
                 string d = customGoalDatePicker.Date.HasValue
                     ? customGoalDatePicker.Date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
@@ -978,7 +977,7 @@ namespace OffWorkWidget.WinUI
                 string start = !string.IsNullOrWhiteSpace(current.CustomGoalStartDate)
                     ? current.CustomGoalStartDate
                     : DateTime.Today.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
-                previewCustomGoal.Invoke((customGoalModeEnabled, n, d, start));
+                bridge.PreviewCustomGoal(new CustomGoalPreview(customGoalModeEnabled, n, d, start));
             }
             emitCustomGoalPreviewAction = EmitCustomGoalPreview;
             customGoalNameBox.TextChanged += (_, __) => EmitCustomGoalPreview();
@@ -1086,7 +1085,7 @@ namespace OffWorkWidget.WinUI
             var compactSeg = MakeAppearanceSegment("紧凑", "宽幅", compactCardWithoutPetValue, isCompact =>
             {
                 compactCardWithoutPetValue = isCompact;
-                if (petId == "none") previewCompactCardWithoutPet?.Invoke(isCompact);
+                if (petId == "none") bridge.PreviewCompactCardWithoutPet(isCompact);
             });
             Grid.SetColumn(compactSeg, 1); compactRow.Children.Add(compactSeg);
 
@@ -1184,7 +1183,7 @@ namespace OffWorkWidget.WinUI
             var statsSeg = MakeAppearanceSegment("薄雾", "透明", showStatsCardValue, showGlass =>
             {
                 showStatsCardValue = showGlass;
-                previewShowStatsCard?.Invoke(showGlass);
+                bridge.PreviewShowStatsCard(showGlass);
             });
             Grid.SetColumn(statsSeg, 1); statsCardRow.Children.Add(statsSeg);
             appearanceBody.Children.Add(statsCardRow);

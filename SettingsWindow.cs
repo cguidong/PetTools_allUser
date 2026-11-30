@@ -43,10 +43,7 @@ namespace OffWorkWidget.WinUI
     {
         readonly OffWorkWidget.Settings current;
         readonly OffWorkWidget.PrivacyStore privacy;
-        readonly Action toggleSalaryLayout;
-        readonly Action hideSalary;
-        readonly Action<OffWorkWidget.Settings> saveSettings;
-        readonly Action<double>? previewScale;
+        readonly IWidgetSettingsBridge bridge;
 
         internal const float SelectedIconScale = 1.32f;
         const double WindowCornerRadius = 36;
@@ -323,61 +320,24 @@ namespace OffWorkWidget.WinUI
         readonly SolidColorBrush updateBtnHoverBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 110, 235));
         readonly SolidColorBrush updateBtnPressedBrush = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0, 96, 210));
 
-        readonly Action<int?> previewShopEffect;
-        readonly Action<string?>? previewPet;
-        readonly Action<bool?>? previewCompactCardWithoutPet;
-        readonly Action<bool?>? previewShowStatsCard;
-        readonly Action<OffWorkWidget.PrivacyStore.Koi3DBirthOutcome, int>? onKoiBirthConfirmed;
-        readonly Action<int>? onPingKoiFish;
-        readonly Action<int?>? previewIdleTextOpacity;
-        readonly Action<bool?>? previewMinimalIdle;
-        readonly Action<(bool Enabled, string Name, string Date, string StartDate)?>? previewCustomGoal;
-        readonly Action<(bool Enabled, string Allocation, List<OffWorkWidget.WishEntry> Wishes)?>? previewWishes;
-        readonly Action<bool?>? previewShowCoinJar;
         bool idleTextDimEnabled;
         Action<bool, int?>? syncIdleTextDimFromExternal;
         bool idleMinimalMode;
         bool hideAllText;
         int idleTextOpacity;
-        readonly Action<bool?>? previewStealth;
-        readonly Action? onOpenWelcomeGuide;
-        readonly AppUpdateService? updateService;
+        AppUpdateService? updateService => bridge.UpdateService;
 
-        public SettingsWindow(OffWorkWidget.Settings current, OffWorkWidget.PrivacyStore privacy,
-            Action toggleSalaryLayout, Action hideSalary,
-            Action<OffWorkWidget.Settings> saveSettings, Action<int?> previewShopEffect, Action<double>? previewScale = null,
-            AppUpdateService? updateService = null, Action<string?>? previewPet = null, Action<bool?>? previewStealth = null,
-            Action? onOpenWelcomeGuide = null, Action<bool?>? previewCompactCardWithoutPet = null,
-            Action<bool?>? previewShowStatsCard = null,
-            Action<OffWorkWidget.PrivacyStore.Koi3DBirthOutcome, int>? onKoiBirthConfirmed = null,
-            Action<int>? onPingKoiFish = null,
-            Action<int?>? previewIdleTextOpacity = null,
-            Action<bool?>? previewShowCoinJar = null, Action<bool?>? previewMinimalIdle = null,
-            Action<(bool Enabled, string Name, string Date, string StartDate)?>? previewCustomGoal = null,
-            Action<(bool Enabled, string Allocation, List<OffWorkWidget.WishEntry> Wishes)?>? previewWishes = null)
+        internal SettingsWindow(OffWorkWidget.Settings current, OffWorkWidget.PrivacyStore privacy, IWidgetSettingsBridge bridge)
         {
-            this.current = current; this.privacy = privacy; this.toggleSalaryLayout = toggleSalaryLayout;
-            this.hideSalary = hideSalary; this.saveSettings = saveSettings; this.previewScale = previewScale;
-            this.previewShopEffect = previewShopEffect;
-            this.updateService = updateService;
-            this.previewPet = previewPet;
-            this.previewCompactCardWithoutPet = previewCompactCardWithoutPet;
-            this.previewShowStatsCard = previewShowStatsCard;
-            this.onKoiBirthConfirmed = onKoiBirthConfirmed;
-            this.onPingKoiFish = onPingKoiFish;
-            this.previewIdleTextOpacity = previewIdleTextOpacity;
-            this.previewMinimalIdle = previewMinimalIdle;
-            this.previewCustomGoal = previewCustomGoal;
-            this.previewWishes = previewWishes;
-            this.previewShowCoinJar = previewShowCoinJar;
+            this.current = current;
+            this.privacy = privacy;
+            this.bridge = bridge;
             idleTextDimEnabled = current.IdleTextDimEnabled;
             idleMinimalMode = current.IdleMinimalMode;
             hideAllText = current.HideAllText;
             idleTextOpacity = Math.Clamp(current.IdleTextOpacity, 0, 100);
             compactCardWithoutPetValue = current.CompactCardWithoutPet;
             showStatsCardValue = current.ShowStatsCard;
-            this.previewStealth = previewStealth;
-            this.onOpenWelcomeGuide = onOpenWelcomeGuide;
             automatic = current.AutomaticAppearance;
             night = current.NightMode; petId = current.PetId; hoverEffect = OffWorkWidget.HoverEffects.Normalize(current.HoverEffect); observedSalary = current.Salary;
             alternatingWeekends = current.AlternatingWeekends;
@@ -2386,7 +2346,7 @@ namespace OffWorkWidget.WinUI
 
         void EmitWishPreview()
         {
-            if (previewWishes == null || wishEnabled == null) return;
+            if (wishEnabled == null) return;
             var list = new List<OffWorkWidget.WishEntry>();
             foreach (var row in wishRows)
             {
@@ -2399,7 +2359,7 @@ namespace OffWorkWidget.WinUI
                 list.Add(new OffWorkWidget.WishEntry { Id = row.Id, Name = name, Target = target, Saved = saved });
             }
             string alloc = (wishAllocation?.SelectedItem as ComboBoxItem)?.Tag as string == "split" ? "split" : "sequential";
-            previewWishes.Invoke((wishEnabled.IsOn, alloc, list));
+            bridge.PreviewWishes(new WishesPreview(wishEnabled.IsOn, alloc, list));
         }
 
         void UpdateWishAddState()
@@ -2789,7 +2749,7 @@ namespace OffWorkWidget.WinUI
                 if (settingScaleFromPointer) return;
                 scaleDragValue = null;
                 UpdateScaleRuler();
-                previewScale?.Invoke(scale.Value);
+                bridge.PreviewScale(scale.Value);
             };
             scaleInput = new Grid
             {
@@ -2874,7 +2834,7 @@ namespace OffWorkWidget.WinUI
             scaleDragValue = null;
             if (windowClosed) return;
             UpdateScaleRuler();
-            previewScale?.Invoke(scale.Value);
+            bridge.PreviewScale(scale.Value);
         }
 
         void SetScaleFromPosition(double x)
@@ -2892,7 +2852,7 @@ namespace OffWorkWidget.WinUI
             }
             finally { settingScaleFromPointer = false; }
             UpdateScaleRuler();
-            previewScale?.Invoke(value);
+            bridge.PreviewScale(value);
         }
 
         void OnScalePointerMoved(object sender, PointerRoutedEventArgs e)
@@ -3170,7 +3130,7 @@ namespace OffWorkWidget.WinUI
                     if (await PrivacyPrompts.ResetAsync(root.XamlRoot, privacy, root.ActualTheme) && !windowClosed)
                     {
                         current.Salary = privacy.LoadSalary();
-                        hideSalary();
+                        bridge.HideSalary();
                         LockSalaryEditor();
                     }
                 }
@@ -3235,7 +3195,7 @@ namespace OffWorkWidget.WinUI
             salaryLayoutSwitch.IsEnabled = false;
             try
             {
-                toggleSalaryLayout();
+                bridge.ToggleSalaryLayout();
                 if (!current.ShowSalaryLayout) LockSalaryEditor();
             }
             catch (Exception ex)
@@ -3918,13 +3878,13 @@ namespace OffWorkWidget.WinUI
                 if (saved != current.Salary || saved != observedSalary)
                 {
                     current.Salary = saved; observedSalary = saved;
-                    LockSalaryEditor(); hideSalary();
+                    LockSalaryEditor(); bridge.HideSalary();
                 }
                 return true;
             }
             catch (Exception ex)
             {
-                LockSalaryEditor(); hideSalary();
+                LockSalaryEditor(); bridge.HideSalary();
                 error.Text = "无法读取薪资，请重新打开设置：" + ex.Message;
                 error.Visibility = Visibility.Visible;
                 return false;
@@ -4130,7 +4090,7 @@ namespace OffWorkWidget.WinUI
                 if (next.Salary != current.Salary)
                     await privacy.WriteAsync(writer => writer.SaveSalary(next.Salary), OffWorkWidget.PrivacyStore.Changes.None);
                 if (windowClosed) return;
-                saveSettings(next);
+                bridge.SaveSettings(next);
                 if (startup.IsEnabled && startup.IsOn != startupInitiallyEnabled)
                 {
                     bool desiredStartup = startup.IsOn;
