@@ -352,7 +352,7 @@ internal static class WindowBackdropCapture
         => storeBorderlessWgcAuthorized = authorized;
 
     internal static bool AvoidBrowserPrintFallback(string className, bool windows11OrNewer) =>
-        className is "ControlCenterWindow" or "Windows.UI.Core.CoreWindow" or "XamlExplorerHostIslandWindow" or "Shell_InputSwitchTopLevelWindow";
+        OverlayFilterPolicy.AvoidShellPrintFallback(className, windows11OrNewer);
 
     // Diagnostic: the window/reason that kept the last frame incomplete.
     internal static string? LastPendingReason;
@@ -464,8 +464,8 @@ internal static class WindowBackdropCapture
                 int exStyle = GetWindowLong(window, -20);
                 var windowClass = new StringBuilder(64);
                 GetClassName(window, windowClass, windowClass.Capacity);
-                bool requiresAlpha = (exStyle & (0x00080000 /* WS_EX_LAYERED */ | 0x00200000 /* WS_EX_NOREDIRECTIONBITMAP */)) != 0 ||
-                    windowClass.ToString() == "WinUIDesktopWin32WindowClass";
+                string classText = windowClass.ToString();
+                bool requiresAlpha = OverlayFilterPolicy.RequiresAlphaFromStyle(exStyle, classText);
                 bool blackOverlay = false;
                 // GPU child surfaces need compositor capture even when their top-level
                 // HWND has ordinary styles. Keep the shell overflow's existing mask.
@@ -476,14 +476,14 @@ internal static class WindowBackdropCapture
                     // WGC publishes premultiplied BGRA in an ArrayPool buffer whose length can exceed
                     // the active frame; only inspect valid pixel bytes so zero/stale tail never forces alpha.
                     int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
-                    requiresAlpha |= HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
+                    requiresAlpha |= OverlayFilterPolicy.HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
                     // Overlay tools and floating widgets (e.g. Thunder/迅雷 floating ball, speed balls) can expose
                     // an empty pure-black GPU surface even when visually transparent. Check cheap overlay eligibility
                     // BEFORE scanning frame pixels for strict RGB(0,0,0) blackness.
-                    bool floatingToolOverlay = (exStyle & (0x80 /* TOOLWINDOW */ | 0x08000000 /* NOACTIVATE */ | 0x00080000 /* LAYERED */)) != 0;
+                    bool floatingToolOverlay = OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle);
                     blackOverlay = (floatingToolOverlay || IsKnownCaptureOverlayWindow(window)) &&
-                        IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
-                            new Rect(0, 0, frame.PixelWidth, frame.PixelHeight), requireOpaque: false);
+                        OverlayFilterPolicy.IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
+                            0, 0, frame.PixelWidth, frame.PixelHeight, requireOpaque: false);
                     if (blackOverlay) return true;
                     {
                         // A resized HWND can expose PrintWindow's stale black backing.
@@ -552,20 +552,17 @@ internal static class WindowBackdropCapture
                         return uncovered.Count > 0;
                     }
                 }
-                string classText = windowClass.ToString();
-                if (classText.Equals("popupshadow", StringComparison.OrdinalIgnoreCase) ||
-                    classText.Equals("SysShadow", StringComparison.OrdinalIgnoreCase))
+                if (OverlayFilterPolicy.IsShadowWindowClass(classText))
                     return true;
-                bool isFloatingTool = (exStyle & 0x00000080 /* WS_EX_TOOLWINDOW */) != 0;
-                bool clickThroughOrOverlay = (exStyle & 0x00000020 /* WS_EX_TRANSPARENT */) != 0 ||
-                    (isFloatingTool && requiresAlpha) ||
-                    IsKnownCaptureOverlayWindow(window);
-                bool noRedirection = (exStyle & 0x00200000 /* WS_EX_NOREDIRECTIONBITMAP */) != 0 ||
-                    classText == "WinUIDesktopWin32WindowClass";
+                bool isFloatingTool = (exStyle & OverlayFilterPolicy.WsExToolWindow) != 0;
+                bool clickThroughOrOverlay = OverlayFilterPolicy.IsClickThroughOrOverlay(
+                    exStyle, requiresAlpha, IsKnownCaptureOverlayWindow(window));
+                bool noRedirection = OverlayFilterPolicy.HasNoRedirectionSurface(exStyle, classText);
                 // On Win11, PrintWindow(PW_RENDERFULLCONTENT) can capture modern Explorer / WinUI / Store
-                // windows when WGC stalls; if a window returns pure black, line 644 skips it safely.
-                bool canFallbackToPrintWindow = allowPendingFill && allowPrintFallback && !blackOverlay && !clickThroughOrOverlay &&
-                    (AllowBorderlessWgc || !noRedirection);
+                // windows when WGC stalls; if a window returns pure black, the check below skips it safely.
+                bool canFallbackToPrintWindow = OverlayFilterPolicy.CanFallbackToPrintWindow(
+                    allowPendingFill, allowPrintFallback, blackOverlay, clickThroughOrOverlay,
+                    AllowBorderlessWgc, noRedirection);
 
                 // Keep a still-valid scene during GPU warm-up; otherwise fill from lower layers. PrintWindow
                 // can synchronously stall the source app's UI (notably Qt windows).
@@ -645,7 +642,7 @@ internal static class WindowBackdropCapture
                     if (slice != null && Intersect(target, nativeHit, out var screenCrop) &&
                         IsBlackCapture(slice, width, new Rect(screenCrop.Left - target.Left, screenCrop.Top - target.Top,
                             screenCrop.Right - target.Left, screenCrop.Bottom - target.Top), requireOpaque: false) &&
-                        (blackOverlay || clickThroughOrOverlay || requiresAlpha || isFloatingTool))
+                        OverlayFilterPolicy.ShouldSkipBlackPrintWindowCapture(blackOverlay, clickThroughOrOverlay, requiresAlpha, isFloatingTool))
                         return true;
                     if (slice != null && IsWindowAvailable(window))
                     {
@@ -1135,72 +1132,21 @@ internal static class WindowBackdropCapture
         return resolved;
     }
 
-    private static bool IsKnownCaptureOverlayWindow(IntPtr window, bool includeOtherTools = true)
-    {
-        string? name = TryGetWindowProcessName(window);
-        if (string.IsNullOrEmpty(name)) return false;
-        return name.Equals("AweSun", StringComparison.OrdinalIgnoreCase) ||
-            name.StartsWith("Sunlogin", StringComparison.OrdinalIgnoreCase) ||
-            (includeOtherTools && (name.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase) ||
-                name.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("UUremote", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("ToDesk", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("Thunder", StringComparison.OrdinalIgnoreCase) ||
-                name.StartsWith("Xunlei", StringComparison.OrdinalIgnoreCase) ||
-                IsDriverOrGameOverlay(name, GetWindowLong(window, -20))));
-    }
+    private static bool IsKnownCaptureOverlayWindow(IntPtr window, bool includeOtherTools = true) =>
+        OverlayFilterPolicy.IsKnownCaptureOverlayProcess(
+            TryGetWindowProcessName(window), GetWindowLong(window, -20), includeOtherTools);
 
-    internal static bool HasTransparentCapturePixels(byte[] pixels, int validByteLength = -1)
-    {
-        int limit = validByteLength >= 0 ? Math.Min(validByteLength, pixels.Length) : pixels.Length;
-        for (int i = 3; i < limit; i += 4)
-            if (pixels[i] != 255) return true;
-        return false;
-    }
+    internal static bool HasTransparentCapturePixels(byte[] pixels, int validByteLength = -1) =>
+        OverlayFilterPolicy.HasTransparentCapturePixels(pixels, validByteLength);
 
-    internal static bool IsDriverOrGameOverlay(string processName, int exStyle)
-    {
-        // Keep real settings/app windows, including their legitimate black pages.
-        const int overlayStyles = 0x80 /* TOOLWINDOW */ | 0x20 /* TRANSPARENT */ | 0x08000000 /* NOACTIVATE */;
-        if ((exStyle & overlayStyles) == 0) return false;
-        return processName.Equals("RadeonSoftware", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("AMDSoftware", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("ArcControlAssist", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("PresentMon", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("gameoverlayui", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("GameBar", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("RTSS", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("Discord", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("Overwolf", StringComparison.OrdinalIgnoreCase) ||
-            processName.Equals("GamePP", StringComparison.OrdinalIgnoreCase);
-    }
+    internal static bool IsDriverOrGameOverlay(string processName, int exStyle) =>
+        OverlayFilterPolicy.IsDriverOrGameOverlay(processName, exStyle);
 
-    private static bool IsBlackCapture(byte[] pixels, int stride, Rect crop, bool requireOpaque)
-    {
-        long pixelCount = (long)(crop.Right - crop.Left) * (crop.Bottom - crop.Top);
-        if (pixelCount <= 0 || stride < crop.Right || (long)crop.Bottom * stride * 4 > pixels.Length) return false;
-        long remainingNonBlack = pixelCount / 200;
-        for (int y = crop.Top; y < crop.Bottom; y++)
-        {
-            int offset = (y * stride + crop.Left) * 4;
-            for (int x = crop.Left; x < crop.Right; x++, offset += 4)
-                if ((pixels[offset] != 0 || pixels[offset + 1] != 0 || pixels[offset + 2] != 0 ||
-                    (requireOpaque && pixels[offset + 3] != 255)) && --remainingNonBlack < 0)
-                    return false;
-        }
-        return true;
-    }
+    private static bool IsBlackCapture(byte[] pixels, int stride, Rect crop, bool requireOpaque) =>
+        OverlayFilterPolicy.IsBlackCapture(pixels, stride, crop.Left, crop.Top, crop.Right, crop.Bottom, requireOpaque);
 
-
-    internal static bool HasDesktopContent(byte[]? pixels, int pixelCount, bool opaqueCompositor)
-    {
-        if (pixels == null || pixelCount <= 0 || (long)pixelCount * 4 > pixels.Length) return false;
-        if (opaqueCompositor) return true;
-        int blackPixels = 0;
-        for (int i = 0; i < pixelCount * 4; i += 4)
-            if (pixels[i] == 0 && pixels[i + 1] == 0 && pixels[i + 2] == 0) blackPixels++;
-        return blackPixels * 2 < pixelCount;
-    }
+    internal static bool HasDesktopContent(byte[]? pixels, int pixelCount, bool opaqueCompositor) =>
+        OverlayFilterPolicy.HasDesktopContent(pixels, pixelCount, opaqueCompositor);
 
     private static byte[]? CaptureDesktopSlice(IntPtr window, Rect bounds, Rect target, byte[]? reusable,
         out bool opaqueCompositor)
