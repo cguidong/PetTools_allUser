@@ -14,23 +14,7 @@
     <PackageReference Include="xunit.runner.visualstudio" Version="2.5.7" />
   </ItemGroup>
 
-  <!-- Compile pure, WinUI-free production logic files directly so tests run fast with zero WinUI/MSIX overhead -->
   <ItemGroup>
-    <Compile Include="..\..\Core.cs" Link="Prod\Core.cs" />
-    <Compile Include="..\..\ChinaHolidays.cs" Link="Prod\ChinaHolidays.cs" />
-    <Compile Include="..\..\WidgetPresentationState.cs" Link="Prod\WidgetPresentationState.cs" />
-    <Compile Include="..\..\Koi3DHungerPolicy.cs" Link="Prod\Koi3DHungerPolicy.cs" />
-    <Compile Include="..\..\Koi3DFeedingOrder.cs" Link="Prod\Koi3DFeedingOrder.cs" />
-    <Compile Include="..\..\Koi3DFollowTime.cs" Link="Prod\Koi3DFollowTime.cs" />
-    <Compile Include="..\..\Koi3DInteractionMotion.cs" Link="Prod\Koi3DInteractionMotion.cs" />
-    <Compile Include="..\..\Koi3DInteractionSelection.cs" Link="Prod\Koi3DInteractionSelection.cs" />
-    <Compile Include="..\..\Koi3DInteractionStateMachine.cs" Link="Prod\Koi3DInteractionStateMachine.cs" />
-    <Compile Include="..\..\WidgetDragPhysics.cs" Link="Prod\WidgetDragPhysics.cs" />
-    <Compile Include="..\..\FeatureFaultBoundary.cs" Link="Prod\FeatureFaultBoundary.cs" />
-    <Compile Include="..\..\Capture\OverlayFilterPolicy.cs" Link="Prod\Capture\OverlayFilterPolicy.cs" />
-    <Compile Include="..\..\Core\SalaryPrivacyController.cs" Link="Prod\Core\SalaryPrivacyController.cs" />
-    <Compile Include="..\..\UI\Main\WidgetTypographyMetrics.cs" Link="Prod\UI\Main\WidgetTypographyMetrics.cs" />
-    <Compile Include="..\..\Interop\Win32WindowGeometry.cs" Link="Prod\Interop\Win32WindowGeometry.cs" />
-    <EmbeddedResource Include="..\..\assets\china-holidays-2026.json" LogicalName="china-holidays-2026.json" />
+    <ProjectReference Include="..\..\src\OffWorkWidget.Core\OffWorkWidget.Core.csproj" />
   </ItemGroup>
 </Project>
