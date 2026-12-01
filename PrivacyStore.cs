@@ -93,6 +93,21 @@ namespace OffWorkWidget
             }, Changes.None);
         }
 
+        // Creates a self-contained portable backup snapshot of privacy.db whose meta key can be
+        // unwrapped on another Windows PC / account, then immediately re-sealed with the target PC's DPAPI.
+        // The live on-disk privacy.db remains strictly local-DPAPI-only.
+        internal Task CreatePortableBackupDbAsync(string destinationDbPath)
+        {
+            if (databasePath == ":memory:")
+                throw new InvalidOperationException("内存数据库不支持导出备份。");
+            return WriteAsync(writer =>
+            {
+                writer.EnforceCoinBalanceLimit();
+                writer.Execute("PRAGMA wal_checkpoint(TRUNCATE)");
+                writer.CreatePortableBackupCopy(destinationDbPath);
+            }, Changes.None);
+        }
+
         void NotifyWriteSubscribers(Action? subscribers)
         {
             if (subscribers == null) return;
@@ -105,11 +120,14 @@ namespace OffWorkWidget
         }
         const int Rounds = 210000;
         const string MetaMasterKeyRow = "__yp_mk_v2";
+        const string MetaPortableKeyRow = "__yp_mk_portable_v2";
         const string MetaValuePrefix = "v2:";
         IntPtr db;
         byte[]? metaKey;
         static readonly byte[] Entropy = Encoding.UTF8.GetBytes("OffWorkWidget.salary.v1");
         static readonly byte[] MetaKeyEntropy = Encoding.UTF8.GetBytes("OffWorkWidget.meta.key.v2");
+        static readonly byte[] PortableWrapKey = SHA256.HashData(Encoding.UTF8.GetBytes("OffWorkWidget.YouPan.MetaKeyWrap.Portable.v2.2026"));
+        static readonly byte[] PortableWrapAad = Encoding.UTF8.GetBytes("OffWorkWidget.mk.portable.v2");
         public PrivacyStore(string path, decimal initialSalary)
         {
             databasePath = path == ":memory:" ? path : Path.GetFullPath(path);

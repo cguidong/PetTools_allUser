@@ -323,9 +323,19 @@ public sealed partial class MainWindow
         long rev = Interlocked.Increment(ref saveRevision);
         WriteSettingsSnapshot(CloneSettings(settings), dataFolder, rev);
         await FlushActivityCoinsForExitAsync();
-        await privacy.CheckpointForBackupAsync();
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.84";
-        await Task.Run(() => DataBackupService.ExportBackup(dataFolder, destinationZipPath, ver));
+        string tempPortableDb = Path.Combine(Path.GetTempPath(), "YouPan-PortableBackup-" + Guid.NewGuid().ToString("N") + ".db");
+        try
+        {
+            await privacy.CreatePortableBackupDbAsync(tempPortableDb);
+            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.85";
+            await Task.Run(() => DataBackupService.ExportBackup(dataFolder, destinationZipPath, ver, overridePrivacyDbPath: tempPortableDb));
+        }
+        finally
+        {
+            try { if (File.Exists(tempPortableDb)) File.Delete(tempPortableDb); } catch { }
+            try { if (File.Exists(tempPortableDb + "-wal")) File.Delete(tempPortableDb + "-wal"); } catch { }
+            try { if (File.Exists(tempPortableDb + "-shm")) File.Delete(tempPortableDb + "-shm"); } catch { }
+        }
     }
 
     internal async Task<BackupValidationResult> RestoreDataBackupAndRestartAsync(string sourceZipPath)
@@ -335,7 +345,7 @@ public sealed partial class MainWindow
         WriteSettingsSnapshot(CloneSettings(settings), dataFolder, rev);
         await FlushActivityCoinsForExitAsync();
         await privacy.CheckpointForBackupAsync();
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.84";
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.85";
         var result = await Task.Run(() => DataBackupService.StageRestore(sourceZipPath, dataFolder, ver));
         if (result.Valid)
         {

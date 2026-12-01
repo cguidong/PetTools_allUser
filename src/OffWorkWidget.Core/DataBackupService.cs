@@ -25,13 +25,15 @@ public static class DataBackupService
     private const long MaxBackupFileBytes = 64L * 1024 * 1024;
     private static readonly byte[] SqliteMagic = Encoding.ASCII.GetBytes("SQLite format 3\0");
 
-    public static void ExportBackup(string dataFolder, string destinationZipPath, string appVersion)
+    public static void ExportBackup(string dataFolder, string destinationZipPath, string appVersion, string? overridePrivacyDbPath = null)
     {
         if (string.IsNullOrWhiteSpace(dataFolder)) throw new ArgumentException("数据目录无效。", nameof(dataFolder));
         if (string.IsNullOrWhiteSpace(destinationZipPath)) throw new ArgumentException("导出路径无效。", nameof(destinationZipPath));
 
         string settingsPath = Path.Combine(dataFolder, SettingsEntryName);
-        string privacyPath = Path.Combine(dataFolder, PrivacyDbEntryName);
+        string privacyPath = !string.IsNullOrWhiteSpace(overridePrivacyDbPath)
+            ? overridePrivacyDbPath
+            : Path.Combine(dataFolder, PrivacyDbEntryName);
         bool hasSettings = File.Exists(settingsPath);
         bool hasPrivacy = File.Exists(privacyPath);
         if (!hasSettings && !hasPrivacy)
@@ -50,7 +52,7 @@ public static class DataBackupService
                 {
                     formatVersion = 1,
                     app = "YouPan",
-                    appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.1.84" : appVersion,
+                    appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.1.85" : appVersion,
                     createdUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                     hasSettings,
                     hasPrivacyDb = hasPrivacy

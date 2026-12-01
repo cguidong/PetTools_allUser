@@ -41,36 +41,183 @@ namespace OffWorkWidget
             }
             finally { Native.sqlite3_finalize(stmt); }
         }
+        static string SealMetaKeyPortable(byte[] key)
+        {
+            byte[] blob = new byte[12 + 16 + key.Length];
+            RandomNumberGenerator.Fill(blob.AsSpan(0, 12));
+            using var aes = new AesGcm(PortableWrapKey, 16);
+            aes.Encrypt(blob.AsSpan(0, 12), key, blob.AsSpan(28), blob.AsSpan(12, 16), PortableWrapAad);
+            return Convert.ToBase64String(blob);
+        }
+
+        static byte[]? TryUnsealMetaKeyPortable(string? stored)
+        {
+            if (string.IsNullOrWhiteSpace(stored)) return null;
+            byte[] blob;
+            try { blob = Convert.FromBase64String(stored); }
+            catch (FormatException) { return null; }
+            if (blob.Length != 12 + 16 + 32) return null;
+            byte[] plain = new byte[32];
+            try
+            {
+                using var aes = new AesGcm(PortableWrapKey, 16);
+                aes.Decrypt(blob.AsSpan(0, 12), blob.AsSpan(28), blob.AsSpan(12, 16), plain, PortableWrapAad);
+                return plain;
+            }
+            catch (CryptographicException)
+            {
+                Array.Clear(plain, 0, plain.Length);
+                return null;
+            }
+        }
+
+        static string? TrySealMetaKeyDpapi(byte[] key)
+        {
+            try { return Convert.ToBase64String(NativeDataProtection.Protect(key, MetaKeyEntropy)); }
+            catch (CryptographicException) { return null; }
+        }
+
+        static byte[]? TryUnsealMetaKeyDpapi(string? sealedKey)
+        {
+            if (string.IsNullOrWhiteSpace(sealedKey)) return null;
+            try
+            {
+                byte[] unwrapped = NativeDataProtection.Unprotect(Convert.FromBase64String(sealedKey), MetaKeyEntropy);
+                if (unwrapped.Length == 32) return unwrapped;
+                Array.Clear(unwrapped, 0, unwrapped.Length);
+                return null;
+            }
+            catch (Exception ex) when (ex is CryptographicException || ex is FormatException)
+            {
+                return null;
+            }
+        }
+
+        // Writes an exportable copy of this database to destinationDbPath with a portable wrapped
+        // meta key so restoring the backup on another PC / Windows account preserves coins (<=9999),
+        // unlocked effects, 3D Koi progress, and effect parameters without DPAPI 0x8009000B crashes.
+        internal void CreatePortableBackupCopy(string destinationDbPath)
+        {
+            if (databasePath == ":memory:")
+                throw new InvalidOperationException("内存数据库不支持导出备份。");
+            byte[] key = RequireMetaKey();
+            EnforceCoinBalanceLimit();
+            Execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            string? dir = Path.GetDirectoryName(destinationDbPath);
+            if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+            File.Copy(databasePath, destinationDbPath, overwrite: true);
+            string portable = SealMetaKeyPortable(key);
+            IntPtr copyDb = IntPtr.Zero;
+            try
+            {
+                Check(Native.sqlite3_open_v2(Utf8(destinationDbPath), out copyDb, 2 /* SQLITE_OPEN_READWRITE */, IntPtr.Zero));
+                ExecOnDb(copyDb, "PRAGMA journal_mode=DELETE");
+                ExecOnDb(copyDb, "INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", MetaPortableKeyRow, portable);
+            }
+            finally
+            {
+                if (copyDb != IntPtr.Zero) Native.sqlite3_close(copyDb);
+                try { if (File.Exists(destinationDbPath + "-wal")) File.Delete(destinationDbPath + "-wal"); } catch { }
+                try { if (File.Exists(destinationDbPath + "-shm")) File.Delete(destinationDbPath + "-shm"); } catch { }
+            }
+        }
+
+        static void ExecOnDb(IntPtr handle, string sql, params string[] values)
+        {
+            IntPtr stmt;
+            int rc = Native.sqlite3_prepare_v2(handle, Utf8(sql), -1, out stmt, IntPtr.Zero);
+            if (rc != 0) throw new IOException("隐私数据库操作失败：" + rc);
+            try
+            {
+                for (int i = 0; i < values.Length; i++)
+                {
+                    byte[] text = Utf8(values[i]);
+                    int brc = Native.sqlite3_bind_text(stmt, i + 1, text, text.Length - 1, new IntPtr(-1));
+                    if (brc != 0) throw new IOException("隐私数据库绑定失败：" + brc);
+                }
+                int step = Native.sqlite3_step(stmt);
+                if (step != 101 && step != 100) throw new IOException("隐私数据库执行失败：" + step);
+            }
+            finally { Native.sqlite3_finalize(stmt); }
+        }
+
         void InitializeMetaEncryption(string path)
         {
             string? sealedKey = ReadRawMeta(MetaMasterKeyRow);
+            string? portableKey = ReadRawMeta(MetaPortableKeyRow);
+
+            // 1. Same-PC normal path: unwrap with local Windows CurrentUser DPAPI.
             if (sealedKey != null)
             {
-                byte[] unwrapped = NativeDataProtection.Unprotect(Convert.FromBase64String(sealedKey), MetaKeyEntropy);
-                if (unwrapped.Length != 32)
+                byte[]? unwrapped = TryUnsealMetaKeyDpapi(sealedKey);
+                if (unwrapped != null)
                 {
-                    Array.Clear(unwrapped, 0, unwrapped.Length);
-                    throw new InvalidDataException("隐私数据库主密钥无效。");
+                    metaKey = unwrapped;
+                    // Remove any leftover portable wrapper once opened on a working DPAPI machine.
+                    if (portableKey != null)
+                    {
+                        try { Execute("DELETE FROM privacy_meta WHERE key=?", MetaPortableKeyRow); } catch { }
+                    }
+                    return;
                 }
-                metaKey = unwrapped;
-                return;
             }
+
+            // 2. Cross-PC backup restore (or broken Windows DPAPI): unwrap portable key and immediately
+            //    re-seal with this machine's local DPAPI, preserving coins (<=9999), Koi, and unlocks.
+            if (portableKey != null)
+            {
+                byte[]? unwrapped = TryUnsealMetaKeyPortable(portableKey);
+                if (unwrapped != null)
+                {
+                    metaKey = unwrapped;
+                    string? localSealed = TrySealMetaKeyDpapi(unwrapped);
+                    if (localSealed != null)
+                    {
+                        Execute("BEGIN IMMEDIATE");
+                        try
+                        {
+                            Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", MetaMasterKeyRow, localSealed);
+                            Execute("DELETE FROM privacy_meta WHERE key=?", MetaPortableKeyRow);
+                            Execute("COMMIT");
+                        }
+                        catch
+                        {
+                            TryRollback();
+                        }
+                    }
+                    return;
+                }
+            }
+
+            // 3. Unrecoverable foreign DPAPI key (e.g. backup exported before portable keys existed,
+            //    or Windows password reset wiped DPAPI master key): back up unreadable DB and recover
+            //    cleanly with a fresh local key instead of crashing in a permanent startup loop.
+            bool hadUnreadableKey = sealedKey != null || portableKey != null;
+            if (hadUnreadableKey && path != ":memory:" && File.Exists(path))
+            {
+                try { File.Copy(path, path + ".dpapi-bak", overwrite: true); } catch { }
+            }
+
             byte[] freshKey = RandomNumberGenerator.GetBytes(32);
-            string sealedFresh = Convert.ToBase64String(NativeDataProtection.Protect(freshKey, MetaKeyEntropy));
+            string? sealedFresh = TrySealMetaKeyDpapi(freshKey);
+            string? portableFallback = sealedFresh == null ? SealMetaKeyPortable(freshKey) : null;
             bool hadLegacyRows = false;
             Execute("BEGIN IMMEDIATE");
             try
             {
-                var legacyRows = ReadAllRawMeta();
-                hadLegacyRows = legacyRows.Count > 0;
+                var legacyRows = hadUnreadableKey ? new List<(string Key, string Value)>() : ReadAllRawMeta();
+                hadLegacyRows = hadUnreadableKey || legacyRows.Count > 0;
                 if (hadLegacyRows) Execute("DELETE FROM privacy_meta");
-                Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", MetaMasterKeyRow, sealedFresh);
+                if (sealedFresh != null)
+                    Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", MetaMasterKeyRow, sealedFresh);
+                else
+                    Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)", MetaPortableKeyRow, portableFallback!);
                 metaKey = freshKey;
                 bool hasBalance = false;
                 string? legacyTotal = null;
                 foreach (var entry in legacyRows)
                 {
-                    if (entry.Key == MetaMasterKeyRow) continue;
+                    if (entry.Key == MetaMasterKeyRow || entry.Key == MetaPortableKeyRow) continue;
                     string valueToWrite = entry.Value;
                     if (entry.Key == "coins_balance")
                     {
