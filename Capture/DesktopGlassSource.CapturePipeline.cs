@@ -235,7 +235,7 @@ internal sealed partial class DesktopGlassSource
                                     cardX, cardY, cardX, cardY, cardWidth, cardHeight, regions);
                             }
                         }
-                        return (Frame: previous, Unchanged: true, Scratch: scratchBuffer, MetricsBuf: metricsBuffer, Skipped: true,
+                        return (Frame: previous, Unchanged: true, Output: outputBuffer, Scratch: scratchBuffer, MetricsBuf: metricsBuffer, Skipped: true,
                             ComposeMs: skippedCompose, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
                             Analysis: skippedMetrics, MetricsMs: GlassProfile.Ms(skippedMetricsStarted), StagedOnWorker: false);
                     }
@@ -305,18 +305,19 @@ internal sealed partial class DesktopGlassSource
                                 IsDirectGpu = true,
                                 DirectGpuSerial = gpuCandidate.GpuSerial
                             };
-                            return (Frame: gpuFrame, Unchanged: gpuUnchanged, Scratch: scratchBuffer, MetricsBuf: metricsBuffer, Skipped: false,
+                            return (Frame: gpuFrame, Unchanged: gpuUnchanged, Output: outputBuffer, Scratch: scratchBuffer, MetricsBuf: metricsBuffer, Skipped: false,
                                 ComposeMs: gpuComposeMs, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
                                 Analysis: gpuAnalysis, MetricsMs: GlassProfile.Ms(gpuMetricsStarted), StagedOnWorker: gpuStaged);
                         }
                     }
                 }
                 int byteCount = checked(captureW * captureH * 4);
+                var reusableOut = outputBuffer?.Length == byteCount ? outputBuffer : new byte[byteCount];
                 var scratch = scratchBuffer?.Length != byteCount ? new byte[byteCount] : scratchBuffer;
                 // A look-ahead crop can change while the displayed card is still covered by the
                 // previous complete texture. Hold it during GPU warm-up instead of flashing lower layers.
                 var fresh = WindowBackdropCapture.CaptureAt(handle, left, top, captureW, captureH,
-                    outputBuffer, scratch, preservePendingScene: true, avoidBlockingSources: avoidBlockingSources,
+                    reusableOut, scratch, preservePendingScene: true, avoidBlockingSources: avoidBlockingSources,
                     // During a drag, hold the last complete texture while it still covers the card.
                     // Once the card has moved past the old atlas and warm-up exceeds the grace window,
                     // allow pending fallback so slower Win11 GPUs do not freeze the glass for the whole drag.
@@ -356,7 +357,7 @@ internal sealed partial class DesktopGlassSource
                             cardX - left, cardY - top, cardWidth, cardHeight, workerMinBackingW, workerMinBackingH, pass);
                     }
                 }
-                return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, MetricsBuf: metricsBuffer, Skipped: false,
+                return (Frame: fresh, Unchanged: unchanged, Output: reusableOut, Scratch: scratch, MetricsBuf: metricsBuffer, Skipped: false,
                     ComposeMs: composeMs, Pending: fresh.PendingRegion, LayoutMs: layoutMs, Probed: layoutProbed,
                     Analysis: analysis, MetricsMs: metricsMs, StagedOnWorker: stagedOnWorker);
             });
@@ -364,14 +365,24 @@ internal sealed partial class DesktopGlassSource
             // pass that replaced it.
             if (pass != captureGeneration) return;
             directMetricsBuffer = captured.MetricsBuf;
-            if (disposed || frozen || paused || !IsActive) return;
-            if (!TryGetRenderBounds(out int latestX, out int latestY, out int latestWidth, out int latestHeight)) return;
+            if (disposed || frozen || paused || !IsActive)
+            {
+                if (!ReferenceEquals(captured.Output, atlas?.PixelsBGRA)) spareScenePixels = captured.Output;
+                sceneScratchPixels = captured.Scratch;
+                return;
+            }
+            if (!TryGetRenderBounds(out int latestX, out int latestY, out int latestWidth, out int latestHeight))
+            {
+                if (!ReferenceEquals(captured.Output, atlas?.PixelsBGRA)) spareScenePixels = captured.Output;
+                sceneScratchPixels = captured.Scratch;
+                return;
+            }
             if (followMovingHost && captured.Frame.Success && captured.Frame.PendingRegion &&
                 AtlasCovers(latestX, latestY, latestWidth, latestHeight))
             {
                 // A stationary capture may have started just before the first move; only discard
                 // if the existing complete atlas still covers the card's live position.
-                if (captured.Frame.PixelsBGRA.Length > 0) spareScenePixels = captured.Frame.PixelsBGRA;
+                spareScenePixels = captured.Frame.PixelsBGRA.Length > 0 ? captured.Frame.PixelsBGRA : captured.Output;
                 sceneScratchPixels = captured.Scratch;
                 retryLatestBounds = true;
                 return;
@@ -385,8 +396,9 @@ internal sealed partial class DesktopGlassSource
                 (!captured.Frame.Success && movedDuringCapture))
             {
                 if (!captured.Frame.Success && captured.Frame.PendingRegion) MarkPending("hold");
-                if (!captured.Skipped && captured.Frame.Success && captured.Frame.PixelsBGRA.Length > 0)
-                    spareScenePixels = captured.Frame.PixelsBGRA;
+                spareScenePixels = (!captured.Skipped && captured.Frame.Success && captured.Frame.PixelsBGRA.Length > 0)
+                    ? captured.Frame.PixelsBGRA
+                    : captured.Output;
                 sceneScratchPixels = captured.Scratch;
                 retryLatestBounds = true;
                 return;
@@ -405,6 +417,7 @@ internal sealed partial class DesktopGlassSource
             }
             if (captured.Skipped)
             {
+                if (!ReferenceEquals(captured.Output, atlas?.PixelsBGRA)) spareScenePixels = captured.Output;
                 sceneScratchPixels = captured.Scratch;
                 if (currentAnalysis != null)
                 {
@@ -416,9 +429,18 @@ internal sealed partial class DesktopGlassSource
             }
             lastCaptureAt = MotionClock;
             var frame = captured.Frame;
-            if (disposed || frozen || !IsActive) return;
+            if (disposed || frozen || !IsActive)
+            {
+                if (!ReferenceEquals(captured.Output, atlas?.PixelsBGRA)) spareScenePixels = captured.Output;
+                sceneScratchPixels = captured.Scratch;
+                return;
+            }
             if (!frame.Success)
             {
+                // Recycle reusable worker buffers even on PendingRegion / torn-scene retries so
+                // ultra-fast dragging never churns hundreds of MBs of transient LOH arrays.
+                if (!ReferenceEquals(captured.Output, atlas?.PixelsBGRA)) spareScenePixels = captured.Output;
+                sceneScratchPixels = captured.Scratch;
                 if (!frame.PendingRegion)
                 {
                     bool wasReady = LastError == null;
