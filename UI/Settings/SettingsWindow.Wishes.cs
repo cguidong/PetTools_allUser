@@ -222,6 +222,7 @@ namespace OffWorkWidget.WinUI
                 list.Add(new OffWorkWidget.WishEntry { Id = row.Id, Name = name, Target = target, Saved = saved });
             }
             string alloc = (wishAllocation?.SelectedItem as ComboBoxItem)?.Tag as string == "split" ? "split" : "sequential";
+            MarkFormDirty();
             bridge.PreviewWishes(new WishesPreview(wishEnabled.IsOn, alloc, list));
         }
 

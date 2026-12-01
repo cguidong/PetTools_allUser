@@ -198,17 +198,17 @@ namespace OffWorkWidget.WinUI
             syncCompactCardReveal?.Invoke(petId == "none", animate);
         }
 
-        void UpdateAppearanceSummary()
+        void UpdateAppearanceSummary(bool markDirty = false)
         {
-            MarkFormDirty();
+            if (markDirty) MarkFormDirty();
             if (appearanceSummaryText == null) return;
             string petLabel = PetName(petId);
             double s = scale?.Value ?? current.Scale;
             appearanceSummaryText.Text = $"{petLabel} · {s.ToString("0.0#", CultureInfo.InvariantCulture)}×";
         }
-        void UpdatePrefSummary()
+        void UpdatePrefSummary(bool markDirty = false)
         {
-            MarkFormDirty();
+            if (markDirty) MarkFormDirty();
             if (prefSummaryText == null) return;
             var items = new List<string>();
             if (topmost?.IsOn == true) items.Add("置顶");
@@ -228,8 +228,16 @@ namespace OffWorkWidget.WinUI
         Border toolbar = null!;
         Button autoAppearanceButton = null!, dayAppearanceButton = null!, nightAppearanceButton = null!, backToTop = null!, footerCancel = null!;
         Button? footerSave;
-        bool formDirtyReady, formHasUnsavedChanges;
-        void MarkFormDirty() { if (!formDirtyReady || formHasUnsavedChanges) return; formHasUnsavedChanges = true; if (footerSave != null) footerSave.Opacity = 1.0; }
+        bool formDirtyReady, formHasUnsavedChanges, allowRealClose, suppressDirtyTracking;
+        internal event Action? HiddenForReuse;
+        void MarkFormDirty() { if (!formDirtyReady || suppressDirtyTracking || formHasUnsavedChanges) return; formHasUnsavedChanges = true; if (footerSave != null) footerSave.Opacity = 1.0; }
+        void RunWithoutDirtyTracking(Action action)
+        {
+            bool prev = suppressDirtyTracking;
+            suppressDirtyTracking = true;
+            try { action(); }
+            finally { suppressDirtyTracking = prev; }
+        }
         Button? headerUpdateButton;
         Border? headerUpdateDot;
         Storyboard? headerUpdateSpin;
@@ -392,8 +400,20 @@ namespace OffWorkWidget.WinUI
             DwmSetWindowAttribute(hwnd, 34, ref noBorder, 4);
             frameMonitor = new WinUIEx.Messaging.WindowMessageMonitor(hwnd);
             frameMonitor.WindowMessageReceived += SuppressFrameBackground;
-            root.Loaded += (_, __) => { UpdateWindowContour(); formDirtyReady = true; };
-            native.Changed += (_, args) => { if (args.DidSizeChange) UpdateWindowContour(); };
+            root.Loaded += (_, __) => UpdateWindowContour();
+            Windows.Foundation.TypedEventHandler<AppWindow, AppWindowChangedEventArgs> onNativeChanged = (_, args) =>
+            {
+                if (!windowClosed && args.DidSizeChange) UpdateWindowContour();
+            };
+            native.Changed += onNativeChanged;
+            Windows.Foundation.TypedEventHandler<AppWindow, AppWindowClosingEventArgs> onNativeClosing = (_, args) =>
+            {
+                if (allowRealClose || windowClosed || formHasUnsavedChanges || salaryAuthorized || privacyPromptOpen || savingSettings)
+                    return;
+                args.Cancel = true;
+                HideForReuse();
+            };
+            native.Closing += onNativeClosing;
 
             root.Resources.SetResource("ContentControlThemeFontFamily", AppTypography.Ui);
             var textStyle = new Style(typeof(TextBlock));
@@ -452,12 +472,22 @@ namespace OffWorkWidget.WinUI
                 CompositionTarget.Rendering -= AnimateTitleSpring; titleSpringRunning = false;
                 CompositionTarget.Rendering -= AnimateFooterChrome; animatingFooterChrome = false; footerChromeClock.Stop();
                 CompositionTarget.Rendering -= AnimateWishDetails; animatingWishDetails = false; wishDetailsClock.Stop();
-                renderFrameMonitor?.Dispose(); frameMonitor.Dispose();
+                native.Changed -= onNativeChanged;
+                native.Closing -= onNativeClosing;
+                if (renderFrameMonitor != null)
+                {
+                    renderFrameMonitor.WindowMessageReceived -= SuppressFrameBackground;
+                    renderFrameMonitor.Dispose();
+                    renderFrameMonitor = null;
+                }
+                frameMonitor.WindowMessageReceived -= SuppressFrameBackground;
+                frameMonitor.Dispose();
                 frostedBackground.SystemBackdrop = null; SystemBackdrop = null;
                 try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(windowContent).Clip = null; } catch { }
                 var geo = windowGeometry;
                 windowGeometry = null;
                 try { geo?.Dispose(); } catch { }
+                try { Content = null; } catch { }
             };
         }
 

@@ -393,7 +393,8 @@ namespace OffWorkWidget.WinUI
         void SwitchScheduleMode(string mode)
         {
             if (scheduleMode == mode) return;
-            RememberSchedule(); LoadSchedule(mode);
+            MarkFormDirty();
+            RememberSchedule(); RunWithoutDirtyTracking(() => LoadSchedule(mode));
         }
 
         void RefreshScheduleEditor()
@@ -612,7 +613,7 @@ namespace OffWorkWidget.WinUI
                 del.Resources.SetResource("ButtonForegroundPointerOver", inkBrush);
                 del.Resources.SetResource("ButtonForegroundPressed", inkBrush);
                 ToolTipService.SetToolTip(del, "删除此条调休");
-                del.Click += (_, __) => { adjustments.RemoveAll(a => string.CompareOrdinal(a.Date, low) >= 0 && string.CompareOrdinal(a.Date, high) <= 0); RenderAdjustments(); };
+                del.Click += (_, __) => { adjustments.RemoveAll(a => string.CompareOrdinal(a.Date, low) >= 0 && string.CompareOrdinal(a.Date, high) <= 0); MarkFormDirty(); RenderAdjustments(); };
                 Grid.SetColumn(txt, 0); row.Children.Add(txt);
                 Grid.SetColumn(del, 1); row.Children.Add(del);
                 adjustmentRows.Children.Add(row);

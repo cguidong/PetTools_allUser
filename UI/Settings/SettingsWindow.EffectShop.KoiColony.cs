@@ -1122,8 +1122,7 @@ namespace OffWorkWidget.WinUI
                             if (windowClosed) return;
                             if (saved)
                                 syncKoiGrowthRow?.Invoke();
-                            curFishName = (nameBox.Text ?? "").Trim();
-                            if (curFishName.Length > 8) curFishName = curFishName.Substring(0, 8);
+                            curFishName = OffWorkWidget.Logic.TruncateSafe(nameBox.Text, 8);
                             SyncFishTexts();
                             SetCardEditing(false);
                         }

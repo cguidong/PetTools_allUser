@@ -65,8 +65,20 @@ internal static class SettingsSwitchStyle
             }
         }
 
+        void EnsureGlassBrush()
+        {
+            if (glassKnob is Border glass && glass.Background is not LiquidGlassBrush)
+                glass.Background = new LiquidGlassBrush
+                {
+                    BlurAmount = 0, RefThickness = 6, RefFactor = 1.3, RefDispersion = 0,
+                    ShapeRadius = 1, ShapeRoundness = 2, GlareFactor = 45, GlareRange = 65, GlareHardness = 0, GlareConvergence = 25, GlareOppositeFactor = 55,
+                    RefFresnelRange = 32, RefFresnelHardness = 0, RefFresnelFactor = 8, TintA = 0
+                };
+        }
+
         void ApplyPressedVisual(bool pressed, bool animate)
         {
+            if (pressed) EnsureGlassBrush();
             if (whiteKnob != null)
             {
                 whiteKnob.OpacityTransition = animate ? pressFade : null;
@@ -176,6 +188,8 @@ internal static class SettingsSwitchStyle
                 rootEl.RemoveHandler(UIElement.PointerCanceledEvent, canceledHandler);
                 rootEl.RemoveHandler(UIElement.PointerCaptureLostEvent, canceledHandler);
             }
+            if (glassKnob is Border glass && glass.Background != null)
+                glass.Background = null;
             rootEl = null;
             knob = null;
             knobVisual = null;
@@ -210,13 +224,6 @@ internal static class SettingsSwitchStyle
             root.AddHandler(UIElement.PointerCaptureLostEvent, canceledHandler, true);
             ApplyVisuals(animate: false);
             ApplyPressedVisual(pressed: false, animate: false);
-            if (glassKnob is Border glass && glass.Background is not LiquidGlassBrush)
-                glass.Background = new LiquidGlassBrush
-                {
-                    BlurAmount = 0, RefThickness = 6, RefFactor = 1.3, RefDispersion = 0,
-                    ShapeRadius = 1, ShapeRoundness = 2, GlareFactor = 45, GlareRange = 65, GlareHardness = 0, GlareConvergence = 25, GlareOppositeFactor = 55,
-                    RefFresnelRange = 32, RefFresnelHardness = 0, RefFresnelFactor = 8, TintA = 0
-                };
         }
 
         toggle.Toggled += (_, __) =>
@@ -237,7 +244,7 @@ internal static class SettingsSwitchStyle
         toggle.Unloaded += (_, __) => Detach();
         toggle.Loaded += (_, __) => EnsureAttached(forceReattach: true);
         toggle.SizeChanged += (_, __) => { if (rootEl == null && toggle.ActualWidth > 0) EnsureAttached(); };
-        toggle.PointerEntered += (_, __) => { if (rootEl == null) EnsureAttached(); };
+        toggle.PointerEntered += (_, __) => { if (rootEl == null) EnsureAttached(); EnsureGlassBrush(); };
         return toggle;
     }
 

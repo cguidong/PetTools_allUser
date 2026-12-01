@@ -129,6 +129,7 @@ namespace OffWorkWidget.WinUI
             var payLabel = new TextBlock { Text = "每月发薪日", FontSize = 14, Foreground = inkBrush, VerticalAlignment = VerticalAlignment.Center };
             payDay = CreateInputBox(current.PayDay.ToString(CultureInfo.InvariantCulture));
             payDay.Width = 136; payDay.PlaceholderText = "1–31";
+            payDay.TextChanged += (_, __) => MarkFormDirty();
             ToolTipService.SetToolTip(payDay, "发薪日 1–31");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(payDay, "每月发薪日，1至31");
             Grid.SetRow(payLabel, 2); grid.Children.Add(payLabel);
@@ -288,22 +289,25 @@ namespace OffWorkWidget.WinUI
 
         internal void RefreshSalaryLayoutButton()
         {
-            bool stealth = IsStealthModeActive;
-            if (salaryLayoutSwitch != null)
+            RunWithoutDirtyTracking(() =>
             {
-                if (salaryLayoutSwitch.IsOn != current.ShowSalaryLayout)
-                    salaryLayoutSwitch.IsOn = current.ShowSalaryLayout;
-                salaryLayoutSwitch.IsEnabled = !stealth;
-            }
-            if (salaryStealthHint != null)
-                salaryStealthHint.Visibility = stealth ? Visibility.Visible : Visibility.Collapsed;
-            if (amountDurationButton != null)
-            {
-                bool disableDuration = !current.ShowSalaryLayout || stealth;
-                amountDurationButton.IsEnabled = !disableDuration;
-                amountDurationDisplay.Opacity = disableDuration ? .45 : 1;
-                if (disableDuration) amountDurationFlyout?.Hide();
-            }
+                bool stealth = IsStealthModeActive;
+                if (salaryLayoutSwitch != null)
+                {
+                    if (salaryLayoutSwitch.IsOn != current.ShowSalaryLayout)
+                        salaryLayoutSwitch.IsOn = current.ShowSalaryLayout;
+                    salaryLayoutSwitch.IsEnabled = !stealth;
+                }
+                if (salaryStealthHint != null)
+                    salaryStealthHint.Visibility = stealth ? Visibility.Visible : Visibility.Collapsed;
+                if (amountDurationButton != null)
+                {
+                    bool disableDuration = !current.ShowSalaryLayout || stealth;
+                    amountDurationButton.IsEnabled = !disableDuration;
+                    amountDurationDisplay.Opacity = disableDuration ? .45 : 1;
+                    if (disableDuration) amountDurationFlyout?.Hide();
+                }
+            });
         }
 
         void ToggleSalaryLayout()

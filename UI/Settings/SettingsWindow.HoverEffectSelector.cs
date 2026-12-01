@@ -174,6 +174,7 @@ namespace OffWorkWidget.WinUI
                 string next = OffWorkWidget.HoverEffects.Normalize(id);
                 if (next == hoverEffect) return;
                 hoverEffect = next;
+                MarkFormDirty();
                 iconHost.Children.Clear();
                 iconHost.Children.Add(Icon(hoverEffect, 20));
                 effectName.Text = OffWorkWidget.HoverEffects.DisplayName(hoverEffect);

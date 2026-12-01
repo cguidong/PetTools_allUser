@@ -168,12 +168,7 @@ namespace OffWorkWidget
             : days >= 10 ? "游鲤"
             : "幼鲤";
 
-        static string NormalizeKoiName(string? name)
-        {
-            if (string.IsNullOrWhiteSpace(name)) return "";
-            string trimmed = name.Replace("\r", "").Replace("\n", "").Replace("\t", " ").Trim();
-            return trimmed.Length > 8 ? trimmed[..8] : trimmed;
-        }
+        static string NormalizeKoiName(string? name) => Logic.TruncateSafe(name, 8);
 
         internal static string FormatKoiDisplayName(int variant, string? customName)
         {

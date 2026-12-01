@@ -20,17 +20,87 @@ namespace OffWorkWidget.WinUI
 {
     public sealed partial class SettingsWindow
     {
-        void CloseSettings()
+        void CloseSettings(bool forceDestroy = false)
         {
-            // Hide the composed frame before Closed disconnects its backdrop and rounded clip.
-            native.Hide();
-            Close();
+            if (windowClosed) return;
+            if (forceDestroy || allowRealClose || formHasUnsavedChanges || salaryAuthorized || privacyPromptOpen || savingSettings)
+            {
+                allowRealClose = true;
+                // Hide the composed frame before Closed disconnects its backdrop and rounded clip.
+                try { native.Hide(); } catch { }
+                Close();
+                return;
+            }
+            HideForReuse();
+        }
+
+        void HideForReuse()
+        {
+            if (windowClosed) return;
+            formDirtyReady = false;
+            try { positionPreview?.Close(); } catch { }
+            scrollRailTimer?.Stop();
+            pendingAppearanceMode = null;
+            themeFadeStoryboard?.Stop(); themeFadeStoryboard = null;
+            themeFadeActive = false; themeFadeImage.Source = null;
+            themeFadeLayer.Opacity = 0; themeFadeLayer.Visibility = Visibility.Collapsed;
+            CancelScaleGesture(); scaleInput?.ReleasePointerCaptures();
+            recordingStealthHotkey = false;
+            raisedForActivation = false;
+            if (salaryAuthorized) LockSalaryEditor();
+            bridge.CancelAllPreviews();
+            try { settingsScroll?.ChangeView(null, 0, null, true); } catch { }
+            try { native.Hide(); } catch { }
+            HiddenForReuse?.Invoke();
+        }
+
+        internal void ForceClose()
+        {
+            allowRealClose = true;
+            if (windowClosed) return;
+            try { native.Hide(); } catch { }
+            try { Close(); } catch { }
+        }
+
+        internal void PrepareForReopen(bool clickThrough, bool stealth, bool idleDim)
+        {
+            if (windowClosed) return;
+            RunWithoutDirtyTracking(() =>
+            {
+                RefreshMouseClickThrough(clickThrough);
+                RefreshStealthClockMode(stealth);
+                RefreshIdleTextDim(idleDim);
+                RefreshSalaryLayoutButton();
+                PruneExpiredAdjustments();
+                refreshEffectShop?.Invoke();
+                PositionWindow();
+            });
+        }
+
+        static IntPtr sharedSmallIconHandle;
+        static IntPtr sharedBigIconHandle;
+        static bool sharedIconsLoaded;
+
+        static void ApplySharedWindowIcon(IntPtr windowHwnd)
+        {
+            if (!sharedIconsLoaded)
+            {
+                sharedIconsLoaded = true;
+                string icon = Path.Combine(AppContext.BaseDirectory, "assets", "app-icon.ico");
+                if (File.Exists(icon))
+                {
+                    sharedSmallIconHandle = LoadImageW(IntPtr.Zero, icon, 1 /* IMAGE_ICON */, 16, 16, 0x0010 /* LR_LOADFROMFILE */);
+                    sharedBigIconHandle = LoadImageW(IntPtr.Zero, icon, 1 /* IMAGE_ICON */, 32, 32, 0x0010 /* LR_LOADFROMFILE */);
+                }
+            }
+            const uint WM_SETICON = 0x0080;
+            if (sharedSmallIconHandle != IntPtr.Zero) SendMessageW(windowHwnd, WM_SETICON, IntPtr.Zero, sharedSmallIconHandle);
+            if (sharedBigIconHandle != IntPtr.Zero) SendMessageW(windowHwnd, WM_SETICON, (IntPtr)1, sharedBigIconHandle);
         }
 
         void PositionWindow()
         {
-            string icon = Path.Combine(AppContext.BaseDirectory, "assets", "app-icon.ico");
-            if (File.Exists(icon)) native.SetIcon(icon);
+            ApplySharedWindowIcon(hwnd);
             var area = DisplayArea.GetFromWindowId(native.Id, DisplayAreaFallback.Primary).WorkArea;
             double dpi = Math.Max(96, GetDpiForWindow(hwnd)) / 96d;
             int width = Math.Min((int)Math.Round(344 * dpi), area.Width);
@@ -77,6 +147,16 @@ namespace OffWorkWidget.WinUI
 
         void SuppressFrameBackground(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
         {
+            if (args.Message.MessageId == 0x0010 /* WM_CLOSE */ && args.Message.Hwnd == hwnd)
+            {
+                if (!allowRealClose && !windowClosed && !formHasUnsavedChanges && !salaryAuthorized && !privacyPromptOpen && !savingSettings)
+                {
+                    args.Result = IntPtr.Zero;
+                    args.Handled = true;
+                    DispatcherQueue.TryEnqueue(HideForReuse);
+                }
+                return;
+            }
             // Keep the pixels outside the rounded clip fully transparent instead
             // of letting the default erase paint them.
             if (args.Message.MessageId != 0x0014) return;
@@ -108,6 +188,7 @@ namespace OffWorkWidget.WinUI
                     if (windowClosed) return;
                     automatic = targetAutomatic;
                     night = targetNight;
+                    MarkFormDirty();
                     ShowThemeFade(snapshot);
                     ApplyTheme();
                     StartThemeFadeAnimation();

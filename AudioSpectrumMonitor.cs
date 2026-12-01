@@ -117,6 +117,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                         (fmt.FormatTag == 0xFFFE && fmt.CbSize >= 22 && *(Guid*)((byte*)formatPtr + 24) == SubtypePcm));
                     int channels = Math.Max(1, (int)fmt.Channels);
                     int sampleRate = Math.Max(8000, (int)fmt.SamplesPerSec);
+                    int expectedAlign = channels * (fmt.BitsPerSample / 8);
+                    bool formatSupported = (isFloat || isPcm16) && channels <= 16 && fmt.BlockAlign == expectedAlign;
 
                     // 40ms buffer in 100ns units (400,000)
                     int initHr = ((delegate* unmanaged[Stdcall]<IntPtr, int, uint, long, long, IntPtr, IntPtr, int>)Slot(client, ClientInitializeSlot))
@@ -160,7 +162,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                             try
                             {
                                 bool silent = (flags & AudclntBufferflagsSilent) != 0 || dataPtr == IntPtr.Zero;
-                                if (!silent && framesRead > 0 && (isFloat || isPcm16))
+                                if (!silent && framesRead > 0 && framesRead <= 65536 && formatSupported)
                                 {
                                     float peak = 0;
                                     if (isFloat)

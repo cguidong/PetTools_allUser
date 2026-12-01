@@ -67,6 +67,7 @@ namespace OffWorkWidget.WinUI
                     button.IsChecked = true;
                     if (reminderPopup == popup) return;
                     reminderPopup = popup;
+                    MarkFormDirty();
                     modeButtons[popup ? 0 : 1].IsChecked = false;
                     UpdatePopupOptionsReveal(popup);
                 };
@@ -261,35 +262,44 @@ namespace OffWorkWidget.WinUI
 
         internal void RefreshMouseClickThrough(bool enabled)
         {
-            current.MouseClickThrough = enabled;
-            if (mouseClickThrough != null) mouseClickThrough.IsOn = enabled;
-            UpdateHoverDragAvailability();
+            RunWithoutDirtyTracking(() =>
+            {
+                current.MouseClickThrough = enabled;
+                if (mouseClickThrough != null) mouseClickThrough.IsOn = enabled;
+                UpdateHoverDragAvailability();
+            });
         }
 
         internal void RefreshStealthClockMode(bool enabled)
         {
-            current.StealthClockMode = enabled;
-            syncingStealthClock = true;
-            try
+            RunWithoutDirtyTracking(() =>
             {
-                if (stealthClock != null) stealthClock.IsOn = enabled;
-            }
-            finally { syncingStealthClock = false; }
-            UpdatePrefSummary();
-            UpdateStealthLinkages();
+                current.StealthClockMode = enabled;
+                syncingStealthClock = true;
+                try
+                {
+                    if (stealthClock != null) stealthClock.IsOn = enabled;
+                }
+                finally { syncingStealthClock = false; }
+                UpdatePrefSummary();
+                UpdateStealthLinkages();
+            });
         }
 
         internal void RefreshIdleTextDim(bool enabled, int? fallbackOpacity = null)
         {
-            current.IdleTextDimEnabled = enabled;
-            idleTextDimEnabled = enabled;
-            if (fallbackOpacity is int pct)
+            RunWithoutDirtyTracking(() =>
             {
-                current.IdleTextOpacity = pct;
-                idleTextOpacity = pct;
-            }
-            syncIdleTextDimFromExternal?.Invoke(enabled, fallbackOpacity);
-            UpdatePrefSummary();
+                current.IdleTextDimEnabled = enabled;
+                idleTextDimEnabled = enabled;
+                if (fallbackOpacity is int pct)
+                {
+                    current.IdleTextOpacity = pct;
+                    idleTextOpacity = pct;
+                }
+                syncIdleTextDimFromExternal?.Invoke(enabled, fallbackOpacity);
+                UpdatePrefSummary();
+            });
         }
 
         void UpdateHoverDragAvailability()

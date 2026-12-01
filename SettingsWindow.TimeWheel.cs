@@ -508,6 +508,7 @@ namespace OffWorkWidget.WinUI
                     else if (isStart) startTime = selected; else endTime = selected;
                     label.Text = FormatTime(selected);
                 }
+                MarkFormDirty();
                 flyout.Hide();
             }
             confirm.Click += (_, __) => CommitSelection();

@@ -102,7 +102,12 @@ namespace OffWorkWidget.WinUI
             return box;
         }
 
-        ToggleSwitch CreateGreenSwitch(bool isOn) => SettingsSwitchStyle.Create(isOn);
+        ToggleSwitch CreateGreenSwitch(bool isOn)
+        {
+            var toggle = SettingsSwitchStyle.Create(isOn);
+            toggle.Toggled += (_, __) => MarkFormDirty();
+            return toggle;
+        }
 
 
         bool savingSettings;
@@ -310,7 +315,7 @@ namespace OffWorkWidget.WinUI
                         return;
                     }
                 }
-                if (!windowClosed) CloseSettings();
+                if (!windowClosed) CloseSettings(forceDestroy: true);
             }
             catch (Exception ex)
             {
@@ -341,6 +346,10 @@ namespace OffWorkWidget.WinUI
             SetWindowPos(hwnd, new IntPtr(-1), 0, 0, 0, 0, 0x0003); // HWND_TOPMOST, no resize or move
             SetForegroundWindow(hwnd);
             UpdateWindowContour();
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            {
+                if (!windowClosed) formDirtyReady = true;
+            });
         }
 
 

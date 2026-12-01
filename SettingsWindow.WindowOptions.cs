@@ -300,19 +300,23 @@ namespace OffWorkWidget.WinUI
                 reminderX = Math.Clamp(pos.X, work.X, work.X + work.Width - Math.Min(size.Width, work.Width));
                 reminderY = Math.Clamp(pos.Y, work.Y, work.Y + work.Height - Math.Min(size.Height, work.Height));
                 reminderPosition = centered ? "center" : "custom";
+                MarkFormDirty();
                 onSaved(); preview.Close();
             };
             preview.Closed += (_, __) =>
             {
                 previewClosed = true;
                 StopPreviewDrag(syncUi: false);
-                renderMonitor?.Dispose(); frameMonitor.Dispose();
+                if (renderMonitor != null) { renderMonitor.WindowMessageReceived -= SuppressFrameBackground; renderMonitor.Dispose(); }
+                frameMonitor.WindowMessageReceived -= SuppressFrameBackground;
+                frameMonitor.Dispose();
                 frosted.SystemBackdrop = null;
                 preview.SystemBackdrop = null;
                 try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(shell).Clip = null; } catch { }
                 var geo = geometry;
                 geometry = null;
                 try { geo?.Dispose(); } catch { }
+                try { preview.Content = null; } catch { }
                 if (positionPreview == preview) positionPreview = null;
             };
             preview.Activate(); UpdateContour(); RefreshPreview();
@@ -364,6 +368,7 @@ namespace OffWorkWidget.WinUI
             {
                 int seconds = hoverDragSeconds.SelectedIndex + 1;
                 if (seconds >= 1) hoverDragHint.Text = $"悬停 {seconds} 秒后可拖动";
+                MarkFormDirty();
             };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(hoverDragSeconds, "鼠标穿透悬停拖动时长");
             ToolTipService.SetToolTip(hoverDragSeconds, "穿透时悬停此时长可拖动");
@@ -518,6 +523,7 @@ namespace OffWorkWidget.WinUI
                 {
                     e.Handled = true;
                     stealthHotkeyValue = "";
+                    MarkFormDirty();
                     stealthHotkeyConflict = false;
                     recordingStealthHotkey = false;
                     UpdateHotkeyButtonVisual();
@@ -554,7 +560,7 @@ namespace OffWorkWidget.WinUI
                     mods.Add(mainKey);
                     string candidate = string.Join("+", mods);
                     stealthHotkeyConflict = !IsHotkeyAvailable(candidate);
-                    if (!stealthHotkeyConflict) stealthHotkeyValue = candidate;
+                    if (!stealthHotkeyConflict) { stealthHotkeyValue = candidate; MarkFormDirty(); }
                     recordingStealthHotkey = false;
                     UpdateHotkeyButtonVisual();
                 }
@@ -767,9 +773,12 @@ namespace OffWorkWidget.WinUI
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (windowClosed || startup == null) return;
-                    startupInitiallyEnabled = enabled;
-                    startup.IsOn = enabled;
-                    startup.IsEnabled = true;
+                    RunWithoutDirtyTracking(() =>
+                    {
+                        startupInitiallyEnabled = enabled;
+                        startup.IsOn = enabled;
+                        startup.IsEnabled = true;
+                    });
                 });
             }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException)

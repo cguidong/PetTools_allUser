@@ -148,8 +148,7 @@ namespace OffWorkWidget
                     wish.Id = Guid.NewGuid().ToString("N");
                     wishIds.Add(wish.Id);
                 }
-                wish.Name = (wish.Name ?? "").Trim();
-                if (wish.Name.Length > 8) wish.Name = wish.Name.Substring(0, 8);
+                wish.Name = TruncateSafe(wish.Name, 8);
             }
             var first = s.Wishes.Count > 0 ? s.Wishes[0] : null;
             if (first != null)
@@ -159,6 +158,39 @@ namespace OffWorkWidget
                 s.WishSaved = first.Saved;
             }
         }
+        /// <summary>
+        /// Trims control characters, strips lone UTF-16 surrogates, and truncates to at most
+        /// <paramref name="maxChars"/> UTF-16 code units without ever splitting a surrogate pair (e.g. Emoji).
+        /// Prevents XmlSerializer ArgumentException and broken glyph rendering.
+        /// </summary>
+        public static string TruncateSafe(string? value, int maxChars)
+        {
+            if (string.IsNullOrWhiteSpace(value) || maxChars <= 0) return "";
+            string cleaned = value.Replace("\r", "").Replace("\n", "").Replace("\t", " ").Trim();
+            if (cleaned.Length == 0) return "";
+            var sb = new System.Text.StringBuilder(Math.Min(cleaned.Length, maxChars));
+            for (int i = 0; i < cleaned.Length; i++)
+            {
+                char c = cleaned[i];
+                if (char.IsHighSurrogate(c))
+                {
+                    if (i + 1 < cleaned.Length && char.IsLowSurrogate(cleaned[i + 1]))
+                    {
+                        if (sb.Length + 2 > maxChars) break;
+                        sb.Append(c);
+                        sb.Append(cleaned[i + 1]);
+                        i++;
+                    }
+                    // Skip lone high surrogate
+                    continue;
+                }
+                if (char.IsLowSurrogate(c) || char.IsControl(c)) continue;
+                if (sb.Length + 1 > maxChars) break;
+                sb.Append(c);
+            }
+            return sb.ToString().Trim();
+        }
+
         public static TimeSpan Time(string value)
         {
             TimeSpan t;

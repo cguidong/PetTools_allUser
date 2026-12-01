@@ -118,6 +118,7 @@ namespace OffWorkWidget.WinUI
             var compactSeg = MakeAppearanceSegment("紧凑", "宽幅", compactCardWithoutPetValue, isCompact =>
             {
                 compactCardWithoutPetValue = isCompact;
+                MarkFormDirty();
                 if (petId == "none") bridge.PreviewCompactCardWithoutPet(isCompact);
             });
             Grid.SetColumn(compactSeg, 1); compactRow.Children.Add(compactSeg);
@@ -216,6 +217,7 @@ namespace OffWorkWidget.WinUI
             var statsSeg = MakeAppearanceSegment("薄雾", "透明", showStatsCardValue, showGlass =>
             {
                 showStatsCardValue = showGlass;
+                MarkFormDirty();
                 bridge.PreviewShowStatsCard(showGlass);
             });
             Grid.SetColumn(statsSeg, 1); statsCardRow.Children.Add(statsSeg);

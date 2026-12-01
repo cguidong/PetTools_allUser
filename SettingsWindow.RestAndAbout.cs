@@ -723,6 +723,7 @@ namespace OffWorkWidget.WinUI
             {
                 PopSpringElement(clicked);
                 doubleRestWeekStart = OffWorkWidget.Logic.WeekStart(DateTime.Today).AddDays(isDouble ? 0 : 7);
+                MarkFormDirty();
                 SyncWeekPhaseVisual(isDouble);
                 if (alternatingWeekends) SetWeek(AlternatingWeekMask(), true);
             }
@@ -791,6 +792,7 @@ namespace OffWorkWidget.WinUI
                         if (count == 2) doubleRestDays = mask;
                         SwitchScheduleMode(customRestPreset ? "custom" : count == 2 ? "double" : count == 1 ? "single" : "custom");
                         alternatingWeekends = false; UpdateRestPresets();
+                        MarkFormDirty();
                     }
                 }
                 cb.Checked += (_, __) => ChangeDay();
@@ -1086,6 +1088,7 @@ namespace OffWorkWidget.WinUI
                     adjustments.Add(new OffWorkWidget.DateAdjustment { Date = key, IsWorkday = adjustIsWorkday });
                     if (d == DateTime.MaxValue.Date) break;
                 }
+                MarkFormDirty();
                 RenderAdjustments();
             };
             Grid.SetRow(add, 1); Grid.SetColumn(add, 1); adjustGrid.Children.Add(add);

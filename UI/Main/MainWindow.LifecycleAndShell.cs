@@ -133,7 +133,7 @@ public sealed partial class MainWindow
             BorderThickness = new Thickness(1),
             IsHitTestVisible = false,
             Opacity = 0,
-            OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(260) },
+            OpacityTransition = uiSettings.AnimationsEnabled ? new ScalarTransition { Duration = TimeSpan.FromMilliseconds(260) } : null,
             Child = pillStack
         };
         surface.Children.Add(pill);
@@ -217,11 +217,31 @@ public sealed partial class MainWindow
 
     void OnSessionChanged(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
+        if (args.Message.MessageId == 0x001E /* WM_TIMECHANGE */)
+        {
+            TimeZoneInfo.ClearCachedData();
+            DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Refresh(); });
+            return;
+        }
         if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ || args.Message.MessageId == 0x02E0 /* WM_DPICHANGED */)
         {
-            if (args.Message.MessageId == 0x007E) ScreenCaptureExperiment.Release();
+            bool displayChanged = args.Message.MessageId == 0x007E;
+            if (displayChanged)
+            {
+                CompositorWindowCapture.ReleaseAll();
+                ScreenCaptureExperiment.Release();
+            }
             desktopSource.NotifyDpiChanged();
-            if (args.Message.MessageId == 0x007E) DispatcherQueue.TryEnqueue(EnsureWidgetOnScreen);
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (disposed || exiting) return;
+                if (!isDragging && !layoutTransitionActive && !petTransitionActive && !stealthTransitionActive)
+                {
+                    ApplyWidgetSize();
+                    UpdateRenderViewport();
+                }
+                if (displayChanged) EnsureWidgetOnScreen();
+            });
             return;
         }
         if (args.Message.MessageId == 0x0218 /* WM_POWERBROADCAST */)
@@ -231,17 +251,26 @@ public sealed partial class MainWindow
             {
                 CompositorWindowCapture.ReleaseAll();
                 ScreenCaptureExperiment.Release();
-                DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) desktopSource.Pause(); });
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (disposed || exiting) return;
+                    koi3DHungryWindow?.Suspend();
+                    SyncMusicMonitorSleepState(true);
+                    desktopSource.Pause();
+                });
             }
             else if (powerEvent is 7 /* PBT_APMRESUMESUSPEND */ or 18 /* PBT_APMRESUMEAUTOMATIC */)
             {
                 CompositorWindowCapture.ReleaseAll();
                 ScreenCaptureExperiment.Release();
+                TimeZoneInfo.ClearCachedData();
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (disposed || exiting) return;
                     desktopSource.NotifyDpiChanged();
+                    EnsureWidgetOnScreen();
                     UpdateWindowSleepState(force: true);
+                    if (!windowSleepPaused && !minimalIdleActive) SyncMusicMonitorSleepState(false);
                     if (!windowSleepPaused && !koi3DPausedGlass && IsWindowVisible(hwnd)) desktopSource.Resume();
                     Refresh();
                 });
@@ -255,7 +284,12 @@ public sealed partial class MainWindow
         {
             CompositorWindowCapture.ReleaseAll();
             ScreenCaptureExperiment.Release();
-            DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) desktopSource.NotifyDpiChanged(); });
+            DispatcherQueue.TryEnqueue(() =>
+            {
+                if (disposed || exiting) return;
+                desktopSource.NotifyDpiChanged();
+                if (change is 1 or 3) EnsureWidgetOnScreen();
+            });
         }
         else if (change is 7 or 8)
         {
@@ -295,6 +329,11 @@ public sealed partial class MainWindow
         settingsBuildFailed = false;
         var bridge = EnsureSettingsBridge();
         settingsWindow = new SettingsWindow(settings, privacy, bridge);
+        settingsWindow.HiddenForReuse += () =>
+        {
+            settingsOpenRequested = false;
+            settingsShown = false;
+        };
         settingsWindow.Closed += (s, e) =>
         {
             settingsBuildTimer?.Stop();
@@ -372,9 +411,7 @@ public sealed partial class MainWindow
         if (!settingsShown)
         {
             settingsShown = true;
-            settingsWindow.RefreshMouseClickThrough(settings.MouseClickThrough);
-            settingsWindow.RefreshStealthClockMode(settings.StealthClockMode);
-            settingsWindow.RefreshIdleTextDim(settings.IdleTextDimEnabled);
+            settingsWindow.PrepareForReopen(settings.MouseClickThrough, settings.StealthClockMode, settings.IdleTextDimEnabled);
         }
         settingsWindow.BringToFront();
         settingsWindow.ReportNonFatalFailure(protectedFeatureMessage);

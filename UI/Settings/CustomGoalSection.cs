@@ -147,7 +147,7 @@ internal sealed class CustomGoalSection : ISettingsSection
 
     internal void EmitPreview()
     {
-        string n = (nameBox?.Text ?? "").Trim();
+        string n = Logic.TruncateSafe(nameBox?.Text, 14);
         string d = datePicker?.Date.HasValue == true
             ? datePicker.Date.Value.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
             : "";
@@ -163,7 +163,7 @@ internal sealed class CustomGoalSection : ISettingsSection
             ? gd.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture)
             : "";
         draft.CustomGoalEnabled = Enabled;
-        draft.CustomGoalName = (nameBox?.Text ?? "").Trim();
+        draft.CustomGoalName = Logic.TruncateSafe(nameBox?.Text, 14);
         draft.CustomGoalDate = pickedDate;
         draft.CustomGoalStartDate = Enabled
             ? (string.Equals(initial.CustomGoalDate, pickedDate, StringComparison.Ordinal) && !string.IsNullOrWhiteSpace(initial.CustomGoalStartDate)

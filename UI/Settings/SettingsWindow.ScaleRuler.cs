@@ -124,6 +124,7 @@ namespace OffWorkWidget.WinUI
             {
                 if (settingScaleFromPointer) return;
                 scaleDragValue = null;
+                MarkFormDirty();
                 UpdateScaleRuler();
                 bridge.PreviewScale(scale.Value);
             };
@@ -227,6 +228,7 @@ namespace OffWorkWidget.WinUI
                     scale.Minimum, scale.Maximum);
             }
             finally { settingScaleFromPointer = false; }
+            MarkFormDirty();
             UpdateScaleRuler();
             bridge.PreviewScale(value);
         }

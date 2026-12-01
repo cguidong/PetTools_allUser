@@ -32,6 +32,12 @@ public sealed partial class MainWindow
         bool nextStealth = !EffectiveStealthMode;
         previewStealthMode = null;
         settings.StealthClockMode = nextStealth;
+        if (EffectiveStealthMode)
+        {
+            koi3DRenderer?.CancelBreachApproach();
+            koi3DRenderer?.SetHungryFishAway(false);
+            koi3DHungryWindow?.Suspend();
+        }
         RunStealthTransition(prevW);
         if (settingsBuild == null) settingsWindow?.RefreshStealthClockMode(settings.StealthClockMode);
         Save(false);
@@ -264,6 +270,7 @@ public sealed partial class MainWindow
             lock (saveLock)
             {
                 if (revision < System.Threading.Volatile.Read(ref saveRevision)) return;
+                Directory.CreateDirectory(folder);
                 string path = Path.Combine(folder, "settings.xml");
                 string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
                 try
@@ -318,7 +325,7 @@ public sealed partial class MainWindow
         {
             // Closing Settings flushes its debounced parameter writes. Drain
             // those and activity coins asynchronously before teardown starts.
-            settingsWindow?.Close();
+            settingsWindow?.ForceClose();
             await FlushActivityCoinsForExitAsync();
             await privacy.DrainWritesAsync();
         }
@@ -346,7 +353,7 @@ public sealed partial class MainWindow
         { Debug.WriteLine("退出时未能保存设置；继续释放应用资源。"); }
         finally
         {
-            try { settingsWindow?.Close(); }
+            try { settingsWindow?.ForceClose(); }
             finally
             {
                 try { DisposeResources(); }

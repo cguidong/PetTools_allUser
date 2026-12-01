@@ -268,6 +268,7 @@ namespace OffWorkWidget.WinUI
                 }
                 if (emitPreview)
                 {
+                    MarkFormDirty();
                     bridge.PreviewMinimalIdle(idleTextDimEnabled && idleMinimalMode);
                     bridge.PreviewIdleTextOpacity(!idleTextDimEnabled ? 100 : (hideAllText ? -1 : idleTextOpacity));
                 }

@@ -105,7 +105,7 @@ public sealed partial class MainWindow
             }
         }
         long now = elapsed.ElapsedMilliseconds;
-        long flushInterval = settingsWindow != null ? 1_500 : 30_000;
+        long flushInterval = settingsShown ? 1_500 : 30_000;
         if (nextActivityFlush > now + flushInterval)
             nextActivityFlush = now + flushInterval;
         if (now < nextActivityFlush) return;
