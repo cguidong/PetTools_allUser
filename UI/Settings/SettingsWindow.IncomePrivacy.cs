@@ -94,8 +94,17 @@ namespace OffWorkWidget.WinUI
                 LockSalaryEditor(clearDraft: false);
                 if (salary.FocusState != FocusState.Unfocused)
                 {
-                    salary.IsEnabled = false;
-                    salary.IsEnabled = true;
+                    // Defer focus clearing out of PointerPressed so we never synchronously
+                    // mutate IsEnabled/Focus inside WinUI's pointer routing pass.
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (windowClosed || salaryAuthorized || privacyPromptOpen) return;
+                        if (salary.FocusState != FocusState.Unfocused && salary.XamlRoot != null)
+                        {
+                            salary.IsEnabled = false;
+                            salary.IsEnabled = true;
+                        }
+                    });
                 }
             };
             root.AddHandler(UIElement.PointerPressedEvent, onRootPointerPressedForSalary, true);

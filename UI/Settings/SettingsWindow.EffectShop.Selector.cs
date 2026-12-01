@@ -102,9 +102,11 @@ namespace OffWorkWidget.WinUI
             var overlay = new Canvas { Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent) };
             overlay.Children.Add(surface);
             Canvas.SetZIndex(overlay, 100);
+            bool positioningOverlay = false;
             void PositionOverlay()
             {
-                if (windowClosed || selector.XamlRoot == null || windowContent.XamlRoot == null) return;
+                if (windowClosed || positioningOverlay || selector.XamlRoot == null || windowContent.XamlRoot == null) return;
+                positioningOverlay = true;
                 try
                 {
                     var at = selector.TransformToVisual(windowContent).TransformPoint(new Windows.Foundation.Point());
@@ -122,12 +124,15 @@ namespace OffWorkWidget.WinUI
                 }
                 catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
                 { }
+                finally { positioningOverlay = false; }
             }
 
             var rowButtons = new List<Button>(effects.Length);
             var iconTransforms = new List<ScaleTransform>(effects.Length);
             var rowLockBadges = new List<(int EffectId, FrameworkElement Badge)>(effects.Length * 3);
             bool ready = false, springing = false;
+            int overlaySessionId = 0;
+            bool overlayLayoutHooked = false;
             double position = selectedIndex, goal = selectedIndex, velocity = 0;
             long lastTick = 0;
             int wheelDelta = 0, previousFirst = 0, previousLast = -1;
@@ -198,7 +203,7 @@ namespace OffWorkWidget.WinUI
                 SelectIndex(Wrap((int)Math.Round(offset, MidpointRounding.AwayFromZero)));
             }
 
-            void StopMotion()
+            void StopMotion(bool commit = true)
             {
                 if (springing)
                 {
@@ -206,7 +211,8 @@ namespace OffWorkWidget.WinUI
                     CompositionTarget.Rendering -= MoveWheel;
                 }
                 velocity = 0;
-                ScheduleCommit(immediate: true);
+                if (commit && !windowClosed) ScheduleCommit(immediate: true);
+                else commitTimer.Stop();
             }
 
             void RecenterShop()
@@ -351,14 +357,46 @@ namespace OffWorkWidget.WinUI
                 }
             };
 
+            void OnOverlayLayoutUpdated(object? s, object e)
+            {
+                if (ready && !windowClosed) PositionOverlay();
+            }
+            void DetachOverlayLayout()
+            {
+                if (!overlayLayoutHooked) return;
+                overlayLayoutHooked = false;
+                overlay.LayoutUpdated -= OnOverlayLayoutUpdated;
+            }
             void CloseOverlay()
             {
+                if (!ready && overlay.Visibility == Visibility.Collapsed) return;
+                int closingSession = ++overlaySessionId;
                 ready = false;
+                DetachOverlayLayout();
+                surfaceOpenStory?.Stop();
+                surfaceOpenStory = null;
                 animateSelectorChevron(false, true);
                 wheelDelta = 0;
-                StopMotion();
-                windowContent.Children.Remove(overlay);
-                if (!windowClosed) selector.Focus(FocusState.Programmatic);
+                StopMotion(commit: !windowClosed);
+                overlay.IsHitTestVisible = false;
+                overlay.Visibility = Visibility.Collapsed;
+                // Defer visual-tree removal & programmatic focus outside PointerPressed / Click
+                // so WinUI never unwinds input or focus over a synchronously detached OriginalSource.
+                if (windowClosed)
+                {
+                    windowContent.Children.Remove(overlay);
+                    return;
+                }
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (overlaySessionId != closingSession) return;
+                    windowContent.Children.Remove(overlay);
+                    if (!windowClosed && selector.XamlRoot != null)
+                    {
+                        try { selector.Focus(FocusState.Programmatic); }
+                        catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
+                    }
+                });
             }
             overlay.PointerPressed += (_, args) =>
             {
@@ -366,7 +404,8 @@ namespace OffWorkWidget.WinUI
             };
             selector.Click += (_, __) =>
             {
-                if (windowContent.Children.Contains(overlay)) return;
+                if (windowClosed || ready) return;
+                int openSession = ++overlaySessionId;
                 animateSelectorChevron(true, true);
                 bool dark = root.ActualTheme == ElementTheme.Dark;
                 surface.Background = new SolidColorBrush(WheelSurfaceColor(dark));
@@ -375,9 +414,16 @@ namespace OffWorkWidget.WinUI
                 surface.RequestedTheme = root.ActualTheme;
                 foreach (var entry in rowLockBadges)
                     entry.Badge.Visibility = privacy.EffectUnlocked(entry.EffectId) ? Visibility.Collapsed : Visibility.Visible;
-                windowContent.Children.Add(overlay);
+                overlay.Visibility = Visibility.Visible;
+                overlay.IsHitTestVisible = true;
+                if (!windowContent.Children.Contains(overlay))
+                    windowContent.Children.Add(overlay);
                 PositionOverlay();
-                overlay.UpdateLayout();
+                if (!overlayLayoutHooked)
+                {
+                    overlayLayoutHooked = true;
+                    overlay.LayoutUpdated += OnOverlayLayoutUpdated;
+                }
                 position = goal = count + selectedIndex;
                 UpdateWheel(position);
                 ready = true;
@@ -404,10 +450,23 @@ namespace OffWorkWidget.WinUI
                     surface.Opacity = 1;
                     surfaceScale.ScaleX = surfaceScale.ScaleY = 1;
                 }
-                viewer.Focus(FocusState.Programmatic);
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (windowClosed || !ready || overlaySessionId != openSession || viewer.XamlRoot == null) return;
+                    PositionOverlay();
+                    try { viewer.Focus(FocusState.Programmatic); }
+                    catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
+                });
             };
-            overlay.LayoutUpdated += (_, __) => { if (ready && !windowClosed) PositionOverlay(); };
-            Closed += (_, __) => { ready = false; StopMotion(); };
+            Closed += (_, __) =>
+            {
+                ready = false;
+                overlaySessionId++;
+                DetachOverlayLayout();
+                surfaceOpenStory?.Stop();
+                surfaceOpenStory = null;
+                StopMotion(commit: false);
+            };
             return selector;
         }
 

@@ -293,13 +293,20 @@ public sealed partial class MainWindow
                 }
             }
         }
-        var translateDuration = TimeSpan.FromMilliseconds(uiSettings.AnimationsEnabled ? (minimal ? 460 : 240) : 0);
-        var fadeDuration = TimeSpan.FromMilliseconds(uiSettings.AnimationsEnabled ? (minimal ? 360 : 240) : 0);
+        bool animEnabled = uiSettings.AnimationsEnabled;
+        var translateDuration = TimeSpan.FromMilliseconds(minimal ? 460 : 240);
+        var fadeDuration = TimeSpan.FromMilliseconds(minimal ? 360 : 240);
         void Fade(UIElement? element)
         {
             if (element == null) return;
-            if (element.OpacityTransition == null || element.OpacityTransition.Duration != fadeDuration)
+            if (!animEnabled)
+            {
+                if (element.OpacityTransition != null) element.OpacityTransition = null;
+            }
+            else if (element.OpacityTransition == null || element.OpacityTransition.Duration != fadeDuration)
+            {
                 element.OpacityTransition = new ScalarTransition { Duration = fadeDuration };
+            }
             element.Opacity = minimal ? 0 : 1;
         }
         Fade(idlePetHost);
@@ -324,8 +331,14 @@ public sealed partial class MainWindow
             if (node == card)
                 target = new System.Numerics.Vector3((float)(card.ActualWidth / 2) - x, (float)(card.ActualHeight / 2) - y, 0);
         }
-        if (textLayer.TranslationTransition == null || textLayer.TranslationTransition.Duration != translateDuration)
+        if (!animEnabled)
+        {
+            if (textLayer.TranslationTransition != null) textLayer.TranslationTransition = null;
+        }
+        else if (textLayer.TranslationTransition == null || textLayer.TranslationTransition.Duration != translateDuration)
+        {
             textLayer.TranslationTransition = new Vector3Transition { Duration = translateDuration };
+        }
         if (System.Numerics.Vector3.DistanceSquared(textLayer.Translation, target) > 0.001f)
             textLayer.Translation = target;
     }

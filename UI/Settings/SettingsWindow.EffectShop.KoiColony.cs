@@ -25,11 +25,13 @@ namespace OffWorkWidget.WinUI
             SolidColorBrush trackInactive,
             ContentControl parameterInteraction,
             ref int rowCount,
-            Action<string> SetNotice)
+            Action<string> SetNotice,
+            List<Action> cleanupActions)
         {
             (Border Host, Action<bool, bool> SetShown) CreateKoiRowReveal(FrameworkElement inner, bool initialShow)
             {
                 bool shown = initialShow;
+                bool disposedReveal = false;
                 var host = new Border
                 {
                     Child = inner,
@@ -45,6 +47,7 @@ namespace OffWorkWidget.WinUI
                 {
                     if (anim) { CompositionTarget.Rendering -= Step; anim = false; }
                     clock.Stop();
+                    if (disposedReveal || windowClosed) return;
                     host.Clip = null;
                     host.Height = double.NaN;
                     host.Opacity = shown ? 1 : 0;
@@ -54,6 +57,7 @@ namespace OffWorkWidget.WinUI
                 }
                 void Step(object? s, object e)
                 {
+                    if (disposedReveal || windowClosed) { Finish(); return; }
                     double t = Math.Clamp(clock.Elapsed.TotalMilliseconds / 220.0, 0, 1);
                     double eased = 1 - Math.Pow(1 - t, 3);
                     curH = fromH + (targetH - fromH) * eased;
@@ -65,6 +69,7 @@ namespace OffWorkWidget.WinUI
                 }
                 void SetShown(bool show, bool animate)
                 {
+                    if (disposedReveal || windowClosed) return;
                     if (shown == show && !anim) return;
                     shown = show;
                     fromH = anim ? curH : (host.Visibility == Visibility.Collapsed ? 0 : host.ActualHeight);
@@ -85,7 +90,12 @@ namespace OffWorkWidget.WinUI
                     if (!anim) { anim = true; CompositionTarget.Rendering += Step; }
                     Step(null, null!);
                 }
-                Closed += (_, __) => { if (anim) { CompositionTarget.Rendering -= Step; anim = false; } clock.Stop(); };
+                cleanupActions.Add(() =>
+                {
+                    disposedReveal = true;
+                    if (anim) { CompositionTarget.Rendering -= Step; anim = false; }
+                    clock.Stop();
+                });
                 return (host, SetShown);
             }
             if (rowCount++ > 0)
@@ -702,7 +712,7 @@ namespace OffWorkWidget.WinUI
                     header.Children.Add(meta);
                     rootBox.Children.Add(header);
 
-                    var viewRow = new Grid { ColumnSpacing = 6, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) } };
+                    var viewRow = new Grid { ColumnSpacing = 6 };
                     viewRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     viewRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     var renameBtn = new Button
@@ -743,7 +753,7 @@ namespace OffWorkWidget.WinUI
                     Grid.SetColumn(clearBtn, 1); viewRow.Children.Add(clearBtn);
                     Grid.SetColumn(viewReleaseBtn, 2); viewRow.Children.Add(viewReleaseBtn);
 
-                    var editRow = new Grid { ColumnSpacing = 5, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) } };
+                    var editRow = new Grid { ColumnSpacing = 5 };
                     editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -1034,7 +1044,7 @@ namespace OffWorkWidget.WinUI
                     cardStack.Children.Add(row);
 
                     bool canUserRelease = fishList.Length > OffWorkWidget.PrivacyStore.Koi3DBreedingMinFish;
-                    var renameBar = new Grid { ColumnSpacing = 5, Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed, Opacity = 0, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(160) } };
+                    var renameBar = new Grid { ColumnSpacing = 5, Margin = new Thickness(0, 6, 0, 0), Visibility = Visibility.Collapsed, Opacity = 0 };
                     renameBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                     renameBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     renameBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });

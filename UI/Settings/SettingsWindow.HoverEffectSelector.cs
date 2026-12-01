@@ -345,11 +345,22 @@ namespace OffWorkWidget.WinUI
 
             void ShowEffectMenu()
             {
+                if (windowClosed || selector.XamlRoot == null) return;
                 // Always open beside the selector; the footer-aware fallback made
                 // the wheel cover the rows at 2K/high-DPI layouts.
                 effectMenu.Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Left;
                 effectMenu.ShowAt(selector);
             }
+            Closed += (_, __) =>
+            {
+                wheelOpen = false;
+                if (wheelSpringing)
+                {
+                    wheelSpringing = false;
+                    CompositionTarget.Rendering -= AnimateWheelSpring;
+                }
+                try { if (effectMenu.IsOpen) effectMenu.Hide(); } catch { }
+            };
             selector.Click += (_, __) => { if (effectMenu.IsOpen) effectMenu.Hide(); else ShowEffectMenu(); };
             ApplyEffect(hoverEffect);
 

@@ -179,6 +179,8 @@ public sealed partial class MainWindow
 
     void UpdateCoinJarFill()
     {
+        if (disposed || exiting) return;
+        if (!DispatcherQueue.HasThreadAccess) { DispatcherQueue.TryEnqueue(UpdateCoinJarFill); return; }
         var layer = coinJarFillLayer;
         if (layer == null) return;
         int balance;

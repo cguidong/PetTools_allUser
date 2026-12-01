@@ -92,20 +92,53 @@ public sealed partial class MainWindow
         ambientParticlesActive = 0;
     }
 
-    void SetShopEffectPreview(int? effect)
+    DispatcherQueueTimer? shopEffectPreviewTimer;
+    long lastShopEffectPreviewAppliedMs = -1000;
+    const long ShopEffectPreviewCoalesceMs = 80;
+
+    void ApplyShopEffectPreviewCore()
     {
-        if (shopEffectPreview == effect || disposed || exiting) return;
-        shopEffectPreview = effect;
+        if (disposed || exiting) return;
+        lastShopEffectPreviewAppliedMs = elapsed.ElapsedMilliseconds;
         UpdateActivityRegistration();
         nextAmbientEffectAt = elapsed.ElapsedMilliseconds;
-        // Apply immediately on the current dispatcher turn instead of waiting 0-100ms for the polling timer.
         ShowAmbientShopEffect();
         UpdateTextTransition();
         UpdateStatsTransition();
     }
 
+    void SetShopEffectPreview(int? effect)
+    {
+        if (shopEffectPreview == effect || disposed || exiting) return;
+        shopEffectPreview = effect;
+        // Leaving preview (unlocking / closing settings) applies immediately.
+        if (!effect.HasValue || elapsed.ElapsedMilliseconds - lastShopEffectPreviewAppliedMs >= ShopEffectPreviewCoalesceMs)
+        {
+            shopEffectPreviewTimer?.Stop();
+            ApplyShopEffectPreviewCore();
+            return;
+        }
+        // Coalesce rapid wheel scroll bursts so intermediate heavy renderers
+        // (#13 Magma, #23 3D Koi, #24 WASAPI Music, #25/#26 3D Planets) never churn back-to-back.
+        if (shopEffectPreviewTimer == null)
+        {
+            shopEffectPreviewTimer = DispatcherQueue.CreateTimer();
+            shopEffectPreviewTimer.Interval = TimeSpan.FromMilliseconds(ShopEffectPreviewCoalesceMs);
+            shopEffectPreviewTimer.IsRepeating = false;
+            shopEffectPreviewTimer.Tick += (_, __) =>
+            {
+                shopEffectPreviewTimer.Stop();
+                ApplyShopEffectPreviewCore();
+            };
+        }
+        shopEffectPreviewTimer.Stop();
+        shopEffectPreviewTimer.Start();
+    }
+
     void QueueAmbientPreview()
     {
+        if (disposed || exiting) return;
+        if (!DispatcherQueue.HasThreadAccess) { DispatcherQueue.TryEnqueue(QueueAmbientPreview); return; }
         UpdateActivityRegistration();
         if (!ambientPreviewPending) nextAmbientEffectAt = elapsed.ElapsedMilliseconds + 150;
         ambientPreviewPending = true;

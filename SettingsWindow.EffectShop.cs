@@ -102,7 +102,8 @@ namespace OffWorkWidget.WinUI
             }
             void MoveParameters(object? sender, object args)
             {
-                double dt = revealClock.Elapsed.TotalSeconds;
+                if (windowClosed) { FinishParameterMotion(); return; }
+                double dt = Math.Clamp(revealClock.Elapsed.TotalSeconds, 0.001, 0.05);
                 revealClock.Restart();
                 double target = showParameters == true ? fullHeight : 0;
                 // Exact critically damped spring step, including velocity when the target reverses.
@@ -178,11 +179,22 @@ namespace OffWorkWidget.WinUI
                 paramSaveTimer.Stop();
                 paramSaveTimer.Start();
             }
-            Closed += (_, __) => FlushPendingEffectParameters();
+            var parameterCleanupActions = new List<Action>();
+            void CleanupCurrentParameters()
+            {
+                if (parameterCleanupActions.Count == 0) return;
+                foreach (var cleanup in parameterCleanupActions)
+                {
+                    try { cleanup(); } catch { }
+                }
+                parameterCleanupActions.Clear();
+            }
+            Closed += (_, __) => { FlushPendingEffectParameters(); CleanupCurrentParameters(); };
             void RefreshParameters(int effect)
             {
                 if (effect == displayedEffect) return;
                 FlushPendingEffectParameters();
+                CleanupCurrentParameters();
                 displayedEffect = effect;
                 if (parameterTitleBlock != null)
                 {
@@ -388,7 +400,7 @@ namespace OffWorkWidget.WinUI
                 if (descriptor.HasSpeedSlider)
                     AddSlider("速度", .3, 2.2, .1, value.Speed, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Speed = n });
                 if (effect == OffWorkWidget.EffectCatalog.Koi3DId)
-                    BuildKoi3DColonyParameters(paramStack, trackInactive, parameterInteraction, ref rowCount, SetNotice);
+                    BuildKoi3DColonyParameters(paramStack, trackInactive, parameterInteraction, ref rowCount, SetNotice, parameterCleanupActions);
                 if (descriptor.HasSizeSlider)
                     AddSlider("大小", .5, 1.8, .1, value.Size, v => v.ToString("0.0", CultureInfo.InvariantCulture) + "×", (p, n) => p with { Size = n });
                 if (effect == 23)
@@ -566,6 +578,7 @@ namespace OffWorkWidget.WinUI
             }
             void AnimateUnlockReveal(object? s, object e)
             {
+                if (windowClosed) { FinishUnlockReveal(); return; }
                 double t = Math.Clamp(unlockClock.Elapsed.TotalMilliseconds / 220.0, 0, 1);
                 double eased = 1 - Math.Pow(1 - t, 3);
                 unlockCurH = unlockFromH + (unlockTargetH - unlockFromH) * eased;
@@ -601,9 +614,11 @@ namespace OffWorkWidget.WinUI
                 AnimateUnlockReveal(null, null!);
             }
 
+            int selectionRevision = 0;
             var chooser = BuildShopEffectSelector(effects, selectedIndex, async index =>
             {
                 if (windowClosed) return;
+                int rev = ++selectionRevision;
                 selectedIndex = index;
                 int effect = effects[index].Id;
                 try
@@ -613,13 +628,13 @@ namespace OffWorkWidget.WinUI
                         try
                         {
                             if (privacy.SelectedEffect != effect) await privacy.WriteAsync(writer => writer.SelectEffect(effect));
-                            if (windowClosed || selectedIndex != index) return;
+                            if (windowClosed || rev != selectionRevision || selectedIndex != index) return;
                             bridge.PreviewShopEffect(null);
                             SetNotice("");
                         }
                         catch (Exception _shopEx) when (FeatureFaultBoundary.IsRecoverable(_shopEx))
                         {
-                            if (windowClosed || selectedIndex != index) return;
+                            if (windowClosed || rev != selectionRevision || selectedIndex != index) return;
                             bridge.PreviewShopEffect(effect == privacy.SelectedEffect ? null : effect);
                             SetNotice("保存失败，请稍后重试。");
                         }
@@ -629,11 +644,11 @@ namespace OffWorkWidget.WinUI
                         bridge.PreviewShopEffect(effect);
                         SetNotice("");
                     }
-                    if (!windowClosed) RefreshEffects();
+                    if (!windowClosed && rev == selectionRevision) RefreshEffects();
                 }
                 catch (Exception _shopEx) when (FeatureFaultBoundary.IsRecoverable(_shopEx))
                 {
-                    if (!windowClosed) SetNotice("切换特效失败，请稍后重试。");
+                    if (!windowClosed && rev == selectionRevision) SetNotice("切换特效失败，请稍后重试。");
                 }
             });
 
@@ -784,7 +799,9 @@ namespace OffWorkWidget.WinUI
             {
                 if (windowClosed || shopActionPending) return;
                 shopActionPending = true;
-                var effect = effects[selectedIndex];
+                int targetIndex = selectedIndex;
+                int rev = ++selectionRevision;
+                var effect = effects[targetIndex];
                 try
                 {
                     if (!privacy.EffectUnlocked(effect.Id))
@@ -797,14 +814,16 @@ namespace OffWorkWidget.WinUI
                         }, OffWorkWidget.PrivacyStore.Changes.Balance | OffWorkWidget.PrivacyStore.Changes.Unlocks | OffWorkWidget.PrivacyStore.Changes.Parameters);
                         if (windowClosed) return;
                         if (!unlocked) { SetNotice("金币不足，继续收集金币吧。"); return; }
-                        bridge.PreviewShopEffect(null);
+                        if (rev == selectionRevision && selectedIndex == targetIndex)
+                            bridge.PreviewShopEffect(null);
                         SetNotice(effect.Name + "已解锁并使用。");
                     }
                     else
                     {
                         await privacy.WriteAsync(writer => writer.SelectEffect(effect.Id));
                         if (windowClosed) return;
-                        bridge.PreviewShopEffect(null);
+                        if (rev == selectionRevision && selectedIndex == targetIndex)
+                            bridge.PreviewShopEffect(null);
                         SetNotice("");
                     }
                     RefreshEffects();

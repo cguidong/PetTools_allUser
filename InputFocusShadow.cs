@@ -89,8 +89,17 @@ internal static class InputFocusShadow
             if (!IsTextInputOrDescendant(focused)) return;
             if (IsTextInputOrDescendant(args.OriginalSource as DependencyObject)) return;
 
-            sink.IsTabStop = true;
-            sink.Focus(FocusState.Programmatic);
+            // Defer focus shift out of PointerPressed so WinUI never re-enters focus/layout
+            // while pointer routing or an active effect/overlay is unwinding.
+            container.DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (container.XamlRoot == null || sink.XamlRoot == null) return;
+                var current = FocusManager.GetFocusedElement(container.XamlRoot) as DependencyObject;
+                if (!ReferenceEquals(current, focused)) return;
+                sink.IsTabStop = true;
+                try { sink.Focus(FocusState.Programmatic); }
+                catch { sink.IsTabStop = false; }
+            });
         }), true);
     }
 

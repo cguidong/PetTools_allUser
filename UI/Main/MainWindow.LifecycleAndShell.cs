@@ -422,6 +422,7 @@ public sealed partial class MainWindow
         napAnimation?.Dispose(); napAnimation = null;
         popupSettleTimer?.Stop();
         nudgeReturnTimer?.Stop();
+        shopEffectPreviewTimer?.Stop();
         settingsBuildTimer?.Stop();
         settingsBuild?.Dispose(); settingsBuild = null;
         try { welcomeGuideWindow?.Close(); } catch { } welcomeGuideWindow = null;

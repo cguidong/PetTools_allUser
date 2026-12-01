@@ -347,6 +347,7 @@ namespace OffWorkWidget.WinUI
             };
             void ShowPetMenu()
             {
+                if (windowClosed || petBtn.XamlRoot == null) return;
                 // Prefer a vertically centered flyout to the left of the selector;
                 // if that would cross the fixed footer, align its bottom instead.
                 double popupHeight = viewportHeight + menuSurface.Padding.Top + menuSurface.Padding.Bottom;
@@ -358,7 +359,7 @@ namespace OffWorkWidget.WinUI
                     if (footerBar != null)
                         footerTop = footerBar.TransformToVisual(root).TransformPoint(default).Y;
                 }
-                catch (ArgumentException)
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
                 {
                 }
                 bool centeredFits = anchorCenter + popupHeight / 2 <= footerTop - 4;
@@ -367,6 +368,16 @@ namespace OffWorkWidget.WinUI
                     : Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.LeftEdgeAlignedBottom;
                 petMenu.ShowAt(petBtn);
             }
+            Closed += (_, __) =>
+            {
+                wheelOpen = false;
+                if (wheelSpringing)
+                {
+                    wheelSpringing = false;
+                    CompositionTarget.Rendering -= AnimateWheelSpring;
+                }
+                try { if (petMenu.IsOpen) petMenu.Hide(); } catch { }
+            };
             petBtn.Click += (_, __) => { if (petMenu.IsOpen) petMenu.Hide(); else ShowPetMenu(); };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(petBtn, "桌面宠物");
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetAutomationId(petBtn, "PetSelector");
