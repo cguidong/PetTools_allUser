@@ -228,10 +228,12 @@ public sealed partial class MainWindow
             catch { }
         }
         bool onBatterySaver = false;
+        bool acOnline = true;
         try
         {
             if (GetSystemPowerStatus(out SystemPowerStatus power))
             {
+                acOnline = power.ACLineStatus != 0;
                 bool energySaverOn = (power.SystemStatusFlag & 1) != 0;
                 bool lowBatteryOnDc = power.ACLineStatus == 0 && power.BatteryLifePercent <= 20;
                 onBatterySaver = energySaverOn || lowBatteryOnDc;
@@ -267,6 +269,7 @@ public sealed partial class MainWindow
 
         bool fullscreenChanged = fullscreenAppActive != fullscreenBusy;
         fullscreenAppActive = fullscreenBusy;
+        effectOnAcPower = acOnline;
         batterySaverLowFps = onBatterySaver || fullscreenBusy;
         if (fullscreenChanged) UpdateActivityRegistration();
         bool shouldSleep = activitySessionLocked || fullscreenBusy;
@@ -302,6 +305,49 @@ public sealed partial class MainWindow
     [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out NativeClientRect rect);
+
+    bool effectOnAcPower = true;
+    readonly EffectFramePacerGuard lightEffectPacer = new();
+    readonly EffectFramePacerGuard heavy3DEffectPacer = new();
+    bool effectTierLogged;
+
+    int GetAdaptiveEffectTargetFps(bool isHeavySoftware3D, bool isActiveDrag)
+    {
+        var hw = HardwareCapabilityProbe.Current;
+        int displayHz = desktopSource?.DisplayRefreshHz ?? 60;
+        var pacer = isHeavySoftware3D ? heavy3DEffectPacer : lightEffectPacer;
+        int fps = EffectFrameRatePolicy.ComputeTargetFps(
+            hw.Tier,
+            displayHz,
+            isHeavySoftware3D,
+            effectOnAcPower,
+            batterySaverLowFps,
+            isActiveDrag,
+            pacer.StepDown);
+        if (!effectTierLogged && GlassProfile.Enabled)
+        {
+            effectTierLogged = true;
+            int fps2D = EffectFrameRatePolicy.ComputeTargetFps(hw.Tier, displayHz, false, effectOnAcPower, batterySaverLowFps, false, 0);
+            int fps3D = EffectFrameRatePolicy.ComputeTargetFps(hw.Tier, displayHz, true, effectOnAcPower, batterySaverLowFps, false, 0);
+            GlassProfile.Event($"effect-tier={hw.Tier} cores={hw.LogicalCores} ram={hw.TotalRamMb}MB gpu={hw.HasHardwareGpu} dgpu={hw.IsDiscreteGpu} hz={displayHz} ac={effectOnAcPower} 2d={fps2D}fps 3d={fps3D}fps");
+        }
+        return fps;
+    }
+
+    double GetAdaptiveEffectFrameInterval(bool isHeavySoftware3D, bool isActiveDrag, out int targetFps)
+    {
+        targetFps = GetAdaptiveEffectTargetFps(isHeavySoftware3D, isActiveDrag);
+        return EffectFrameRatePolicy.FrameIntervalSeconds(targetFps);
+    }
+
+    static long StartAdaptiveEffectFrameSample() => Stopwatch.GetTimestamp();
+
+    void RecordAdaptiveEffectFrameCost(long startTimestamp, bool isHeavySoftware3D, int targetFps, bool isActiveDrag)
+    {
+        if (isActiveDrag || batterySaverLowFps) return;
+        double ms = (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
+        (isHeavySoftware3D ? heavy3DEffectPacer : lightEffectPacer).RecordSample(ms, targetFps);
+    }
 
     void PauseAmbientStoriesForDrag(bool pause)
     {

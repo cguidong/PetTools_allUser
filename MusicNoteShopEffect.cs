@@ -197,8 +197,10 @@ public sealed partial class MainWindow
         if (now + 0.0015 < musicNextFrame) return;
         double dt = Math.Min(now - musicLastFrame, 0.05);
         musicLastFrame = now;
-        double frameInterval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : (1d / 60);
+        bool activeDrag = isDragging && dragMoved;
+        double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
         musicNextFrame = Math.Max(musicNextFrame + frameInterval, now + frameInterval * 0.5);
+        long frameWorkStart = StartAdaptiveEffectFrameSample();
 
         double width = surface.Width / PhysicalScale;
         double height = surface.Height / PhysicalScale;
@@ -357,6 +359,7 @@ public sealed partial class MainWindow
             n.Move.Y = n.Y;
             n.Text.Opacity = Math.Clamp(n.Alpha, 0, 1) * opacityParam;
         }
+        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
     }
 
     static Color HslToColor(double hue, double sat, double light, byte alpha)

@@ -414,13 +414,14 @@ public sealed partial class MainWindow
         }
 
         double now = elapsed.Elapsed.TotalSeconds;
-        double targetInterval = (isDragging && dragMoved && redesignedEffect is not (13 or 25 or 26))
-            ? (1d / 30)
-            : (batterySaverLowFps ? (1d / 30) : (1d / 60));
+        bool isHeavy3D = redesignedEffect is 13 or 25 or 26;
+        bool activeDrag = isDragging && dragMoved;
+        double targetInterval = GetAdaptiveEffectFrameInterval(isHeavy3D, activeDrag, out int targetFps);
         if (now + 0.0015 < redesignedNextFrame) return;
         double dt = Math.Clamp(now - redesignedLastFrame, 0.001, 0.05);
         redesignedLastFrame = now;
         redesignedNextFrame = Math.Max(redesignedNextFrame + targetInterval, now + targetInterval * 0.5);
+        long frameWorkStart = StartAdaptiveEffectFrameSample();
 
         double w = surface.Width / PhysicalScale;
         double h = surface.Height / PhysicalScale;
@@ -461,6 +462,7 @@ public sealed partial class MainWindow
             case 25:
             case 26: StepPlanet3D(now, dt, w, h, speed, opacity); break;
         }
+        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavy3D, targetFps, activeDrag);
     }
 
     void StepConstellation(double now, double dt, double w, double h, double speed, double op, Point pointer, bool inside)

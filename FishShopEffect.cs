@@ -133,10 +133,12 @@ public sealed partial class MainWindow
         if (now + 0.0015 < nextFishFrame) return;
         double dt = Math.Min(now - lastFishFrame, .05);
         lastFishFrame = now;
-        // Carry the deadline forward so slightly early 60 Hz frames do not repeatedly halve the update rate,
-        // and throttle to 30fps during active window drags so D2D/XAML updates don't compete with glass uploads.
-        double frameInterval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : FishFrameInterval;
+        // Carry the deadline forward so slightly early frames do not repeatedly halve the update rate,
+        // and adapt 60-120fps to hardware tier + monitor Hz (dropping to 30fps during active drags/battery saver).
+        bool activeDrag = isDragging && dragMoved;
+        double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
         nextFishFrame = Math.Max(nextFishFrame + frameInterval, now + frameInterval / 2);
+        long frameWorkStart = StartAdaptiveEffectFrameSample();
         double speed = fishParameters.Speed, size = fishParameters.Size;
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;
         if (width < 32 || height < 32) return;
@@ -251,6 +253,7 @@ public sealed partial class MainWindow
             Canvas.SetTop(ripple.Shape, ripple.Origin.Y - ripple.Shape.Height / 2);
             fishRipples[i] = ripple;
         }
+        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
     }
 
     static void PlaceFish(SwimmingFish fish)

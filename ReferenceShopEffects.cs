@@ -151,8 +151,10 @@ public sealed partial class MainWindow
         if (now + 0.0015 < referenceNextFrame) return;
         double dt = Math.Clamp(now - referenceFrame, 0.001, .045);
         referenceFrame = now;
-        double interval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : (1d / 60);
+        bool activeDrag = isDragging && dragMoved;
+        double interval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
         referenceNextFrame = Math.Max(referenceNextFrame + interval, now + interval * 0.5);
+        long frameWorkStart = StartAdaptiveEffectFrameSample();
 
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;
         if (width < 32 || height < 32) return;
@@ -178,12 +180,14 @@ public sealed partial class MainWindow
         if (referenceEffect == 19)
         {
             foreach (var p in referenceParticles) MoveMagneticDust(p, pointer, inside, now, dt, width, height);
+            RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
             return;
         }
 
         if (referenceEffect >= 20)
         {
             foreach (var p in referenceParticles) MoveAirborne(p, pointer, inside, wind, dragVx, dragVy, dragStrength, gatherX, gatherY, now, dt, width, height);
+            RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
             return;
         }
 
@@ -291,6 +295,7 @@ public sealed partial class MainWindow
                 else referenceParticles[i] = NewReferenceParticle(width, height, initial: false);
             }
         }
+        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
         UpdateReferenceRipples(now, opacity);
     }
 

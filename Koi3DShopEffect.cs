@@ -371,8 +371,10 @@ public sealed partial class MainWindow
         if (now + 0.0015 < koi3DNextFrame) return;
         float dt = (float)Math.Min(now - koi3DLastFrame, 0.05);
         koi3DLastFrame = now;
-        double frameInterval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : Koi3DFrameInterval;
+        bool activeDrag = isDragging && dragMoved;
+        double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: true, activeDrag, out int targetFps);
         koi3DNextFrame = Math.Max(koi3DNextFrame + frameInterval, now + frameInterval * 0.5);
+        long frameWorkStart = StartAdaptiveEffectFrameSample();
 
         double width = surface.Width / PhysicalScale;
         double height = surface.Height / PhysicalScale;
@@ -411,6 +413,7 @@ public sealed partial class MainWindow
 
         koi3DRenderer.RequestFrame(dt, pointerInside, ndcX, ndcY, UsesDayEffectPalette(), koi3DParameters);
         UpdateKoi3DHungryOverlay();
+        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: true, targetFps, activeDrag);
     }
 
     void UpdateKoi3DHungryOverlay()
