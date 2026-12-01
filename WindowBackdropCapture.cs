@@ -195,7 +195,9 @@ internal static partial class WindowBackdropCapture
     // Store packages require explicit Borderless capture consent via GraphicsCaptureAccess.RequestAccessAsync;
     // keep WGC disabled until Allowed is returned so a yellow border is never shown.
     private static volatile bool storeBorderlessWgcAuthorized;
+    private static readonly bool disableWgcForTest = Environment.GetEnvironmentVariable("OFFWORKWIDGET_DISABLE_WGC") == "1";
     internal static bool AllowBorderlessWgc =>
+        !disableWgcForTest &&
         OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) &&
         (!StoreEnvironment.IsPackaged || storeBorderlessWgcAuthorized);
 
@@ -325,7 +327,7 @@ internal static partial class WindowBackdropCapture
                 // 1) Reuse any overlapping real pixels from a partial WGC frame or cached snapshot of THIS window;
                 // 2) Fill any remaining uncovered intersection inside this window's bounds with an adaptive
                 //    light/dark solid backdrop and subtract it from `uncovered`.
-                bool OccludeUncapturableWindow(bool isBlackOverlay, CompositorWindowCapture.Frame? partialFrame = null, Rect partialBounds = default)
+                bool OccludeUncapturableWindow(bool isBlackOverlay, CompositorWindowCapture.Frame? partialFrame = null, Rect partialBounds = default, bool skipCachedSnapshot = false)
                 {
                     if (!OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
                         exStyle, classText, boundsW, boundsH, knownOverlay, isBlackOverlay,
@@ -365,7 +367,7 @@ internal static partial class WindowBackdropCapture
                     }
 
                     // 2. Try previously cached snapshot pixels of THIS SAME window (zero flicker on resize/busy).
-                    if (uncovered.Count > 0 && TryCopyCachedSnapshotRegion(window, bounds, target, output, width, uncovered, hasTransparency, out var cachedHits))
+                    if (!skipCachedSnapshot && uncovered.Count > 0 && TryCopyCachedSnapshotRegion(window, bounds, target, output, width, uncovered, hasTransparency, out var cachedHits))
                     {
                         paintedAny = true;
                         foreach (Rect covered in cachedHits)
@@ -425,31 +427,39 @@ internal static partial class WindowBackdropCapture
                     // the active frame; only inspect valid pixel bytes so zero/stale tail never forces alpha.
                     int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
                     bool hasTransparentPixels = OverlayFilterPolicy.HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
+                    bool layeredAlphaTransparent = IsLayeredAlphaTransparent(window, exStyle);
+                    bool solidOccludableApp = OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+                        exStyle, classText, boundsW, boundsH, knownOverlay, blackOverlay: false, layeredAlphaTransparent);
                     bool solidNonLayered = OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
-                        exStyle, classText, boundsW, boundsH, knownOverlay, IsLayeredAlphaTransparent(window, exStyle));
+                        exStyle, classText, boundsW, boundsH, knownOverlay, layeredAlphaTransparent);
                     bool forceOpaqueWgc = false;
-                    if (hasTransparentPixels && solidNonLayered)
+                    if (hasTransparentPixels && solidOccludableApp)
                     {
                         var (hasNonOpaqueInteriorColor, isEmptyTransparentInterior) =
                             OverlayFilterPolicy.InspectSolidWindowWgcAlpha(frame.PixelsBGRA, frame.PixelWidth, frame.PixelHeight, validPixelBytes);
                         if (isEmptyTransparentInterior)
                         {
-                            // Uninitialized/all-zero (0,0,0,0) WGC surface on a solid foreground app (e.g. mid-Alt+Tab GPU reset):
+                            // Uninitialized/all-zero (0,0,0,0) WGC surface on ANY solid foreground app (non-layered,
+                            // full-size WS_EX_LAYERED Electron/WeChat/WPS, or WS_EX_NOREDIRECTIONBITMAP WinUI/UWP/Explorer):
                             // NEVER let it punch a transparent hole down to lower layers!
                             CompositorWindowCapture.RequestRefresh(window);
                             MarkPending("empty-wgc", window);
                             if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: false);
                             return !preservePendingScene;
                         }
-                        if (hasNonOpaqueInteriorColor)
+                        if (solidNonLayered && hasNonOpaqueInteriorColor)
                         {
-                            // Electron/Chromium/Qt/Skia solid window wrote real RGB with A=0/A<255; Windows DWM
+                            // Electron/Chromium/Qt/Skia solid non-layered window wrote real RGB with A=0/A<255; Windows DWM
                             // displays non-layered windows 100% opaquely, so composite opaquely with A=255.
                             forceOpaqueWgc = true;
                         }
-                        else
+                        else if (solidNonLayered)
                         {
                             // Only outer 10px rounded corners have A==0; preserve crisp Win11 corner alpha.
+                            requiresAlpha = true;
+                        }
+                        else
+                        {
                             requiresAlpha = true;
                         }
                     }
@@ -541,15 +551,21 @@ internal static partial class WindowBackdropCapture
                             foreach (Rect piece in uncovered) Subtract(piece, covered, remaining);
                             uncovered = remaining;
                         }
-                        // Anti-penetration guard: if a solid opaque foreground window moved slightly mid-capture
-                        // so a sliver inside `bounds` remained uncovered by `frameBounds`/`compositorCoverage`,
-                        // occlude that sliver immediately instead of letting lower Z-order layers bleed through.
-                        if (!requiresAlpha && uncovered.Count > 0)
+                        // Anti-penetration guard: if ANY solid foreground window (including WS_EX_LAYERED and
+                        // WS_EX_NOREDIRECTIONBITMAP apps) moved slightly mid-capture so an interior sliver inside
+                        // `bounds` remained uncovered by `frameBounds`/`compositorCoverage`, occlude it immediately
+                        // instead of letting lower Z-order layers bleed through (inset 12px when requiresAlpha so
+                        // Win11 rounded corners stay crisp).
+                        if (uncovered.Count > 0 && solidOccludableApp)
                         {
-                            bool stillOverlapsBounds = false;
+                            int inset = requiresAlpha ? 12 : 0;
+                            var guardRect = (boundsW > inset * 2 && boundsH > inset * 2)
+                                ? new Rect(bounds.Left + inset, bounds.Top + inset, bounds.Right - inset, bounds.Bottom - inset)
+                                : bounds;
+                            bool stillOverlapsInterior = false;
                             foreach (Rect piece in uncovered)
-                                if (Intersect(piece, bounds, out Rect _)) { stillOverlapsBounds = true; break; }
-                            if (stillOverlapsBounds)
+                                if (Intersect(piece, guardRect, out Rect _)) { stillOverlapsInterior = true; break; }
+                            if (stillOverlapsInterior)
                                 return OccludeUncapturableWindow(isBlackOverlay: false);
                         }
                         return uncovered.Count > 0;
@@ -647,10 +663,10 @@ internal static partial class WindowBackdropCapture
                             screenCrop.Right - target.Left, screenCrop.Bottom - target.Top), requireOpaque: false) &&
                         OverlayFilterPolicy.ShouldSkipBlackPrintWindowCapture(blackOverlay, clickThroughOrOverlay, requiresAlpha, isFloatingTool))
                     {
-                        // A solid WS_EX_LAYERED foreground app (Electron/WPS/WeChat/Feishu) whose PrintWindow
-                        // returned pure black must NOT penetrate to Excel underneath — occlude it cleanly!
-                        // Floating tools/overlays still return true (pass through) inside OccludeUncapturableWindow.
-                        return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
+                        // A solid WS_EX_LAYERED / WS_EX_NOREDIRECTIONBITMAP foreground app whose PrintWindow
+                        // returned pure black must NOT penetrate to lower layers AND must not re-paint that
+                        // just-cached pure-black PrintWindow buffer; skip cached snapshot and use adaptive tone.
+                        return OccludeUncapturableWindow(isBlackOverlay: blackOverlay, skipCachedSnapshot: true);
                     }
                     if (slice != null && IsWindowAvailable(window))
                     {

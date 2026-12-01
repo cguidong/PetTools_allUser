@@ -92,14 +92,14 @@ internal static class CompositorWindowCapture
     static int sharedDeviceGeneration;
     internal static int SharedDeviceGeneration => Volatile.Read(ref sharedDeviceGeneration);
     static readonly Dictionary<IntPtr, Source> sources = new Dictionary<IntPtr, Source>();
-    static readonly Dictionary<IntPtr, long> retryAfter = new Dictionary<IntPtr, long>();
+    static readonly Dictionary<IntPtr, (long Until, int Failures)> retryAfter = new Dictionary<IntPtr, (long Until, int Failures)>();
     // Diagnostic IDs are process-local and do not expose native window handles.
     static readonly Dictionary<IntPtr, long> diagnosticWindows = new Dictionary<IntPtr, long>();
     static long nextDiagnosticWindow, nextDiagnosticSource;
     // The compositor only delivers frames when content changes, so an uncapped
     // source costs nothing while static and delivers the first change on the next
     // display frame instead of waiting for a throttle window.
-    const int FrameIntervalMilliseconds = 16, FastFrameIntervalMilliseconds = 8, FailureRetryMilliseconds = 5000, DisposedRetryMilliseconds = 250;
+    const int FrameIntervalMilliseconds = 16, FastFrameIntervalMilliseconds = 8, FailureRetryMilliseconds = 5000, TransientRetryMilliseconds = 150, DisposedRetryMilliseconds = 250;
     internal static volatile bool HostMoving;
     // Tracks the active monitor's native frame period (e.g. 6ms at 144Hz, 4ms at 240Hz) so
     // live background video/scrolling & drag recrops stay locked to the display's real refresh rate.
@@ -140,10 +140,9 @@ internal static class CompositorWindowCapture
         if (hwnd == IntPtr.Zero || !WindowBackdropCapture.IsWindowAvailable(hwnd)) return null;
         lock (gate)
         {
-            if (retryAfter.TryGetValue(hwnd, out long retry))
+            if (retryAfter.TryGetValue(hwnd, out var retry))
             {
-                if (Environment.TickCount64 < retry) return null;
-                retryAfter.Remove(hwnd);
+                if (Environment.TickCount64 < retry.Until) return null;
             }
             if (sources.TryGetValue(hwnd, out var expired) && expired.IsExpired)
             { sources.Remove(hwnd); _ = Task.Run(() => expired.Dispose("expired-on-access")); }
@@ -391,14 +390,38 @@ internal static class CompositorWindowCapture
             {
                 if (sources.TryGetValue(Handle, out var current) && ReferenceEquals(current, this))
                 {
-                    if (retryAfter.Count >= 128)
+                    if (retryAfter.Count >= 128 && !retryAfter.ContainsKey(Handle))
                     {
                         IntPtr oldest = IntPtr.Zero; long expiry = long.MaxValue;
                         foreach (var entry in retryAfter)
-                            if (entry.Value < expiry) { oldest = entry.Key; expiry = entry.Value; }
-                        retryAfter.Remove(oldest);
+                            if (entry.Value.Until < expiry) { oldest = entry.Key; expiry = entry.Value.Until; }
+                        if (oldest != IntPtr.Zero) retryAfter.Remove(oldest);
                     }
-                    retryAfter[Handle] = Environment.TickCount64 + (error is ObjectDisposedException ? DisposedRetryMilliseconds : FailureRetryMilliseconds);
+                    int priorFailures = retryAfter.TryGetValue(Handle, out var prev) ? prev.Failures : 0;
+                    int nextFailures = priorFailures + 1;
+                    int backoffMs;
+                    if (error is ObjectDisposedException)
+                    {
+                        backoffMs = DisposedRetryMilliseconds;
+                    }
+                    else if ((error is InvalidOperationException or ArgumentException) && WindowBackdropCapture.IsWindowAvailable(Handle))
+                    {
+                        // Fast 150ms first retry for newly-opened/restored windows whose DWM size is transiently 0x0,
+                        // then exponential backoff (150 -> 400 -> 1200 -> 5000ms) so permanently uncapturable HWNDs
+                        // never churn WGC sessions.
+                        backoffMs = nextFailures switch
+                        {
+                            1 => TransientRetryMilliseconds,
+                            2 => 400,
+                            3 => 1200,
+                            _ => FailureRetryMilliseconds
+                        };
+                    }
+                    else
+                    {
+                        backoffMs = FailureRetryMilliseconds;
+                    }
+                    retryAfter[Handle] = (Environment.TickCount64 + backoffMs, nextFailures);
                 }
             }
             Volatile.Write(ref closed, true);
@@ -520,12 +543,14 @@ internal static class CompositorWindowCapture
         {
             Exception? failedEx = null;
             bool notifyDirectGpu = false;
+            bool clearRetry = false;
             lock (sync)
             {
                 if (disposed) return;
                 if (!firstFrameLogged)
                 {
                     firstFrameLogged = true;
+                    clearRetry = true;
                     if (GlassProfile.Enabled) GlassProfile.Event("source-first " + ClassName(Handle) + " " + (Environment.TickCount64 - createdAt));
                 }
                 try
@@ -559,6 +584,10 @@ internal static class CompositorWindowCapture
                     }
                 }
                 catch (Exception ex) { failedEx = ex; }
+            }
+            if (clearRetry)
+            {
+                lock (gate) { retryAfter.Remove(Handle); }
             }
             if (notifyDirectGpu)
             {
