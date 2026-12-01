@@ -1,0 +1,367 @@
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using Windows.Graphics.Capture;
+using Windows.Graphics.DirectX;
+using Windows.Graphics.DirectX.Direct3D11;
+using WinRT;
+
+namespace OffWorkWidget.WinUI;
+
+internal static partial class CompositorWindowCapture
+{
+    sealed partial class Source : IDisposable
+    {
+        readonly object sync = new object();
+        readonly long diagnosticSource, diagnosticWindow;
+        readonly DateTime started = DateTime.UtcNow;
+        readonly long createdAt = Environment.TickCount64;
+        long lastUse = Environment.TickCount64, lastRead, lastSizeCheck;
+        int poolWidth, poolHeight, widthInset, heightInset;
+        bool disposed, inFlight, closed, firstFrameLogged, surfaceMismatchLogged, ownsDevice;
+        Frame? latest;
+        GpuFrameLease? latestGpu;
+        long gpuFrameSerial;
+        long directGpuUntil;
+        long cpuFallbackStartedAt;
+        int verifiedOpaque;
+        Region? requestedRegion;
+        NativeCaptureCrop? crop;
+        bool cropDisabled, fastCapture;
+        long contentActiveUntil;
+        bool regionRefresh;
+        int rateChangeScheduled;
+        GpuFrameLease? lastCpuReadGpu;
+        IDirect3DDevice? device;
+        GraphicsCaptureItem? item;
+        Direct3D11CaptureFramePool? pool;
+        GraphicsCaptureSession? session;
+
+        internal IntPtr Handle { get; }
+        internal long LastUse => Interlocked.Read(ref lastUse);
+        internal bool VerifiedOpaque
+        {
+            get => Volatile.Read(ref verifiedOpaque) != 0;
+            set => Volatile.Write(ref verifiedOpaque, value ? 1 : 0);
+        }
+
+        internal bool IsStarting => !Volatile.Read(ref disposed) && !Volatile.Read(ref closed) &&
+            (Environment.TickCount64 - createdAt < 500 ||
+             (Volatile.Read(ref latest) == null && Environment.TickCount64 - Volatile.Read(ref cpuFallbackStartedAt) < 150));
+
+        internal bool IsExpired => Volatile.Read(ref closed) || Environment.TickCount64 - Interlocked.Read(ref lastUse) >= 30000;
+
+        internal Frame? Latest
+        {
+            get
+            {
+                while (!Volatile.Read(ref disposed))
+                {
+                    var frame = Volatile.Read(ref latest);
+                    if (frame == null) return null;
+                    if (frame.Retain()) return frame;
+                }
+                return null;
+            }
+        }
+
+        internal Source(IntPtr hwnd)
+        {
+            Handle = hwnd;
+            if (GlassProfile.Enabled)
+            {
+                diagnosticSource = Interlocked.Increment(ref nextDiagnosticSource);
+                // The caller owns gate. Limit diagnostic-only bookkeeping.
+                if (!diagnosticWindows.TryGetValue(hwnd, out diagnosticWindow))
+                {
+                    if (diagnosticWindows.Count >= 4096) diagnosticWindows.Clear();
+                    diagnosticWindow = ++nextDiagnosticWindow;
+                    diagnosticWindows[hwnd] = diagnosticWindow;
+                }
+                Trace("create");
+            }
+        }
+
+        void Trace(string action)
+        {
+            if (GlassProfile.Enabled)
+                GlassProfile.Event("capture-session " + action + " sid=" + diagnosticSource + " wid=" + diagnosticWindow + " class=" + ClassName(Handle));
+        }
+
+        internal void Touch(Region? region, bool directGpu = false)
+        {
+            long now = Environment.TickCount64;
+            if (directGpu)
+            {
+                Volatile.Write(ref directGpuUntil, now + 1000);
+                if (!Volatile.Read(ref fastCapture) && Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
+                    _ = Task.Run(() =>
+                    {
+                        try { lock (sync) SetCaptureRate(true); }
+                        finally { Volatile.Write(ref rateChangeScheduled, 0); }
+                    });
+            }
+            else
+            {
+                Volatile.Write(ref requestedRegion, region);
+                bool wasDirect = now < Volatile.Read(ref directGpuUntil);
+                if (wasDirect) Volatile.Write(ref directGpuUntil, 0);
+                if (wasDirect)
+                {
+                    lock (sync)
+                    {
+                        if (!disposed && latestGpu != null && !ReferenceEquals(latestGpu, lastCpuReadGpu))
+                        {
+                            Volatile.Write(ref cpuFallbackStartedAt, now);
+                            if (!inFlight)
+                            {
+                                inFlight = true;
+                                _ = Task.Run(ReadFramesAsync);
+                            }
+                        }
+                    }
+                }
+                if (Volatile.Read(ref fastCapture) && now >= Volatile.Read(ref contentActiveUntil) &&
+                    Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            lock (sync)
+                                if (Environment.TickCount64 >= contentActiveUntil && Environment.TickCount64 >= Volatile.Read(ref directGpuUntil)) SetCaptureRate(false);
+                        }
+                        finally { Volatile.Write(ref rateChangeScheduled, 0); }
+                    });
+            }
+            Interlocked.Exchange(ref lastUse, now);
+            long previous = Interlocked.Read(ref lastSizeCheck);
+            if (now - previous >= 100 && Interlocked.CompareExchange(ref lastSizeCheck, now, previous) == previous)
+                _ = Task.Run(CheckSize);
+        }
+
+        internal bool TryRetainLatestGpu(out GpuFrameLease? lease, out long serial)
+        {
+            lease = null;
+            serial = 0;
+            lock (sync)
+            {
+                if (disposed || latestGpu == null) return false;
+                if (!latestGpu.Retain()) return false;
+                lease = latestGpu;
+                serial = Interlocked.Read(ref gpuFrameSerial);
+                return true;
+            }
+        }
+
+        void CheckSize()
+        {
+            try
+            {
+                if (!GetWindowRect(Handle, out var bounds)) return;
+                lock (sync)
+                {
+                    if (disposed || pool == null) return;
+                    int width = bounds.Right - bounds.Left - widthInset, height = bounds.Bottom - bounds.Top - heightInset;
+                    if (width <= 0 || height <= 0 || (long)width * height > PixelBudget || (width == poolWidth && height == poolHeight)) return;
+                    // Some layered windows keep an old-size capture item after resizing. Recreate the
+                    // source instead of scaling that stale frame into the new native bounds.
+                    Trace("size-change old=" + poolWidth + "x" + poolHeight + " new=" + width + "x" + height);
+                    Volatile.Write(ref closed, true);
+                    Dispose("size-change");
+                }
+            }
+            catch (Exception ex) { Fail(ex); }
+        }
+
+        void Fail(Exception error, bool deferRelease = false)
+        {
+            // A denied/unsupported source must not recreate D3D devices every sampling tick.
+            lock (gate)
+            {
+                if (sources.TryGetValue(Handle, out var current) && ReferenceEquals(current, this))
+                {
+                    if (retryAfter.Count >= 128 && !retryAfter.ContainsKey(Handle))
+                    {
+                        IntPtr oldest = IntPtr.Zero; long expiry = long.MaxValue;
+                        foreach (var entry in retryAfter)
+                            if (entry.Value.Until < expiry) { oldest = entry.Key; expiry = entry.Value.Until; }
+                        if (oldest != IntPtr.Zero) retryAfter.Remove(oldest);
+                    }
+                    int priorFailures = retryAfter.TryGetValue(Handle, out var prev) ? prev.Failures : 0;
+                    int nextFailures = priorFailures + 1;
+                    int backoffMs;
+                    if (error is ObjectDisposedException)
+                    {
+                        backoffMs = DisposedRetryMilliseconds;
+                    }
+                    else if ((error is InvalidOperationException or ArgumentException) && WindowBackdropCapture.IsWindowAvailable(Handle))
+                    {
+                        // Fast 150ms first retry for newly-opened/restored windows whose DWM size is transiently 0x0,
+                        // then exponential backoff (150 -> 400 -> 1200 -> 5000ms) so permanently uncapturable HWNDs
+                        // never churn WGC sessions.
+                        backoffMs = nextFailures switch
+                        {
+                            1 => TransientRetryMilliseconds,
+                            2 => 400,
+                            3 => 1200,
+                            _ => FailureRetryMilliseconds
+                        };
+                    }
+                    else
+                    {
+                        backoffMs = FailureRetryMilliseconds;
+                    }
+                    retryAfter[Handle] = (Environment.TickCount64 + backoffMs, nextFailures);
+                }
+            }
+            Volatile.Write(ref closed, true);
+            Volatile.Write(ref lastError, error.Message);
+            if (GlassProfile.Enabled) GlassProfile.Event("source-fail " + ClassName(Handle) + " " + error.GetType().Name + " " + error.Message);
+            if (IsDeviceLost(error)) ResetSharedDevice();
+            Dispose("failure-" + error.GetType().Name, deferRelease);
+        }
+
+        internal void RequestRefresh()
+        {
+            lock (sync)
+            {
+                if (disposed) return;
+                regionRefresh = true;
+                if (inFlight || latestGpu == null) return;
+                inFlight = true;
+            }
+            _ = Task.Run(ReadFramesAsync);
+        }
+
+        internal void Initialize()
+        {
+            IDirect3DDevice? newDevice = null;
+            GraphicsCaptureItem? newItem = null;
+            Direct3D11CaptureFramePool? newPool = null;
+            GraphicsCaptureSession? newSession = null;
+            try
+            {
+                if (!IsWindow(Handle) || !GraphicsCaptureSession.IsSupported()) throw new NotSupportedException("Window compositor capture is unavailable.");
+                bool createdOwnedDevice = false;
+                var sharedDev = GetOrCreateSharedDevice();
+                if (sharedDev != null)
+                {
+                    newDevice = sharedDev;
+                }
+                else
+                {
+                    newDevice = CreateDevice();
+                    createdOwnedDevice = true;
+                }
+                newItem = CreateItem(Handle);
+                if (newItem.Size.Width <= 0 || newItem.Size.Height <= 0 || (long)newItem.Size.Width * newItem.Size.Height > PixelBudget)
+                    throw new InvalidOperationException($"Window capture size invalid: {newItem.Size.Width}x{newItem.Size.Height}.");
+                // Four buffers allow holding latestGpu in VRAM while producer & reader overlap with zero stall.
+                newPool = Direct3D11CaptureFramePool.CreateFreeThreaded(newDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 4, newItem.Size);
+                newSession = newPool.CreateCaptureSession(newItem);
+                // The cursor flag only exists from Windows 10 2004 onward.
+                if (Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+                    "Windows.Graphics.Capture.GraphicsCaptureSession", "IsCursorCaptureEnabled"))
+                {
+#pragma warning disable CA1416
+                    newSession.IsCursorCaptureEnabled = false;
+#pragma warning restore CA1416
+                }
+                LimitCaptureRate(newSession);
+                // Windows 10 19041/19045 supports WGC but not this newer border property.
+                // Retain its system-default capture border; never request permission here.
+                if (Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+                    "Windows.Graphics.Capture.GraphicsCaptureSession", "IsBorderRequired"))
+                {
+                    var border = newSession.As<IGraphicsCaptureSession3>();
+                    try { border.IsBorderRequired = false; }
+                    catch (Exception ex) when (ex is UnauthorizedAccessException || ex is COMException) { }
+                    finally { if (Marshal.IsComObject(border)) Marshal.ReleaseComObject(border); }
+                }
+                lock (sync)
+                {
+                    if (disposed) return;
+                    device = newDevice; newDevice = null;
+                    ownsDevice = createdOwnedDevice;
+                    item = newItem; newItem = null;
+                    pool = newPool; newPool = null;
+                    session = newSession; newSession = null;
+                    poolWidth = item.Size.Width; poolHeight = item.Size.Height;
+                    if (GetWindowRect(Handle, out var bounds))
+                    { widthInset = bounds.Right - bounds.Left - poolWidth; heightInset = bounds.Bottom - bounds.Top - poolHeight; }
+                    item.Closed += ItemClosed;
+                    pool.FrameArrived += FrameArrived;
+                    session.StartCapture();
+                    Trace("started");
+                }
+                if (GlassProfile.Enabled) GlassProfile.Event("source-start " + ClassName(Handle));
+            }
+            catch (Exception ex) { Fail(ex); }
+            finally
+            {
+                // A window can close while its capture session is being created.
+                // Each WinRT wrapper may already have been closed by that transition.
+                try { newSession?.Dispose(); } catch (ObjectDisposedException) { }
+                try { newPool?.Dispose(); } catch (ObjectDisposedException) { }
+                if (newDevice != null && !ReferenceEquals(newDevice, Volatile.Read(ref sharedCaptureDevice)))
+                    try { newDevice.Dispose(); } catch (ObjectDisposedException) { }
+                try { if (newItem != null) ((IWinRTObject)newItem).NativeObject.Dispose(); } catch (ObjectDisposedException) { }
+            }
+        }
+
+        public void Dispose() => Dispose("unspecified");
+
+        internal void Dispose(string reason, bool deferRelease = false)
+        {
+            Action? releaseAction = null;
+            lock (sync)
+            {
+                if (disposed) return;
+                disposed = true;
+                Trace("stop reason=" + reason);
+                lastCpuReadGpu = null;
+                var oldGpu = Interlocked.Exchange(ref latestGpu, null);
+                oldGpu?.Dispose();
+                if (latest != null) { Interlocked.Add(ref cachedPixels, -latest.PixelCount); latest.Dispose(); latest = null; }
+                if (!inFlight) releaseAction = DetachResourcesLocked();
+            }
+            if (releaseAction != null)
+            {
+                if (deferRelease) _ = ThreadPool.QueueUserWorkItem(_ => releaseAction());
+                else releaseAction();
+            }
+        }
+
+        Action? DetachResourcesLocked()
+        {
+            var localItem = item;
+            var localPool = pool;
+            var localSession = session;
+            var localCrop = crop;
+            var localDevice = ownsDevice ? device : null;
+            session = null; pool = null; device = null; item = null; crop = null;
+            if (localItem == null && localPool == null && localSession == null && localCrop == null && localDevice == null)
+                return null;
+            return () =>
+            {
+                if (localItem != null) { try { localItem.Closed -= ItemClosed; } catch { } }
+                if (localPool != null) { try { localPool.FrameArrived -= FrameArrived; } catch { } }
+                if (localSession != null) Trace("session-close");
+                try { localSession?.Dispose(); } catch { }
+                try { localPool?.Dispose(); } catch { }
+                try { localCrop?.Dispose(); } catch { }
+                try { localDevice?.Dispose(); } catch { }
+                if (localItem != null) { try { ((IWinRTObject)localItem).NativeObject.Dispose(); } catch { } }
+            };
+        }
+
+        void ReleaseResources()
+        {
+            var releaseAction = DetachResourcesLocked();
+            if (releaseAction != null)
+                _ = ThreadPool.QueueUserWorkItem(_ => releaseAction());
+        }
+    }
+}

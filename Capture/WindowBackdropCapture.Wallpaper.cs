@@ -267,5 +267,110 @@ internal static partial class WindowBackdropCapture
         return pixels;
     }
 
+    private static void FillUncoveredDesktop(CapturePassContext ctx)
+    {
+        if (ctx.Uncovered.Count == 0) return;
 
+        IntPtr deskHost = GetDesktopHostHandle();
+        byte[]? deskSlice = null;
+        bool opaqueDesktopFrame = false;
+        if (deskHost != IntPtr.Zero && GetWindowVisualBounds(deskHost, out Rect deskBounds))
+        {
+            deskSlice = CaptureDesktopSlice(deskHost, deskBounds, ctx.Target, ctx.SliceBuffer, out opaqueDesktopFrame);
+        }
+
+        // Valid opaque compositor frames may contain a black wallpaper or video.
+        // The RGB heuristic is only for legacy shell screenshots with no reliable alpha.
+        bool deskSliceHasWallpaper = HasDesktopContent(deskSlice, ctx.Width * ctx.Height, opaqueDesktopFrame);
+
+        if (deskSlice != null && deskSliceHasWallpaper)
+        {
+            // Progman/WorkerW captured both wallpaper (live/static) AND desktop icons/files!
+            foreach (Rect piece in ctx.Uncovered)
+            {
+                int pLeft = Math.Max(piece.Left, ctx.Target.Left);
+                int pRight = Math.Min(piece.Right, ctx.Target.Right);
+                int pTop = Math.Max(piece.Top, ctx.Target.Top);
+                int pBottom = Math.Min(piece.Bottom, ctx.Target.Bottom);
+                int pWidth = pRight - pLeft;
+                if (pWidth <= 0 || pBottom <= pTop) continue;
+
+                int count = pWidth * 4;
+                for (int y = pTop; y < pBottom; y++)
+                {
+                    int offset = (y - ctx.Target.Top) * ctx.Width * 4 + (pLeft - ctx.Target.Left) * 4;
+                    if (offset >= 0 && offset + count <= deskSlice.Length && offset + count <= ctx.Output.Length)
+                        CopyOpaqueRow(deskSlice, ctx.Output, offset, count, ctx.HasTransparency);
+                }
+            }
+            ctx.Captured++;
+            ctx.Uncovered.Clear();
+            return;
+        }
+
+        // Fallback path: EnsureWallpaperLoaded + overlay deskSlice icons
+        EnsureWallpaperLoaded();
+        byte[]? wall = wallpaperPixels;
+        int wallW = wallpaperWidth, wallH = wallpaperHeight;
+        Rect monRect = default;
+        bool hasMon = wall != null && TryGetMonitorRectAt(ctx.Target.Left + ctx.Width / 2, ctx.Target.Top + ctx.Height / 2, out monRect);
+        int monLeft = hasMon ? monRect.Left : 0, monTop = hasMon ? monRect.Top : 0;
+        int monW = hasMon ? monRect.Right - monRect.Left : 0, monH = hasMon ? monRect.Bottom - monRect.Top : 0;
+        uint sysColor = GetSysColor(1 /* COLOR_DESKTOP */);
+        byte fbB = (byte)((sysColor >> 16) & 0xFF), fbG = (byte)((sysColor >> 8) & 0xFF), fbR = (byte)(sysColor & 0xFF);
+
+        foreach (Rect piece in ctx.Uncovered)
+        {
+            int pLeft = Math.Max(piece.Left, ctx.Target.Left);
+            int pRight = Math.Min(piece.Right, ctx.Target.Right);
+            int pTop = Math.Max(piece.Top, ctx.Target.Top);
+            int pBottom = Math.Min(piece.Bottom, ctx.Target.Bottom);
+            if (pRight <= pLeft || pBottom <= pTop) continue;
+
+            for (int y = pTop; y < pBottom; y++)
+            {
+                int dstY = y - ctx.Target.Top;
+                if (dstY < 0 || dstY >= ctx.Height) continue;
+
+                for (int x = pLeft; x < pRight; x++)
+                {
+                    int dstX = x - ctx.Target.Left;
+                    if (dstX < 0 || dstX >= ctx.Width) continue;
+
+                    int dstOffset = (dstY * ctx.Width + dstX) * 4;
+                    if (dstOffset < 0 || dstOffset + 3 >= ctx.Output.Length) continue;
+
+                    // 1. If deskSlice has an icon/text pixel, use it!
+                    if (deskSlice != null && dstOffset + 3 < deskSlice.Length)
+                    {
+                        byte db = deskSlice[dstOffset];
+                        byte dg = deskSlice[dstOffset + 1];
+                        byte dr = deskSlice[dstOffset + 2];
+                        if (db != 0 || dg != 0 || dr != 0)
+                        {
+                            WriteOpaque(ctx.Output, dstOffset, db, dg, dr, ctx.HasTransparency);
+                            continue;
+                        }
+                    }
+
+                    // 2. Fill background with wallpaper
+                    if (wall != null && wallW > 0 && wallH > 0)
+                    {
+                        var (srcX, srcY) = Win32WindowGeometry.MapMonitorWallpaperPixel(x, y, monLeft, monTop, monW, monH, wallW, wallH);
+                        int srcOffset = (srcY * wallW + srcX) * 4;
+                        if (srcOffset >= 0 && srcOffset + 3 < wall.Length)
+                        {
+                            WriteOpaque(ctx.Output, dstOffset, wall[srcOffset], wall[srcOffset + 1], wall[srcOffset + 2], ctx.HasTransparency);
+                            continue;
+                        }
+                    }
+
+                    // 3. Fallback desktop color
+                    WriteOpaque(ctx.Output, dstOffset, fbB, fbG, fbR, ctx.HasTransparency);
+                }
+            }
+        }
+        ctx.Captured++;
+        ctx.Uncovered.Clear();
+    }
 }
