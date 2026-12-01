@@ -71,8 +71,8 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     int surfaceH;
     bool hasStagedFrame;
     bool hasPresentedFrame;
-    bool deviceLost;
-    bool disposed;
+    volatile bool deviceLost;
+    volatile bool disposed;
     float lastHostW = -1f, lastHostH = -1f;
     Matrix3x2 lastTransform;
     bool hasLastTransform;
@@ -261,9 +261,10 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
             MappedResource mapped;
             int mhr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, MappedResource*, int>)Slot(d3dContext, ContextMapSlot))
                 (d3dContext, metricsStagingTexture, 0, 1 /* D3D11_MAP_READ */, 0, &mapped);
-            if (mhr < 0 || mapped.Data == IntPtr.Zero || mapped.RowPitch < rowBytes) return false;
+            if (mhr < 0) return false;
             try
             {
+                if (mapped.Data == IntPtr.Zero || mapped.RowPitch < rowBytes) return false;
                 if (destination == null || destination.Length < totalBytes)
                     destination = new byte[totalBytes];
                 if (mapped.RowPitch == rowBytes)
@@ -450,6 +451,13 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         {
             hasStagedFrame = false;
             if (disposed || deviceLost) return;
+            if (metricsStagingTexture != IntPtr.Zero)
+            {
+                Marshal.Release(metricsStagingTexture);
+                metricsStagingTexture = IntPtr.Zero;
+                metricsStagingW = 0;
+                metricsStagingH = 0;
+            }
             if (stagedTexture != IntPtr.Zero && (long)stagedTexW * stagedTexH > 1_000_000)
             {
                 Marshal.Release(stagedTexture);
@@ -673,6 +681,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     {
         if (disposed) return;
         disposed = true;
+        lock (gpuGate) { ReleaseGpuResourcesLocked(); }
         try { if (hostElement != null) ElementCompositionPreview.SetElementChildVisual(hostElement, null); } catch { }
         try { if (spriteVisual != null) { spriteVisual.Brush = null; spriteVisual.Dispose(); } } catch { }
         try { if (surfaceBrush != null) { surfaceBrush.Surface = null; surfaceBrush.Dispose(); } } catch { }
@@ -684,7 +693,6 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         graphicsDevice = null;
         compositor = null;
         hostElement = null;
-        lock (gpuGate) { ReleaseGpuResourcesLocked(); }
     }
 
     static bool IsDeviceLostHr(int hr) => hr == DxgiErrorDeviceRemoved || hr == DxgiErrorDeviceReset;

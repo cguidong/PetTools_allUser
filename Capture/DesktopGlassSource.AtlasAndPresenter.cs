@@ -85,7 +85,7 @@ internal sealed partial class DesktopGlassSource
             fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
         if (!committed)
         {
-            // Hardware SwapChain lost permanently? Transparently degrade to WriteableBitmap fallback.
+            // Hardware surface lost permanently? Transparently degrade to WriteableBitmap fallback.
             if (presenter.IsHardwareSwapChain == false && presenter is CompositionSwapChainPresenter)
             {
                 presenter.Dispose();
@@ -93,11 +93,20 @@ internal sealed partial class DesktopGlassSource
                 presenter.Attach(image);
                 uploadedVersion = 0;
                 stagedVersion = 0;
-                committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,
-                    presentStagedFrame: true, visualDrag: visualDrag,
-                    fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
+                if (!atlas.IsDirectGpu && atlas.PixelsBGRA.Length > 0)
+                {
+                    committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,
+                        presentStagedFrame: true, visualDrag: visualDrag,
+                        fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
+                }
             }
-            if (!committed) return false;
+            if (!committed)
+            {
+                // Device recovered or degraded on a direct-GPU frame: trigger immediate recapture.
+                hasCapturedSceneStamp = false;
+                Capture();
+                return false;
+            }
         }
         if (needsPresent)
         {

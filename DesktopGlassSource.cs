@@ -245,6 +245,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
         CompositorWindowCapture.HostMoving = false;
         CompositorWindowCapture.ReleaseAll();
         ScreenCaptureExperiment.Release();
+        stagedVersion = 0;
+        uploadedVersion = 0;
         presenter?.TrimBuffers();
     }
 
