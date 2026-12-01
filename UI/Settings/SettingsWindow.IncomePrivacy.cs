@@ -285,6 +285,7 @@ namespace OffWorkWidget.WinUI
                 stealthClockSubtitle.Text = stealth ? "已暂隐薪资、心愿与金币罐" : "伪装为极简桌面时钟";
                 stealthClockSubtitle.Foreground = stealth ? accentBlue : subInkBrush;
             }
+            refreshKoiHungryStatus?.Invoke();
         }
 
         internal void RefreshSalaryLayoutButton()

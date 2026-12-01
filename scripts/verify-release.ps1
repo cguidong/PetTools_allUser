@@ -6,7 +6,7 @@
     and release package integrity (Inno Setup EXE + SHA256, Store MSIX/MSIXUPLOAD).
 #>
 param(
-    [string]$ExpectedVersion = "1.1.84",
+    [string]$ExpectedVersion = "1.1.85",
     [string]$InstallerOutDir = "D:\Pet\installer-out",
     [switch]$SkipTests
 )

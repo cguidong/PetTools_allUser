@@ -184,6 +184,7 @@ namespace OffWorkWidget.WinUI
         TextBlock holidayStatus = null!, passwordStatus = null!, scaleLabel = null!;
         Action? refreshAdjustmentReveal;
         Action? refreshEffectShop;
+        Action? refreshKoiHungryStatus;
         Image petThumb = null!;
         Border incomeContent = null!, restContent = null!, careContent = null!;
         Grid incomeChevron = null!, restChevron = null!, careChevron = null!;

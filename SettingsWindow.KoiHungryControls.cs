@@ -67,6 +67,8 @@ public sealed partial class SettingsWindow
 
         string BuildStatusText(double followHours)
         {
+            if (IsStealthModeActive)
+                return "防窥模式下已暂停讨食";
             double reminderHours = Koi3DHungerPolicy.ReminderStartHours(followHours);
             DateTimeOffset lastFeed;
             try { lastFeed = privacy.Koi3DLastFeedUtc; }
@@ -110,11 +112,14 @@ public sealed partial class SettingsWindow
         statusTimer.Start();
         Action onParamsChanged = () => DispatcherQueue.TryEnqueue(RefreshStatus);
         privacy.EffectParametersChanged += onParamsChanged;
+        Action refreshDelegate = RefreshStatus;
+        refreshKoiHungryStatus = refreshDelegate;
         void CleanupStatus()
         {
             controlDisposed = true;
             statusTimer.Stop();
             privacy.EffectParametersChanged -= onParamsChanged;
+            if (ReferenceEquals(refreshKoiHungryStatus, refreshDelegate)) refreshKoiHungryStatus = null;
         }
         Windows.Foundation.TypedEventHandler<object, WindowEventArgs>? onWindowClosed = null;
         onWindowClosed = (_, __) => { CleanupStatus(); if (onWindowClosed != null) Closed -= onWindowClosed; };
