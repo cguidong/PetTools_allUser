@@ -169,24 +169,32 @@ public sealed partial class MainWindow
         }
         UpdateGlassTransition();
 
-        // Defer heavy XAML RequestedTheme tree rebuilds until drag ends, and debounce stationary rapid video/window flips.
+        // Defer heavy XAML RequestedTheme tree rebuilds off the glass render frame (prevents 6-7ms frame hitches)
+        // and debounce stationary rapid video/window flips.
         if (!isDragging)
         {
             var theme = glassTarget > .5 ? ElementTheme.Dark : ElementTheme.Light;
             long nowThemeMs = elapsed.ElapsedMilliseconds;
-            if (surface.RequestedTheme != theme &&
+            if ((surface.RequestedTheme != theme || hostSurface.RequestedTheme != theme) &&
                 (!settings.AutomaticAppearance || nowThemeMs - lastRequestedThemeSwitchAt >= 650))
             {
                 lastRequestedThemeSwitchAt = nowThemeMs;
-                surface.RequestedTheme = theme;
-                UiTypography.Apply(surface, theme == ElementTheme.Dark);
-                countdownStream?.SyncSlimMetrics(theme == ElementTheme.Dark);
-                fittedCaptionText = null;
-                FitCaptionToColumn();
-                FitCountdownToColumn();
+                DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                {
+                    if (disposed || isDragging) return;
+                    if (surface.RequestedTheme != theme)
+                    {
+                        surface.RequestedTheme = theme;
+                        UiTypography.Apply(surface, theme == ElementTheme.Dark);
+                        countdownStream?.SyncSlimMetrics(theme == ElementTheme.Dark);
+                        fittedCaptionText = null;
+                        FitCaptionToColumn();
+                        FitCountdownToColumn();
+                    }
+                    if (hostSurface.RequestedTheme != theme && surface.RequestedTheme == theme)
+                        hostSurface.RequestedTheme = theme;
+                });
             }
-            if (hostSurface.RequestedTheme != theme && surface.RequestedTheme == theme)
-                hostSurface.RequestedTheme = theme;
         }
         if (desktopSource.NeedsAnimation?.Invoke() == true) desktopSource.WakeRendering();
         GlassProfile.Appearance(GlassProfile.Ms(appearanceStarted), layoutMs, 0, 0,

@@ -7,6 +7,7 @@ using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Hosting;
 using Windows.Graphics;
 using Microsoft.Graphics.DirectX;
+using Windows.Graphics.DirectX.Direct3D11;
 using WinRT;
 
 namespace OffWorkWidget.WinUI;
@@ -20,7 +21,12 @@ namespace OffWorkWidget.WinUI;
 internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
 {
     // Verified COM vtable slots against Windows SDK d3d11.h / Microsoft.UI.Composition.Interop.h
+    const int DeviceChildGetDeviceSlot = 3;
     const int DeviceCreateTexture2DSlot = 5;
+    const int DeviceImmediateContextSlot = 40;
+    const int Texture2DGetDescSlot = 10;
+    const int ContextMapSlot = 14;
+    const int ContextUnmapSlot = 15;
     const int ContextCopyRegionSlot = 46;
     const int ContextUpdateSubresourceSlot = 48;
     const int MultithreadSetProtectedSlot = 5;
@@ -52,9 +58,13 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     IntPtr d3dDevice;
     IntPtr d3dContext;
     IntPtr stagedTexture;
+    IntPtr metricsStagingTexture;
     IntPtr surfaceInterop;
+    int sharedDeviceGen = -1;
     int stagedTexW;
     int stagedTexH;
+    int metricsStagingW;
+    int metricsStagingH;
     int stagedCopyW;
     int stagedCopyH;
     int surfaceW;
@@ -114,6 +124,160 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
             lastHostW = w;
             lastHostH = h;
             if (spriteVisual != null) spriteVisual.Size = new Vector2(w, h);
+        }
+    }
+
+    public bool StageGpuSurface(IDirect3DSurface gpuSurface, int srcX, int srcY,
+        int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight)
+    {
+        if (disposed || deviceLost || gpuSurface == null || copyWidth <= 0 || copyHeight <= 0 || srcX < 0 || srcY < 0)
+            return false;
+
+        IntPtr srcTex = IntPtr.Zero;
+        try
+        {
+            var access = gpuSurface.As<IDirect3DDxgiInterfaceAccess>();
+            try
+            {
+                Guid texIid = IidId3d11Texture2D;
+                if (access.GetInterface(ref texIid, out srcTex) < 0 || srcTex == IntPtr.Zero)
+                    return false;
+            }
+            finally { if (Marshal.IsComObject(access)) Marshal.ReleaseComObject(access); }
+
+            lock (gpuGate)
+            {
+                if (disposed || deviceLost || d3dDevice == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+                if (sharedDeviceGen >= 0 && sharedDeviceGen != CompositorWindowCapture.SharedDeviceGeneration)
+                {
+                    deviceLost = true;
+                    return false;
+                }
+
+                // Strictly verify same ID3D11Device before same-device CopySubresourceRegion.
+                IntPtr srcDev = IntPtr.Zero;
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)Slot(srcTex, DeviceChildGetDeviceSlot))(srcTex, &srcDev);
+                bool sameDevice = srcDev == d3dDevice;
+                if (srcDev != IntPtr.Zero) Marshal.Release(srcDev);
+                if (!sameDevice) return false;
+
+                D3d11Texture2DDesc srcDesc;
+                ((delegate* unmanaged[Stdcall]<IntPtr, D3d11Texture2DDesc*, void>)Slot(srcTex, Texture2DGetDescSlot))(srcTex, &srcDesc);
+                if ((srcDesc.Format != 87 && srcDesc.Format != 91) || srcDesc.SampleCount != 1 ||
+                    (long)srcX + copyWidth > srcDesc.Width || (long)srcY + copyHeight > srcDesc.Height)
+                    return false;
+
+                int needW = Math.Max(copyWidth, minBackingWidth);
+                int needH = Math.Max(copyHeight, minBackingHeight);
+                if (stagedTexture == IntPtr.Zero || needW > stagedTexW || needH > stagedTexH)
+                {
+                    int allocW = Math.Max(stagedTexW, (needW + 63) & ~63);
+                    int allocH = Math.Max(stagedTexH, (needH + 63) & ~63);
+                    if (!EnsureStagedTextureLocked(allocW, allocH)) return false;
+                }
+
+                var srcBox = new D3d11Box
+                {
+                    Left = (uint)srcX,
+                    Top = (uint)srcY,
+                    Front = 0,
+                    Right = checked((uint)(srcX + copyWidth)),
+                    Bottom = checked((uint)(srcY + copyHeight)),
+                    Back = 1
+                };
+                // Pure VRAM-to-VRAM copy directly from WGC frame into stagedTexture (0 CPU readback!).
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3d11Box*, void>)Slot(d3dContext, ContextCopyRegionSlot))
+                    (d3dContext, stagedTexture, 0, 0, 0, 0, srcTex, 0, &srcBox);
+                stagedCopyW = copyWidth;
+                stagedCopyH = copyHeight;
+                hasStagedFrame = true;
+                return true;
+            }
+        }
+        catch
+        {
+            return false;
+        }
+        finally
+        {
+            if (srcTex != IntPtr.Zero) Marshal.Release(srcTex);
+        }
+    }
+
+    public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination)
+    {
+        if (disposed || deviceLost || width <= 0 || height <= 0 || srcX < 0 || srcY < 0) return false;
+        int rowBytes = checked(width * 4);
+        int totalBytes = checked(rowBytes * height);
+
+        lock (gpuGate)
+        {
+            if (disposed || deviceLost || stagedTexture == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+            if (srcX + width > stagedCopyW || srcY + height > stagedCopyH) return false;
+
+            if (metricsStagingTexture == IntPtr.Zero || metricsStagingW != width || metricsStagingH != height)
+            {
+                if (metricsStagingTexture != IntPtr.Zero)
+                {
+                    Marshal.Release(metricsStagingTexture);
+                    metricsStagingTexture = IntPtr.Zero;
+                    metricsStagingW = metricsStagingH = 0;
+                }
+                var desc = new D3d11Texture2DDesc
+                {
+                    Width = (uint)width,
+                    Height = (uint)height,
+                    MipLevels = 1,
+                    ArraySize = 1,
+                    Format = DxgiFormatB8G8R8A8Unorm,
+                    SampleCount = 1,
+                    SampleQuality = 0,
+                    Usage = 3, // D3D11_USAGE_STAGING
+                    BindFlags = 0,
+                    CpuAccessFlags = 0x20000, // D3D11_CPU_ACCESS_READ
+                    MiscFlags = 0
+                };
+                IntPtr created = IntPtr.Zero;
+                int chr = ((delegate* unmanaged[Stdcall]<IntPtr, D3d11Texture2DDesc*, IntPtr, IntPtr*, int>)Slot(d3dDevice, DeviceCreateTexture2DSlot))
+                    (d3dDevice, &desc, IntPtr.Zero, &created);
+                if (chr < 0 || created == IntPtr.Zero) return false;
+                metricsStagingTexture = created;
+                metricsStagingW = width;
+                metricsStagingH = height;
+            }
+
+            var srcBox = new D3d11Box
+            {
+                Left = (uint)srcX,
+                Top = (uint)srcY,
+                Front = 0,
+                Right = checked((uint)(srcX + width)),
+                Bottom = checked((uint)(srcY + height)),
+                Back = 1
+            };
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3d11Box*, void>)Slot(d3dContext, ContextCopyRegionSlot))
+                (d3dContext, metricsStagingTexture, 0, 0, 0, 0, stagedTexture, 0, &srcBox);
+
+            MappedResource mapped;
+            int mhr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, MappedResource*, int>)Slot(d3dContext, ContextMapSlot))
+                (d3dContext, metricsStagingTexture, 0, 1 /* D3D11_MAP_READ */, 0, &mapped);
+            if (mhr < 0 || mapped.Data == IntPtr.Zero || mapped.RowPitch < rowBytes) return false;
+            try
+            {
+                if (destination == null || destination.Length < totalBytes)
+                    destination = new byte[totalBytes];
+                if (mapped.RowPitch == rowBytes)
+                    Marshal.Copy(mapped.Data, destination, 0, totalBytes);
+                else
+                    for (int row = 0; row < height; row++)
+                        Marshal.Copy(IntPtr.Add(mapped.Data, checked((int)((long)row * mapped.RowPitch))), destination, row * rowBytes, rowBytes);
+                return true;
+            }
+            finally
+            {
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, void>)Slot(d3dContext, ContextUnmapSlot))
+                    (d3dContext, metricsStagingTexture, 0);
+            }
         }
     }
 
@@ -336,16 +500,33 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         IntPtr device = IntPtr.Zero, context = IntPtr.Zero, multithread = IntPtr.Zero;
         try
         {
-            int hr = D3D11CreateDevice(IntPtr.Zero, 1 /* D3D_DRIVER_TYPE_HARDWARE */, IntPtr.Zero,
-                D3d11CreateDeviceBgraSupport, IntPtr.Zero, 0, D3d11SdkVersion, out device, out _, out context);
-            if (hr < 0)
+            // Prefer sharing CompositorWindowCapture's D3D11 device so WGC GPU surfaces can copy
+            // directly VRAM-to-VRAM via CopySubresourceRegion with zero CPU readback.
+            device = CompositorWindowCapture.AcquireSharedD3D11DeviceAddRef(out int gen);
+            if (device != IntPtr.Zero)
             {
-                if (context != IntPtr.Zero) { Marshal.Release(context); context = IntPtr.Zero; }
-                if (device != IntPtr.Zero) { Marshal.Release(device); device = IntPtr.Zero; }
-                hr = D3D11CreateDevice(IntPtr.Zero, 5 /* D3D_DRIVER_TYPE_WARP */, IntPtr.Zero,
-                    D3d11CreateDeviceBgraSupport, IntPtr.Zero, 0, D3d11SdkVersion, out device, out _, out context);
+                sharedDeviceGen = gen;
+                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)Slot(device, DeviceImmediateContextSlot))(device, &context);
+                if (context == IntPtr.Zero)
+                {
+                    Marshal.Release(device);
+                    device = IntPtr.Zero;
+                    sharedDeviceGen = -1;
+                }
             }
-            Marshal.ThrowExceptionForHR(hr);
+            if (device == IntPtr.Zero)
+            {
+                int hr = D3D11CreateDevice(IntPtr.Zero, 1 /* D3D_DRIVER_TYPE_HARDWARE */, IntPtr.Zero,
+                    D3d11CreateDeviceBgraSupport, IntPtr.Zero, 0, D3d11SdkVersion, out device, out _, out context);
+                if (hr < 0)
+                {
+                    if (context != IntPtr.Zero) { Marshal.Release(context); context = IntPtr.Zero; }
+                    if (device != IntPtr.Zero) { Marshal.Release(device); device = IntPtr.Zero; }
+                    hr = D3D11CreateDevice(IntPtr.Zero, 5 /* D3D_DRIVER_TYPE_WARP */, IntPtr.Zero,
+                        D3d11CreateDeviceBgraSupport, IntPtr.Zero, 0, D3d11SdkVersion, out device, out _, out context);
+                }
+                Marshal.ThrowExceptionForHR(hr);
+            }
 
             Guid mtIid = IidId3d10Multithread;
             if (Marshal.QueryInterface(context, ref mtIid, out multithread) >= 0 && multithread != IntPtr.Zero)
@@ -479,8 +660,11 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     void ReleaseGpuResourcesLocked()
     {
         if (surfaceInterop != IntPtr.Zero) { Marshal.Release(surfaceInterop); surfaceInterop = IntPtr.Zero; }
+        if (metricsStagingTexture != IntPtr.Zero) { Marshal.Release(metricsStagingTexture); metricsStagingTexture = IntPtr.Zero; }
+        metricsStagingW = metricsStagingH = 0;
         if (stagedTexture != IntPtr.Zero) { Marshal.Release(stagedTexture); stagedTexture = IntPtr.Zero; }
         stagedTexW = stagedTexH = 0;
+        sharedDeviceGen = -1;
         if (d3dContext != IntPtr.Zero) { Marshal.Release(d3dContext); d3dContext = IntPtr.Zero; }
         if (d3dDevice != IntPtr.Zero) { Marshal.Release(d3dDevice); d3dDevice = IntPtr.Zero; }
     }
@@ -523,6 +707,15 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     {
         internal uint Width, Height, MipLevels, ArraySize, Format, SampleCount, SampleQuality;
         internal uint Usage, BindFlags, CpuAccessFlags, MiscFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MappedResource { internal IntPtr Data; internal uint RowPitch, DepthPitch; }
+
+    [ComImport, Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDirect3DDxgiInterfaceAccess
+    {
+        [PreserveSig] int GetInterface(ref Guid iid, out IntPtr result);
     }
 
     [DllImport("d3d11.dll")]

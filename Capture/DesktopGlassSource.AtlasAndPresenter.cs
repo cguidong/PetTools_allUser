@@ -56,8 +56,15 @@ internal sealed partial class DesktopGlassSource
             (visualDrag || (displayedX == x && displayedY == y && displayedWidth == w && displayedHeight == h) || (offsetX == 0 && offsetY == 0 && w == atlas.Width && h == atlas.Height));
         if (needsPresent && !workerStagedExact && presenter.CanStageOffUiThread)
         {
+            if (atlas.IsDirectGpu || atlas.PixelsBGRA.Length == 0)
+            {
+                // Direct-GPU frame has no CPU mirror; request an immediate VRAM restage while holding the current frame.
+                hasCapturedSceneStamp = false;
+                Capture();
+                return false;
+            }
             // Transitioning between stationary/drag or shifted crop on an already-captured atlas:
-            // stage directly into the GPU SwapChain back buffer before the atomic Present.
+            // stage directly into the GPU texture before the atomic BeginDraw/EndDraw.
             if (visualDrag)
             {
                 int fullMargin = ScreenCaptureExperiment.Enabled ? Win10DxgiMovingMargin : MovingCaptureMargin;

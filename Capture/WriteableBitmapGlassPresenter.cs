@@ -39,12 +39,19 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
         // Border dimensions are driven directly by DesktopGlassSource.SynchronizeGeometry.
     }
 
+    public bool StageGpuSurface(Windows.Graphics.DirectX.Direct3D11.IDirect3DSurface gpuSurface, int srcX, int srcY,
+        int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight)
+        => false;
+
     public bool StagePixels(byte[] bgraPixels, int sourceWidth, int sourceHeight,
         int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight)
     {
         // WriteableBitmap can only be mutated on the UI thread inside Commit().
         return false;
     }
+
+    public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination)
+        => false;
 
     public bool Commit(int offsetX, int offsetY, uint dpi, int viewWidth, int viewHeight,
         bool presentStagedFrame, bool visualDrag, byte[]? fallbackPixels = null,

@@ -35,7 +35,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
     int motionX, motionY, motionDirectionX, motionDirectionY;
     int displayedWidth, displayedHeight;
     IntPtr renderWindowHandle;
-    byte[]? spareScenePixels, sceneScratchPixels;
+    byte[]? spareScenePixels, sceneScratchPixels, directMetricsBuffer;
     long lastSourceAvailabilityCheck, lastUnavailableCheckAt, fastDragHoldUntil;
     bool fastDragLatched;
     uint cachedDpi = 96;
@@ -505,7 +505,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
         BeforeRender = null;
         FrameUpdated = MetricsUpdated = null;
         metrics = Metrics.None;
-        spareScenePixels = sceneScratchPixels = null;
+        spareScenePixels = sceneScratchPixels = directMetricsBuffer = null;
         surface.Children.Remove(image);
         CompositorWindowCapture.ReleaseAll();
     }

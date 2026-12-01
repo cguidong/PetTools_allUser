@@ -209,18 +209,101 @@ internal sealed partial class DesktopGlassSource
                     {
                         double skippedCompose = GlassProfile.Ms(composeStarted);
                         long skippedMetricsStarted = GlassProfile.Timestamp();
-                        var skippedMetrics = sampleMetrics ? ComputeMetrics(previous.PixelsBGRA, previous.Width, previous.Height,
-                            previousAtlasX, previousAtlasY, cardX, cardY, cardWidth, cardHeight, regions) : null;
+                        Metrics? skippedMetrics = null;
+                        if (sampleMetrics)
+                        {
+                            if (!previous.IsDirectGpu)
+                            {
+                                skippedMetrics = ComputeMetrics(previous.PixelsBGRA, previous.Width, previous.Height,
+                                    previousAtlasX, previousAtlasY, cardX, cardY, cardWidth, cardHeight, regions);
+                            }
+                            else if (activePresenter != null &&
+                                activePresenter.TryReadStagedRegion(cardX - previousAtlasX, cardY - previousAtlasY, cardWidth, cardHeight, ref directMetricsBuffer) &&
+                                directMetricsBuffer != null)
+                            {
+                                skippedMetrics = ComputeMetrics(directMetricsBuffer, cardWidth, cardHeight,
+                                    cardX, cardY, cardX, cardY, cardWidth, cardHeight, regions);
+                            }
+                        }
                         return (Frame: previous, Unchanged: true, Scratch: scratchBuffer, Skipped: true,
                             ComposeMs: skippedCompose, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
                             Analysis: skippedMetrics, MetricsMs: GlassProfile.Ms(skippedMetricsStarted), StagedOnWorker: false);
                     }
                 }
-                int byteCount = checked((right - left) * (bottom - top) * 4);
+                int captureW = right - left;
+                int captureH = bottom - top;
+                // Zero-readback VRAM-to-VRAM WGC fast path: when a single verified-opaque WGC window
+                // 100% covers the target capture region, copy directly in VRAM with ZERO CPU pixel touching!
+                if (activePresenter is { CanStageOffUiThread: true } &&
+                    WindowBackdropCapture.TryAcquireDirectGpuCandidate(handle, left, top, captureW, captureH,
+                        layoutProbed ? sceneLayout : null, out var gpuCandidate))
+                {
+                    using (gpuCandidate)
+                    {
+                        bool gpuUnchanged = compareScene && previous is { IsDirectGpu: true } &&
+                            previous.Width == captureW && previous.Height == captureH &&
+                            previous.SourceWindows.Length == 1 && previous.SourceWindows[0] == gpuCandidate.Window &&
+                            previous.DirectGpuSerial == gpuCandidate.GpuSerial;
+                        bool gpuStaged = false;
+                        bool gpuOk = gpuUnchanged;
+                        if (!gpuUnchanged)
+                        {
+                            if (stageFullAtlasOnWorker)
+                            {
+                                gpuStaged = activePresenter.StageGpuSurface(gpuCandidate.Lease.Surface,
+                                    gpuCandidate.SrcX, gpuCandidate.SrcY, captureW, captureH,
+                                    workerMinBackingW, workerMinBackingH);
+                            }
+                            else if (cardX >= left && cardY >= top && cardX + cardWidth <= left + captureW && cardY + cardHeight <= top + captureH)
+                            {
+                                gpuStaged = activePresenter.StageGpuSurface(gpuCandidate.Lease.Surface,
+                                    gpuCandidate.SrcX + (cardX - left), gpuCandidate.SrcY + (cardY - top),
+                                    cardWidth, cardHeight, workerMinBackingW, workerMinBackingH);
+                            }
+                            gpuOk = gpuStaged;
+                        }
+                        if (gpuOk)
+                        {
+                            if (GlassProfile.Enabled && gpuStaged) GlassProfile.Event("direct-gpu-copy");
+                            double gpuComposeMs = GlassProfile.Ms(composeStarted);
+                            long gpuMetricsStarted = GlassProfile.Timestamp();
+                            Metrics? gpuAnalysis = null;
+                            if (sampleMetrics)
+                            {
+                                int readX = stageFullAtlasOnWorker ? cardX - left : 0;
+                                int readY = stageFullAtlasOnWorker ? cardY - top : 0;
+                                if (activePresenter.TryReadStagedRegion(readX, readY, cardWidth, cardHeight, ref directMetricsBuffer) &&
+                                    directMetricsBuffer != null)
+                                {
+                                    gpuAnalysis = ComputeMetrics(directMetricsBuffer, cardWidth, cardHeight,
+                                        cardX, cardY, cardX, cardY, cardWidth, cardHeight, regions);
+                                }
+                            }
+                            var gpuFrame = new WindowBackdropCapture.Frame
+                            {
+                                Width = captureW,
+                                Height = captureH,
+                                PixelsBGRA = Array.Empty<byte>(),
+                                CapturedWindows = 1,
+                                ScreenX = left,
+                                ScreenY = top,
+                                LiveUpdates = true,
+                                LayoutStamp = gpuCandidate.LayoutStamp,
+                                SourceWindows = new[] { gpuCandidate.Window },
+                                IsDirectGpu = true,
+                                DirectGpuSerial = gpuCandidate.GpuSerial
+                            };
+                            return (Frame: gpuFrame, Unchanged: gpuUnchanged, Scratch: scratchBuffer, Skipped: false,
+                                ComposeMs: gpuComposeMs, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
+                                Analysis: gpuAnalysis, MetricsMs: GlassProfile.Ms(gpuMetricsStarted), StagedOnWorker: gpuStaged);
+                        }
+                    }
+                }
+                int byteCount = checked(captureW * captureH * 4);
                 var scratch = scratchBuffer?.Length != byteCount ? new byte[byteCount] : scratchBuffer;
                 // A look-ahead crop can change while the displayed card is still covered by the
                 // previous complete texture. Hold it during GPU warm-up instead of flashing lower layers.
-                var fresh = WindowBackdropCapture.CaptureAt(handle, left, top, right - left, bottom - top,
+                var fresh = WindowBackdropCapture.CaptureAt(handle, left, top, captureW, captureH,
                     outputBuffer, scratch, preservePendingScene: true, avoidBlockingSources: avoidBlockingSources,
                     // During a drag, hold the last complete texture while it still covers the card.
                     // Once the card has moved past the old atlas and warm-up exceeds the grace window,
@@ -240,7 +323,7 @@ internal sealed partial class DesktopGlassSource
                         cardX, cardY, cardWidth, cardHeight, regions)
                     : null;
                 double metricsMs = GlassProfile.Ms(metricsStarted);
-                bool unchanged = compareScene && fresh.Success && previous != null &&
+                bool unchanged = compareScene && fresh.Success && previous != null && !previous.IsDirectGpu &&
                     fresh.Width == previous.Width && fresh.Height == previous.Height &&
                     PixelsEqualFast(fresh.PixelsBGRA, previous.PixelsBGRA);
                 bool stagedOnWorker = false;
@@ -273,7 +356,7 @@ internal sealed partial class DesktopGlassSource
             {
                 // A stationary capture may have started just before the first move; only discard
                 // if the existing complete atlas still covers the card's live position.
-                spareScenePixels = captured.Frame.PixelsBGRA;
+                if (captured.Frame.PixelsBGRA.Length > 0) spareScenePixels = captured.Frame.PixelsBGRA;
                 sceneScratchPixels = captured.Scratch;
                 retryLatestBounds = true;
                 return;
@@ -287,7 +370,8 @@ internal sealed partial class DesktopGlassSource
                 (!captured.Frame.Success && movedDuringCapture))
             {
                 if (!captured.Frame.Success && captured.Frame.PendingRegion) MarkPending("hold");
-                if (!captured.Skipped && captured.Frame.Success) spareScenePixels = captured.Frame.PixelsBGRA;
+                if (!captured.Skipped && captured.Frame.Success && captured.Frame.PixelsBGRA.Length > 0)
+                    spareScenePixels = captured.Frame.PixelsBGRA;
                 sceneScratchPixels = captured.Scratch;
                 retryLatestBounds = true;
                 return;
@@ -363,7 +447,7 @@ internal sealed partial class DesktopGlassSource
             lastPublishAt = MotionClock;
             // Static captures often contain the same compositor snapshot. Recycle
             // the unconsumed result or old scene without reuploading unchanged pixels.
-            spareScenePixels = previous?.PixelsBGRA;
+            if (previous != null && previous.PixelsBGRA.Length > 0) spareScenePixels = previous.PixelsBGRA;
             sceneScratchPixels = captured.Scratch;
             // Moving does not invalidate this snapshot: each pixel has a screen position.
             atlas = frame; // Adopt current source/layout metadata even when pixels are identical.

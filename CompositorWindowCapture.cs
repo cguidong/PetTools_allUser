@@ -89,6 +89,8 @@ internal static class CompositorWindowCapture
     static readonly object gate = new object();
     static readonly object sharedDeviceLock = new object();
     static IDirect3DDevice? sharedCaptureDevice;
+    static int sharedDeviceGeneration;
+    internal static int SharedDeviceGeneration => Volatile.Read(ref sharedDeviceGeneration);
     static readonly Dictionary<IntPtr, Source> sources = new Dictionary<IntPtr, Source>();
     static readonly Dictionary<IntPtr, long> retryAfter = new Dictionary<IntPtr, long>();
     // Diagnostic IDs are process-local and do not expose native window handles.
@@ -170,9 +172,33 @@ internal static class CompositorWindowCapture
         frame = null;
         var source = GetOrCreateSource(hwnd);
         if (source == null) return false;
-        source.Touch(region);
+        source.Touch(region, directGpu: false);
         frame = source.Latest;
         return frame != null;
+    }
+
+    internal static bool IsSourceVerifiedOpaque(IntPtr hwnd)
+    {
+        lock (gate) return sources.TryGetValue(hwnd, out var source) && source.VerifiedOpaque;
+    }
+
+    internal static void MarkSourceVerifiedOpaque(IntPtr hwnd, bool verifiedOpaque)
+    {
+        lock (gate)
+        {
+            if (sources.TryGetValue(hwnd, out var source))
+                source.VerifiedOpaque = verifiedOpaque;
+        }
+    }
+
+    internal static bool TryAcquireDirectGpuFrame(IntPtr hwnd, out GpuFrameLease? lease, out long gpuSerial)
+    {
+        lease = null;
+        gpuSerial = 0;
+        var source = GetOrCreateSource(hwnd);
+        if (source == null || !source.VerifiedOpaque) return false;
+        source.Touch(null, directGpu: true);
+        return source.TryRetainLatestGpu(out lease, out gpuSerial);
     }
 
     // A newly starting GPU source has not failed. Do not synchronously repaint
@@ -231,6 +257,9 @@ internal static class CompositorWindowCapture
         bool disposed, inFlight, closed, firstFrameLogged, surfaceMismatchLogged, ownsDevice;
         Frame? latest;
         GpuFrameLease? latestGpu;
+        long gpuFrameSerial;
+        long directGpuUntil;
+        int verifiedOpaque;
         Region? requestedRegion;
         NativeCaptureCrop? crop;
         bool cropDisabled, fastCapture;
@@ -244,6 +273,11 @@ internal static class CompositorWindowCapture
         GraphicsCaptureSession? session;
         internal IntPtr Handle { get; }
         internal long LastUse => Interlocked.Read(ref lastUse);
+        internal bool VerifiedOpaque
+        {
+            get => Volatile.Read(ref verifiedOpaque) != 0;
+            set => Volatile.Write(ref verifiedOpaque, value ? 1 : 0);
+        }
         internal Source(IntPtr hwnd)
         {
             Handle = hwnd;
@@ -265,25 +299,65 @@ internal static class CompositorWindowCapture
             if (GlassProfile.Enabled)
                 GlassProfile.Event("capture-session " + action + " sid=" + diagnosticSource + " wid=" + diagnosticWindow + " class=" + ClassName(Handle));
         }
-        internal void Touch(Region? region)
+        internal void Touch(Region? region, bool directGpu = false)
         {
-            Volatile.Write(ref requestedRegion, region);
             long now = Environment.TickCount64;
-            if (Volatile.Read(ref fastCapture) && now >= Volatile.Read(ref contentActiveUntil) &&
-                Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
-                _ = Task.Run(() =>
-                {
-                    try
+            if (directGpu)
+            {
+                Volatile.Write(ref directGpuUntil, now + 1000);
+                if (!Volatile.Read(ref fastCapture) && Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
+                    _ = Task.Run(() =>
                     {
-                        lock (sync)
-                            if (Environment.TickCount64 >= contentActiveUntil) SetCaptureRate(false);
+                        try { lock (sync) SetCaptureRate(true); }
+                        finally { Volatile.Write(ref rateChangeScheduled, 0); }
+                    });
+            }
+            else
+            {
+                Volatile.Write(ref requestedRegion, region);
+                bool wasDirect = now < Volatile.Read(ref directGpuUntil);
+                if (wasDirect) Volatile.Write(ref directGpuUntil, 0);
+                if (wasDirect)
+                {
+                    lock (sync)
+                    {
+                        if (!disposed && !inFlight && latestGpu != null && !ReferenceEquals(latestGpu, lastCpuReadGpu))
+                        {
+                            inFlight = true;
+                            _ = Task.Run(ReadFramesAsync);
+                        }
                     }
-                    finally { Volatile.Write(ref rateChangeScheduled, 0); }
-                });
+                }
+                if (Volatile.Read(ref fastCapture) && now >= Volatile.Read(ref contentActiveUntil) &&
+                    Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
+                    _ = Task.Run(() =>
+                    {
+                        try
+                        {
+                            lock (sync)
+                                if (Environment.TickCount64 >= contentActiveUntil && Environment.TickCount64 >= Volatile.Read(ref directGpuUntil)) SetCaptureRate(false);
+                        }
+                        finally { Volatile.Write(ref rateChangeScheduled, 0); }
+                    });
+            }
             Interlocked.Exchange(ref lastUse, now);
             long previous = Interlocked.Read(ref lastSizeCheck);
             if (now - previous >= 100 && Interlocked.CompareExchange(ref lastSizeCheck, now, previous) == previous)
                 _ = Task.Run(CheckSize);
+        }
+
+        internal bool TryRetainLatestGpu(out GpuFrameLease? lease, out long serial)
+        {
+            lease = null;
+            serial = 0;
+            lock (sync)
+            {
+                if (disposed || latestGpu == null) return false;
+                if (!latestGpu.Retain()) return false;
+                lease = latestGpu;
+                serial = Interlocked.Read(ref gpuFrameSerial);
+                return true;
+            }
         }
 
         void CheckSize()
@@ -324,7 +398,7 @@ internal static class CompositorWindowCapture
             }
             Volatile.Write(ref closed, true);
             Volatile.Write(ref lastError, error.Message);
-            if (GlassProfile.Enabled) GlassProfile.Event("source-fail " + ClassName(Handle) + " " + error.GetType().Name);
+            if (GlassProfile.Enabled) GlassProfile.Event("source-fail " + ClassName(Handle) + " " + error.GetType().Name + " " + error.Message);
             if (IsDeviceLost(error)) ResetSharedDevice();
             Dispose("failure-" + error.GetType().Name, deferRelease);
         }
@@ -379,7 +453,7 @@ internal static class CompositorWindowCapture
                 }
                 newItem = CreateItem(Handle);
                 if (newItem.Size.Width <= 0 || newItem.Size.Height <= 0 || (long)newItem.Size.Width * newItem.Size.Height > PixelBudget)
-                    throw new InvalidOperationException("Window capture exceeds the pixel budget.");
+                    throw new InvalidOperationException($"Window capture size invalid: {newItem.Size.Width}x{newItem.Size.Height}.");
                 // Four buffers allow holding latestGpu in VRAM while producer & reader overlap with zero stall.
                 newPool = Direct3D11CaptureFramePool.CreateFreeThreaded(newDevice, DirectXPixelFormat.B8G8R8A8UIntNormalized, 4, newItem.Size);
                 newSession = newPool.CreateCaptureSession(newItem);
@@ -439,6 +513,7 @@ internal static class CompositorWindowCapture
         void FrameArrived(Direct3D11CaptureFramePool sender, object args)
         {
             Exception? failedEx = null;
+            bool notifyDirectGpu = false;
             lock (sync)
             {
                 if (disposed) return;
@@ -454,13 +529,26 @@ internal static class CompositorWindowCapture
                     var gpuLease = new GpuFrameLease(next);
                     var prevGpu = Interlocked.Exchange(ref latestGpu, gpuLease);
                     prevGpu?.Dispose();
-                    if (!inFlight)
+                    Interlocked.Increment(ref gpuFrameSerial);
+                    long now = Environment.TickCount64;
+                    if (VerifiedOpaque && now < Volatile.Read(ref directGpuUntil))
+                    {
+                        // Zero-readback VRAM fast path: skip CPU staging Map() entirely and signal immediately.
+                        contentActiveUntil = now + 600;
+                        notifyDirectGpu = true;
+                    }
+                    else if (!inFlight)
                     {
                         inFlight = true;
                         _ = Task.Run(ReadFramesAsync);
                     }
                 }
                 catch (Exception ex) { failedEx = ex; }
+            }
+            if (notifyDirectGpu)
+            {
+                Interlocked.Increment(ref revision);
+                ContentChanged?.Invoke();
             }
             if (failedEx != null) Fail(failedEx, deferRelease: true);
         }
@@ -710,6 +798,7 @@ internal static class CompositorWindowCapture
         {
             stale = sharedCaptureDevice;
             sharedCaptureDevice = null;
+            Interlocked.Increment(ref sharedDeviceGeneration);
         }
         // Release all active capture sources BEFORE disposing the shared D3D11 device so
         // in-flight ReadFramesAsync workers never dereference a disposed native device.
@@ -722,6 +811,35 @@ internal static class CompositorWindowCapture
                 try { await Task.Delay(250).ConfigureAwait(false); stale.Dispose(); }
                 catch { }
             });
+        }
+    }
+
+    // Returns an AddRef'd native ID3D11Device* backed by the shared WGC capture device so
+    // CompositionSurfaceGlassPresenter can perform same-device VRAM-to-VRAM CopySubresourceRegion.
+    internal static IntPtr AcquireSharedD3D11DeviceAddRef(out int generation)
+    {
+        lock (sharedDeviceLock)
+        {
+            var dev = sharedCaptureDevice;
+            if (dev == null)
+            {
+                try { sharedCaptureDevice = dev = CreateDevice(); }
+                catch { generation = Volatile.Read(ref sharedDeviceGeneration); return IntPtr.Zero; }
+            }
+            generation = Volatile.Read(ref sharedDeviceGeneration);
+            try
+            {
+                var access = dev.As<IDirect3DDxgiInterfaceAccess>();
+                try
+                {
+                    var iid = new Guid("db6f6ddb-ac77-4e88-8253-819df9bbf140"); // IID_ID3D11Device
+                    if (access.GetInterface(ref iid, out IntPtr nativeDev) >= 0 && nativeDev != IntPtr.Zero)
+                        return nativeDev;
+                }
+                finally { if (Marshal.IsComObject(access)) Marshal.ReleaseComObject(access); }
+            }
+            catch { }
+            return IntPtr.Zero;
         }
     }
 
@@ -850,6 +968,11 @@ internal static class CompositorWindowCapture
         void GetRuntimeClassName(out IntPtr value);
         void GetTrustLevel(out int value);
         bool IsBorderRequired { [return: MarshalAs(UnmanagedType.U1)] get; [param: MarshalAs(UnmanagedType.U1)] set; }
+    }
+    [ComImport, Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IDirect3DDxgiInterfaceAccess
+    {
+        [PreserveSig] int GetInterface(ref Guid iid, out IntPtr result);
     }
     [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IGraphicsCaptureItemInterop
