@@ -179,6 +179,7 @@ namespace OffWorkWidget.WinUI
                 bool targetAutomatic = mode == AppearanceMode.Automatic;
                 bool targetNight = mode == AppearanceMode.Night;
                 if (automatic == targetAutomatic && (targetAutomatic || night == targetNight)) return;
+                MarkFormDirty();
                 // Snapshot the outgoing theme before RequestedTheme swaps every
                 // built-in brush, then fade the snapshot over the new theme.
                 manualThemeCaptureActive = true;
@@ -188,7 +189,6 @@ namespace OffWorkWidget.WinUI
                     if (windowClosed) return;
                     automatic = targetAutomatic;
                     night = targetNight;
-                    MarkFormDirty();
                     ShowThemeFade(snapshot);
                     ApplyTheme();
                     StartThemeFadeAnimation();
