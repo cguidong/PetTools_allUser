@@ -62,6 +62,11 @@ internal sealed partial class DesktopGlassSource
             // scene. Abandon that pass and stop using blocking sources for a while.
             Interlocked.Increment(ref captureGeneration);
             inFlight = false;
+            // Detach reusable worker buffers so a still-running abandoned pass can never alias
+            // or overwrite the new pass's pixel/metrics buffers concurrently.
+            spareScenePixels = null;
+            sceneScratchPixels = null;
+            directMetricsBuffer = null;
             blockingCooldownUntil = MotionClock + blockingCooldown;
             // Retrying a hung source every second would pile up blocked workers.
             blockingCooldown = Math.Min(300000, blockingCooldown * 2);
@@ -148,6 +153,10 @@ internal sealed partial class DesktopGlassSource
         // Keep immutable published pixels separate from the reusable worker buffers.
         var outputBuffer = spareScenePixels;
         var scratchBuffer = sceneScratchPixels;
+        var metricsBuffer = directMetricsBuffer;
+        spareScenePixels = null;
+        sceneScratchPixels = null;
+        directMetricsBuffer = null;
         bool compareScene = left == atlasX && top == atlasY;
         ulong sceneLayout = 0;
         long sceneContent = 0;
@@ -219,14 +228,14 @@ internal sealed partial class DesktopGlassSource
                                     previousAtlasX, previousAtlasY, cardX, cardY, cardWidth, cardHeight, regions);
                             }
                             else if (activePresenter != null &&
-                                activePresenter.TryReadStagedRegion(cardX - previousAtlasX, cardY - previousAtlasY, cardWidth, cardHeight, ref directMetricsBuffer) &&
-                                directMetricsBuffer != null)
+                                activePresenter.TryReadStagedRegion(cardX - previousAtlasX, cardY - previousAtlasY, cardWidth, cardHeight, ref metricsBuffer, atlasPassId) &&
+                                metricsBuffer != null)
                             {
-                                skippedMetrics = ComputeMetrics(directMetricsBuffer, cardWidth, cardHeight,
+                                skippedMetrics = ComputeMetrics(metricsBuffer, cardWidth, cardHeight,
                                     cardX, cardY, cardX, cardY, cardWidth, cardHeight, regions);
                             }
                         }
-                        return (Frame: previous, Unchanged: true, Scratch: scratchBuffer, Skipped: true,
+                        return (Frame: previous, Unchanged: true, Scratch: scratchBuffer, MetricsBuf: metricsBuffer, Skipped: true,
                             ComposeMs: skippedCompose, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
                             Analysis: skippedMetrics, MetricsMs: GlassProfile.Ms(skippedMetricsStarted), StagedOnWorker: false);
                     }
@@ -274,10 +283,11 @@ internal sealed partial class DesktopGlassSource
                             {
                                 int readX = stageFullAtlasOnWorker ? cardX - left : 0;
                                 int readY = stageFullAtlasOnWorker ? cardY - top : 0;
-                                if (activePresenter.TryReadStagedRegion(readX, readY, cardWidth, cardHeight, ref directMetricsBuffer) &&
-                                    directMetricsBuffer != null)
+                                int readExpectedPass = gpuStaged ? pass : atlasPassId;
+                                if (activePresenter.TryReadStagedRegion(readX, readY, cardWidth, cardHeight, ref metricsBuffer, readExpectedPass) &&
+                                    metricsBuffer != null)
                                 {
-                                    gpuAnalysis = ComputeMetrics(directMetricsBuffer, cardWidth, cardHeight,
+                                    gpuAnalysis = ComputeMetrics(metricsBuffer, cardWidth, cardHeight,
                                         cardX, cardY, cardX, cardY, cardWidth, cardHeight, regions);
                                 }
                             }
@@ -295,7 +305,7 @@ internal sealed partial class DesktopGlassSource
                                 IsDirectGpu = true,
                                 DirectGpuSerial = gpuCandidate.GpuSerial
                             };
-                            return (Frame: gpuFrame, Unchanged: gpuUnchanged, Scratch: scratchBuffer, Skipped: false,
+                            return (Frame: gpuFrame, Unchanged: gpuUnchanged, Scratch: scratchBuffer, MetricsBuf: metricsBuffer, Skipped: false,
                                 ComposeMs: gpuComposeMs, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
                                 Analysis: gpuAnalysis, MetricsMs: GlassProfile.Ms(gpuMetricsStarted), StagedOnWorker: gpuStaged);
                         }
@@ -346,13 +356,14 @@ internal sealed partial class DesktopGlassSource
                             cardX - left, cardY - top, cardWidth, cardHeight, workerMinBackingW, workerMinBackingH, pass);
                     }
                 }
-                return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, Skipped: false,
+                return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, MetricsBuf: metricsBuffer, Skipped: false,
                     ComposeMs: composeMs, Pending: fresh.PendingRegion, LayoutMs: layoutMs, Probed: layoutProbed,
                     Analysis: analysis, MetricsMs: metricsMs, StagedOnWorker: stagedOnWorker);
             });
             // An abandoned pass must never publish: its scene is older than the
             // pass that replaced it.
             if (pass != captureGeneration) return;
+            directMetricsBuffer = captured.MetricsBuf;
             if (disposed || frozen || paused || !IsActive) return;
             if (!TryGetRenderBounds(out int latestX, out int latestY, out int latestWidth, out int latestHeight)) return;
             if (followMovingHost && captured.Frame.Success && captured.Frame.PendingRegion &&
@@ -381,15 +392,10 @@ internal sealed partial class DesktopGlassSource
                 return;
             }
             // Avoid running pixel luminance scans synchronously on the UI thread during high-Hz drag.
+            // IMPORTANT: Do NOT write `metrics` yet! Only commit `metrics` after pixels are verified
+            // presented on screen so text ink can never flip ahead of a failed/skipped present.
             var currentAnalysis = movedDuringCapture && FastDrag ? null : captured.Analysis;
-            bool metricsChanged = false;
-            if (currentAnalysis != null)
-            {
-                lastMetricsAt = MotionClock;
-                var previousMetrics = Volatile.Read(ref metrics);
-                metricsChanged = currentAnalysis.Differs(previousMetrics);
-                Volatile.Write(ref metrics, currentAnalysis);
-            }
+            bool metricsChanged = currentAnalysis != null && currentAnalysis.Differs(Volatile.Read(ref metrics));
             GlassProfile.Capture(captured.ComposeMs, captured.MetricsMs, captured.LayoutMs, captured.Probed,
                 captured.Pending, captured.Unchanged, captured.Skipped, captured.Frame.CapturedWindows);
             if (GlassProfile.Enabled && (captured.ComposeMs > 20 || captured.LayoutMs > 20))
@@ -399,7 +405,13 @@ internal sealed partial class DesktopGlassSource
             }
             if (captured.Skipped)
             {
-                if (metricsChanged) MetricsUpdated?.Invoke();
+                sceneScratchPixels = captured.Scratch;
+                if (currentAnalysis != null)
+                {
+                    lastMetricsAt = MotionClock;
+                    Volatile.Write(ref metrics, currentAnalysis);
+                    if (metricsChanged) MetricsUpdated?.Invoke();
+                }
                 return;
             }
             lastCaptureAt = MotionClock;
@@ -508,19 +520,25 @@ internal sealed partial class DesktopGlassSource
             }
             LastError = null;
             // The UI continuation can publish before the next render tick; do not hold a ready frame.
-            if (!captured.Unchanged || droppedUnavailable)
+            // Metrics are committed atomically inside RenderLatest() ONLY when Commit() succeeds.
+            if (!captured.Unchanged || droppedUnavailable || uploadedVersion != atlasVersion)
             {
-                bool rendered = RenderLatest();
+                bool rendered = RenderLatest(currentAnalysis);
                 if (rendered && metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil))
                 {
                     lastAppearanceAtlasVersion = atlasVersion;
                     MetricsUpdated?.Invoke();
                 }
             }
-            else if (metricsChanged)
+            else if (currentAnalysis != null && presenter is { HasPublishedSurface: true } && uploadedVersion == atlasVersion)
             {
-                lastAppearanceAtlasVersion = atlasVersion;
-                MetricsUpdated?.Invoke();
+                lastMetricsAt = MotionClock;
+                Volatile.Write(ref metrics, currentAnalysis);
+                if (metricsChanged)
+                {
+                    lastAppearanceAtlasVersion = atlasVersion;
+                    MetricsUpdated?.Invoke();
+                }
             }
         }
         catch (Exception ex)
@@ -536,11 +554,26 @@ internal sealed partial class DesktopGlassSource
                     surface.DispatcherQueue.TryEnqueue(RequestFrame);
                 else if (Volatile.Read(ref backgroundFrameWanted) != 0 &&
                     ((followMovingHost && (!TryGetRenderBounds(out int cx, out int cy, out int cw, out int ch) || !AtlasCovers(cx, cy, cw, ch))) ||
-                    (!visualDrag && MotionClock < backgroundMotionUntil &&
-                    (ScreenCaptureExperiment.Enabled || Volatile.Read(ref windowMotionDirty) != 0 || CompositorWindowCapture.Revision != capturedContentRevision || CompositorWindowCapture.Revision != startingContentRevision))) &&
-                    !disposed && !frozen && !paused && IsActive &&
-                    MotionClock - lastPassStart >= motionInterval)
-                    surface.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, RequestFrame);
+                    (!visualDrag && (MotionClock < backgroundMotionUntil || Volatile.Read(ref windowMotionDirty) != 0 ||
+                    CompositorWindowCapture.Revision != capturedContentRevision || CompositorWindowCapture.Revision != startingContentRevision ||
+                    ScreenCaptureExperiment.Enabled))) &&
+                    !disposed && !frozen && !paused && IsActive)
+                {
+                    if (MotionClock - lastPassStart >= motionInterval)
+                    {
+                        surface.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, RequestFrame);
+                    }
+                    else
+                    {
+                        // Fast <motionInterval capture finished while a newer window/content change arrived:
+                        // never drop backgroundFrameWanted; keep rendering awake and timer hot so the very next
+                        // tick consumes the pending scene cleanly.
+                        backgroundMotionUntil = Math.Max(backgroundMotionUntil, MotionClock + Math.Max(motionInterval * 4, 80));
+                        WakeRendering();
+                        if ((int)timer.Interval.TotalMilliseconds > motionInterval)
+                            timer.Interval = TimeSpan.FromMilliseconds(motionInterval);
+                    }
+                }
             }
         }
         }

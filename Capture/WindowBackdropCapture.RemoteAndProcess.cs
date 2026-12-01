@@ -101,9 +101,9 @@ internal static partial class WindowBackdropCapture
         return resolved;
     }
 
-    private static bool IsKnownCaptureOverlayWindow(IntPtr window, bool includeOtherTools = true) =>
+    private static bool IsKnownCaptureOverlayWindow(IntPtr window, bool includeOtherTools = true, int width = 0, int height = 0) =>
         OverlayFilterPolicy.IsKnownCaptureOverlayProcess(
-            TryGetWindowProcessName(window), GetWindowLong(window, -20), includeOtherTools);
+            TryGetWindowProcessName(window), GetWindowLong(window, -20), includeOtherTools, width, height);
 
     internal static bool HasTransparentCapturePixels(byte[] pixels, int validByteLength = -1) =>
         OverlayFilterPolicy.HasTransparentCapturePixels(pixels, validByteLength);

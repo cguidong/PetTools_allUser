@@ -85,6 +85,13 @@ internal static partial class WindowBackdropCapture
 
         if (abortedToDesktop || firstWindow == IntPtr.Zero) return false;
 
+        if (!GetWindowVisualBounds(firstWindow, out Rect visualBounds) ||
+            !GlassDirectGpuPolicy.RectContains(visualBounds.Left, visualBounds.Top, visualBounds.Right, visualBounds.Bottom,
+                target.Left, target.Top, target.Right, target.Bottom))
+            return false;
+
+        int firstW = visualBounds.Right - visualBounds.Left;
+        int firstH = visualBounds.Bottom - visualBounds.Top;
         int exStyle = GetWindowLong(firstWindow, -20);
         var windowClass = new StringBuilder(64);
         GetClassName(firstWindow, windowClass, windowClass.Capacity);
@@ -96,13 +103,8 @@ internal static partial class WindowBackdropCapture
             IsTrayOverflowWindow(firstWindow),
             requiresAlpha,
             OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle),
-            IsKnownCaptureOverlayWindow(firstWindow),
+            IsKnownCaptureOverlayWindow(firstWindow, width: firstW, height: firstH),
             CompositorWindowCapture.IsSourceVerifiedOpaque(firstWindow)))
-            return false;
-
-        if (!GetWindowVisualBounds(firstWindow, out Rect visualBounds) ||
-            !GlassDirectGpuPolicy.RectContains(visualBounds.Left, visualBounds.Top, visualBounds.Right, visualBounds.Bottom,
-                target.Left, target.Top, target.Right, target.Bottom))
             return false;
 
         if (!GetWindowRect(firstWindow, out Rect nativeBounds)) return false;
@@ -312,9 +314,9 @@ internal static partial class WindowBackdropCapture
                 var windowClass = new StringBuilder(64);
                 GetClassName(window, windowClass, windowClass.Capacity);
                 string classText = windowClass.ToString();
-                bool knownOverlay = IsKnownCaptureOverlayWindow(window);
                 int boundsW = bounds.Right - bounds.Left;
                 int boundsH = bounds.Bottom - bounds.Top;
+                bool knownOverlay = IsKnownCaptureOverlayWindow(window, width: boundsW, height: boundsH);
 
                 // Anti-penetration shield: when a real solid foreground application window cannot be
                 // captured live (hung app, WGC warm-up/crop/bounds timeout, Win10 WS_EX_NOREDIRECTIONBITMAP,
@@ -383,7 +385,7 @@ internal static partial class WindowBackdropCapture
                             if (Intersect(remaining, bounds, out Rect hit)) solidHits.Add(hit);
                         if (solidHits.Count > 0)
                         {
-                            GetWindowOcclusionBgra(window, out byte ob, out byte og, out byte orr);
+                            GetWindowOcclusionBgra(window, classText, out byte ob, out byte og, out byte orr);
                             foreach (Rect hit in solidHits)
                                 FillOpaqueRect(output, width, target, hit, ob, og, orr, hasTransparency);
                             paintedAny = true;
@@ -422,7 +424,39 @@ internal static partial class WindowBackdropCapture
                     // WGC publishes premultiplied BGRA in an ArrayPool buffer whose length can exceed
                     // the active frame; only inspect valid pixel bytes so zero/stale tail never forces alpha.
                     int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
-                    requiresAlpha |= OverlayFilterPolicy.HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
+                    bool hasTransparentPixels = OverlayFilterPolicy.HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
+                    bool solidNonLayered = OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
+                        exStyle, classText, boundsW, boundsH, knownOverlay, IsLayeredAlphaTransparent(window, exStyle));
+                    bool forceOpaqueWgc = false;
+                    if (hasTransparentPixels && solidNonLayered)
+                    {
+                        var (hasNonOpaqueInteriorColor, isEmptyTransparentInterior) =
+                            OverlayFilterPolicy.InspectSolidWindowWgcAlpha(frame.PixelsBGRA, frame.PixelWidth, frame.PixelHeight, validPixelBytes);
+                        if (isEmptyTransparentInterior)
+                        {
+                            // Uninitialized/all-zero (0,0,0,0) WGC surface on a solid foreground app (e.g. mid-Alt+Tab GPU reset):
+                            // NEVER let it punch a transparent hole down to lower layers!
+                            CompositorWindowCapture.RequestRefresh(window);
+                            MarkPending("empty-wgc", window);
+                            if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: false);
+                            return !preservePendingScene;
+                        }
+                        if (hasNonOpaqueInteriorColor)
+                        {
+                            // Electron/Chromium/Qt/Skia solid window wrote real RGB with A=0/A<255; Windows DWM
+                            // displays non-layered windows 100% opaquely, so composite opaquely with A=255.
+                            forceOpaqueWgc = true;
+                        }
+                        else
+                        {
+                            // Only outer 10px rounded corners have A==0; preserve crisp Win11 corner alpha.
+                            requiresAlpha = true;
+                        }
+                    }
+                    else if (hasTransparentPixels)
+                    {
+                        requiresAlpha = true;
+                    }
                     // Overlay tools and floating widgets (e.g. Thunder/迅雷 floating ball, speed balls) can expose
                     // an empty pure-black GPU surface even when visually transparent. Full-sized WS_EX_LAYERED
                     // application windows are NOT floating balls and must never be skipped as black overlays.
@@ -430,7 +464,7 @@ internal static partial class WindowBackdropCapture
                     blackOverlay = floatingToolOverlay &&
                         OverlayFilterPolicy.IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
                             0, 0, frame.PixelWidth, frame.PixelHeight, requireOpaque: false);
-                    CompositorWindowCapture.MarkSourceVerifiedOpaque(window, !requiresAlpha && !blackOverlay && !OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle) && !knownOverlay);
+                    CompositorWindowCapture.MarkSourceVerifiedOpaque(window, !requiresAlpha && !forceOpaqueWgc && !blackOverlay && !OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle) && !knownOverlay);
                     if (blackOverlay) return true;
                     {
                         // A resized HWND can expose PrintWindow's stale black backing.
@@ -464,25 +498,36 @@ internal static partial class WindowBackdropCapture
                                 return !preservePendingScene;
                             }
                         }
-                        if (!GetWindowRect(window, out Rect nativeBounds)) return true;
+                        // Reuse the consistent nativeHit rect from the start of this window pass rather than
+                        // re-querying GetWindowRect mid-drag (which shifts nativeBounds away from frameBounds
+                        // and opens a transparent slit exposing lower-layer windows).
+                        Rect nativeBounds = nativeHit;
                         var compositorCoverage = new List<Rect>();
                         // A compositor snapshot can predate a native region shrink.
                         // Transparent sources retain their antialiasing guard and alpha.
                         AddScreenCoverage(ReadWindowCoverage(window, nativeBounds.Right - nativeBounds.Left,
                             nativeBounds.Bottom - nativeBounds.Top, !requiresAlpha), nativeBounds, compositorCoverage);
                         var opaqueHits = !requiresAlpha ? new List<Rect>() : null;
+                        bool sampledTone = false;
                         foreach (Rect remaining in uncovered)
                             foreach (Rect visible in compositorCoverage)
                                 if (Intersect(remaining, visible, out Rect hit) && Intersect(hit, frameBounds, out Rect clipped))
                                 {
                                     if (requiresAlpha)
                                         CompositeTransparent(output, width, target, frame.PixelsBGRA, frame.PixelWidth, frameBounds, clipped);
-                                    else if (hasTransparency)
+                                    else if (hasTransparency || forceOpaqueWgc)
                                         CompositeOpaque(output, width, target, frame.PixelsBGRA, frame.PixelWidth, frameBounds, clipped);
                                     else
                                         for (int row = clipped.Top; row < clipped.Bottom; row++)
                                             Buffer.BlockCopy(frame.PixelsBGRA, ((row - frameBounds.Top) * frame.PixelWidth + clipped.Left - frameBounds.Left) * 4,
                                                 output, ((row - target.Top) * width + clipped.Left - target.Left) * 4, (clipped.Right - clipped.Left) * 4);
+                                    if (!sampledTone && !requiresAlpha)
+                                    {
+                                        RecordWindowSampleColor(window, frame.PixelsBGRA, frame.PixelWidth,
+                                            clipped.Left - frameBounds.Left, clipped.Top - frameBounds.Top,
+                                            clipped.Right - frameBounds.Left, clipped.Bottom - frameBounds.Top);
+                                        sampledTone = true;
+                                    }
                                     opaqueHits?.Add(clipped);
                                 }
                         hasTransparency |= requiresAlpha;
@@ -495,6 +540,17 @@ internal static partial class WindowBackdropCapture
                             var remaining = new List<Rect>();
                             foreach (Rect piece in uncovered) Subtract(piece, covered, remaining);
                             uncovered = remaining;
+                        }
+                        // Anti-penetration guard: if a solid opaque foreground window moved slightly mid-capture
+                        // so a sliver inside `bounds` remained uncovered by `frameBounds`/`compositorCoverage`,
+                        // occlude that sliver immediately instead of letting lower Z-order layers bleed through.
+                        if (!requiresAlpha && uncovered.Count > 0)
+                        {
+                            bool stillOverlapsBounds = false;
+                            foreach (Rect piece in uncovered)
+                                if (Intersect(piece, bounds, out Rect _)) { stillOverlapsBounds = true; break; }
+                            if (stillOverlapsBounds)
+                                return OccludeUncapturableWindow(isBlackOverlay: false);
                         }
                         return uncovered.Count > 0;
                     }
@@ -611,6 +667,7 @@ internal static partial class WindowBackdropCapture
                                     if (Intersect(piece, visible, out Rect hit)) trayPieces.Add(hit);
                             pieces = trayPieces;
                         }
+                        bool sampledPrintTone = false;
                         foreach (Rect piece in pieces)
                         {
                             int pLeft = Math.Max(piece.Left, Math.Max(bounds.Left, target.Left));
@@ -629,6 +686,11 @@ internal static partial class WindowBackdropCapture
                                     CopyOpaqueRow(slice, output, offset, count, hasTransparency);
                                 }
                             }
+                            if (!sampledPrintTone)
+                            {
+                                RecordWindowSampleColor(window, slice, width, pLeft - target.Left, pTop - target.Top, pRight - target.Left, pBottom - target.Top);
+                                sampledPrintTone = true;
+                            }
                         }
                         captured++;
                         foreach (Rect covered in pieces)
@@ -636,6 +698,16 @@ internal static partial class WindowBackdropCapture
                             var remainingPieces = new List<Rect>();
                             foreach (Rect remaining in uncovered) Subtract(remaining, covered, remainingPieces);
                             uncovered = remainingPieces;
+                        }
+                        // If a resized snapshot only covered part of a solid foreground window's new bounds,
+                        // occlude the newly expanded area so lower layers never bleed through.
+                        if (uncovered.Count > 0 && trayCoverage == null)
+                        {
+                            bool stillOverlapsBounds = false;
+                            foreach (Rect rem in uncovered)
+                                if (Intersect(rem, bounds, out Rect _)) { stillOverlapsBounds = true; break; }
+                            if (stillOverlapsBounds)
+                                return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
                         }
                     }
                     else if (slice == null && IsWindowAvailable(window))
@@ -769,8 +841,10 @@ internal static partial class WindowBackdropCapture
 
             for (int index = 3; index < output.Length; index += 4) output[index] = 255;
 
-            // Skip the redundant third EnumWindows+DWM pass during active drag/motion or when WGC snapshots covered all layers.
-            if (!avoidBlockingSources && (pendingRegion || captured != liveSources))
+            // Skip the redundant geometry consistency check ONLY while dragging the widget itself;
+            // when the widget is stationary and background windows are being rapidly dragged/switched,
+            // verify Z-order/geometry did not shift mid-capture so torn multi-layer frames are never published.
+            if (!CompositorWindowCapture.HostMoving && (captured >= 2 || pendingRegion || captured != liveSources))
             {
                 ulong latestLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out ulong latestOrder);
                 if (sceneOrder != latestOrder || sceneLayout != latestLayout)

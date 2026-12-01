@@ -27,7 +27,7 @@ internal sealed partial class DesktopGlassSource
     internal bool AtlasCovers(int x, int y, int width, int height)
         => atlas != null && WindowBackdropCapture.FrameCovers(atlas, x, y, width, height);
 
-    bool RenderLatest()
+    bool RenderLatest(Metrics? pendingMetrics = null)
     {
         if (disposed || frozen || paused || !IsActive || atlas == null || presenter == null || !IsWindowVisible(handle) || IsIconic(handle)) return false;
         long renderStarted = GlassProfile.Timestamp();
@@ -119,6 +119,11 @@ internal sealed partial class DesktopGlassSource
             uploadedVersion = atlasVersion;
             uploadedIsFullAtlas = visualDrag;
             stagedVersion = 0;
+        }
+        if (pendingMetrics != null)
+        {
+            lastMetricsAt = MotionClock;
+            Volatile.Write(ref metrics, pendingMetrics);
         }
         displayedX = x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
         FrameCount++;

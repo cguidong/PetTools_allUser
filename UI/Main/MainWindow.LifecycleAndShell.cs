@@ -427,6 +427,8 @@ public sealed partial class MainWindow
         privacy.EffectUnlockedChanged -= RefreshActivityShopState;
         // Exit already drained queued activity writes before native teardown.
         coinBankTimer?.Stop();
+        themeSyncTimer?.Stop();
+        themeSyncTimer = null;
         appearancePreviewWakeTimer?.Stop();
         pointerLeaveIdleTimer?.Stop();
         minimalIdlePauseTimer?.Stop();

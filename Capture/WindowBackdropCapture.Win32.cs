@@ -61,23 +61,76 @@ internal static partial class WindowBackdropCapture
                ((flags & 0x2 /* LWA_ALPHA */) != 0 && alpha < 220);
     }
 
-    // Adaptive solid occlusion surface when a real solid foreground app cannot be captured (e.g. elevated
-    // Admin window under UIPI or Win10 WS_EX_NOREDIRECTIONBITMAP): matches the window's immersive dark/light
-    // mode instead of penetrating to lower layers or flashing a pure black hole.
-    private static void GetWindowOcclusionBgra(IntPtr window, out byte b, out byte g, out byte r)
+    private static readonly object windowToneCacheLock = new();
+    private static readonly Dictionary<IntPtr, (byte B, byte G, byte R, long Tick)> windowToneCache = new();
+
+    private static void RecordWindowSampleColor(IntPtr window, byte[] pixels, int stridePixels, int left, int top, int right, int bottom)
     {
+        if (window == IntPtr.Zero || pixels == null || stridePixels <= 0 || right <= left || bottom <= top) return;
+        int stepX = Math.Max(1, (right - left) / 8);
+        int stepY = Math.Max(1, (bottom - top) / 8);
+        long sumB = 0, sumG = 0, sumR = 0;
+        int count = 0;
+        for (int y = top; y < bottom; y += stepY)
+        {
+            int row = y * stridePixels * 4;
+            for (int x = left; x < right; x += stepX)
+            {
+                int idx = row + x * 4;
+                if (idx < 0 || idx + 3 >= pixels.Length) continue;
+                sumB += pixels[idx];
+                sumG += pixels[idx + 1];
+                sumR += pixels[idx + 2];
+                count++;
+            }
+        }
+        if (count <= 0) return;
+        byte avgB = (byte)(sumB / count), avgG = (byte)(sumG / count), avgR = (byte)(sumR / count);
+        long now = Environment.TickCount64;
+        lock (windowToneCacheLock)
+        {
+            if (windowToneCache.Count >= 64 && !windowToneCache.ContainsKey(window))
+            {
+                IntPtr oldest = IntPtr.Zero;
+                long oldestTick = long.MaxValue;
+                foreach (var kv in windowToneCache)
+                    if (kv.Value.Tick < oldestTick) { oldestTick = kv.Value.Tick; oldest = kv.Key; }
+                if (oldest != IntPtr.Zero) windowToneCache.Remove(oldest);
+            }
+            windowToneCache[window] = (avgB, avgG, avgR, now);
+        }
+    }
+
+    // Adaptive solid occlusion surface when a real solid foreground app cannot be captured (e.g. elevated
+    // Admin window under UIPI, Win10 WS_EX_NOREDIRECTIONBITMAP, or mid-drag WGC crop lag):
+    // 1) Prefer the last real sampled average RGB of THIS SAME HWND so light apps on a dark OS (and dark
+    //    Electron apps on a light OS) keep their true color with zero flash;
+    // 2) Otherwise check DWMWA_USE_IMMERSIVE_DARK_MODE and only fall back to SystemTheme for Chrome/Electron
+    //    apps that omit DWM dark mode or when the DWM query fails.
+    private static void GetWindowOcclusionBgra(IntPtr window, string? className, out byte b, out byte g, out byte r)
+    {
+        long now = Environment.TickCount64;
+        lock (windowToneCacheLock)
+        {
+            if (windowToneCache.TryGetValue(window, out var cached) && now - cached.Tick < 60_000)
+            {
+                b = cached.B; g = cached.G; r = cached.R;
+                return;
+            }
+        }
+
         bool dark = false;
-        if ((DwmGetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, out int darkVal, 4) == 0 ||
-             DwmGetWindowAttribute(window, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 */, out darkVal, 4) == 0) &&
-            darkVal != 0)
+        int hr = DwmGetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, out int darkVal, 4);
+        if (hr != 0)
+            hr = DwmGetWindowAttribute(window, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 */, out darkVal, 4);
+
+        if (hr == 0 && darkVal != 0)
         {
             dark = true;
         }
-        else if (SystemTheme.IsDark())
+        else if (hr != 0 || string.Equals(className, "Chrome_WidgetWin_1", StringComparison.Ordinal))
         {
-            // Many Electron / Chromium / custom-chrome dark apps leave DWMWA_USE_IMMERSIVE_DARK_MODE unset (0);
-            // follow Windows system theme instead of flashing bright white over a dark desktop.
-            dark = true;
+            dark = SystemTheme.IsDark();
         }
         if (dark)
         {

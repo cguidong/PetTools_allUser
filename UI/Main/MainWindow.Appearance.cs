@@ -170,35 +170,64 @@ public sealed partial class MainWindow
         UpdateGlassTransition();
 
         // Defer heavy XAML RequestedTheme tree rebuilds off the glass render frame (prevents 6-7ms frame hitches)
-        // and debounce stationary rapid video/window flips.
+        // and debounce stationary rapid video/window flips — always scheduling a trailing sync so the final
+        // theme state is never dropped when rapid switching stops inside the 650ms window.
         if (!isDragging)
         {
             var theme = glassTarget > .5 ? ElementTheme.Dark : ElementTheme.Light;
-            long nowThemeMs = elapsed.ElapsedMilliseconds;
-            if ((surface.RequestedTheme != theme || hostSurface.RequestedTheme != theme) &&
-                (!settings.AutomaticAppearance || nowThemeMs - lastRequestedThemeSwitchAt >= 650))
+            if (surface.RequestedTheme != theme || hostSurface.RequestedTheme != theme)
             {
-                lastRequestedThemeSwitchAt = nowThemeMs;
-                DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                long nowThemeMs = elapsed.ElapsedMilliseconds;
+                long waitMs = settings.AutomaticAppearance ? 650 - (nowThemeMs - lastRequestedThemeSwitchAt) : 0;
+                if (waitMs <= 0)
                 {
-                    if (disposed || isDragging) return;
-                    if (surface.RequestedTheme != theme)
+                    themeSyncTimer?.Stop();
+                    lastRequestedThemeSwitchAt = nowThemeMs;
+                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, ApplyLatestRequestedTheme);
+                }
+                else
+                {
+                    if (themeSyncTimer == null)
                     {
-                        surface.RequestedTheme = theme;
-                        UiTypography.Apply(surface, theme == ElementTheme.Dark);
-                        countdownStream?.SyncSlimMetrics(theme == ElementTheme.Dark);
-                        fittedCaptionText = null;
-                        FitCaptionToColumn();
-                        FitCountdownToColumn();
+                        themeSyncTimer = DispatcherQueue.CreateTimer();
+                        themeSyncTimer.IsRepeating = false;
+                        themeSyncTimer.Tick += (_, __) =>
+                        {
+                            if (disposed || isDragging) return;
+                            lastRequestedThemeSwitchAt = elapsed.ElapsedMilliseconds;
+                            ApplyLatestRequestedTheme();
+                        };
                     }
-                    if (hostSurface.RequestedTheme != theme && surface.RequestedTheme == theme)
-                        hostSurface.RequestedTheme = theme;
-                });
+                    if (!themeSyncTimer.IsRunning)
+                    {
+                        themeSyncTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(32, waitMs));
+                        themeSyncTimer.Start();
+                    }
+                }
             }
         }
         if (desktopSource.NeedsAnimation?.Invoke() == true) desktopSource.WakeRendering();
         GlassProfile.Appearance(GlassProfile.Ms(appearanceStarted), layoutMs, 0, 0,
             textTarget, glassTarget, statsDark, settings.AutomaticAppearance);
+    }
+
+    DispatcherQueueTimer? themeSyncTimer;
+
+    void ApplyLatestRequestedTheme()
+    {
+        if (disposed || isDragging) return;
+        var latestTheme = glassTargetTone > .5 ? ElementTheme.Dark : ElementTheme.Light;
+        if (surface.RequestedTheme != latestTheme)
+        {
+            surface.RequestedTheme = latestTheme;
+            UiTypography.Apply(surface, latestTheme == ElementTheme.Dark);
+            countdownStream?.SyncSlimMetrics(latestTheme == ElementTheme.Dark);
+            fittedCaptionText = null;
+            FitCaptionToColumn();
+            FitCountdownToColumn();
+        }
+        if (hostSurface.RequestedTheme != latestTheme && surface.RequestedTheme == latestTheme)
+            hostSurface.RequestedTheme = latestTheme;
     }
 
     bool UsesCelestialLightHeading()

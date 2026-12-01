@@ -71,24 +71,114 @@ internal static class OverlayFilterPolicy
         return true;
     }
 
+    /// <summary>
+    /// Determines whether an ordinary non-layered solid application window's WGC frame should
+    /// have its interior treated as opaque (instead of letting spurious A=0/A&lt;255 GPU backbuffer
+    /// alpha from Electron/Chromium/Qt/Skia punch holes down to lower windows).
+    /// </summary>
+    internal static bool ShouldForceOpaqueWgcComposition(
+        int exStyle,
+        string? className,
+        int width,
+        int height,
+        bool isKnownCaptureOverlay,
+        bool isLayeredAlphaTransparent)
+    {
+        if (width < 160 || height < 100) return false;
+        if (isKnownCaptureOverlay || isLayeredAlphaTransparent) return false;
+        if (IsShadowWindowClass(className)) return false;
+        if ((exStyle & (WsExTransparent | WsExToolWindow | WsExNoActivate | WsExLayered | WsExNoRedirectionBitmap)) != 0)
+            return false;
+        if (string.Equals(className, "WinUIDesktopWin32WindowClass", StringComparison.Ordinal))
+            return false;
+        if (AvoidShellPrintFallback(className, windows11OrNewer: true))
+            return false;
+        return true;
+    }
+
+    /// <summary>
+    /// Classifies a WGC capture buffer that reported alpha != 255 on a solid non-layered window:
+    /// - Returns (hasZeroAlphaColor, isEmptyTransparent):
+    ///   - isEmptyTransparent: >50% of sampled interior pixels are pure (0,0,0,0) (uninitialized/reset GPU surface);
+    ///     must be occluded rather than penetrating to lower windows or painting a black hole.
+    ///   - hasZeroAlphaColor: interior contains non-black RGB with A != 255 (Skia/ANGLE/GDI A=0 backbuffer);
+    ///     must be composited opaquely (A=255) so lower windows never bleed through.
+    /// </summary>
+    internal static (bool HasNonOpaqueInteriorColor, bool IsEmptyTransparentInterior) InspectSolidWindowWgcAlpha(
+        byte[] pixels,
+        int pixelWidth,
+        int pixelHeight,
+        int validByteLength)
+    {
+        if (pixelWidth <= 0 || pixelHeight <= 0) return (false, false);
+        int limit = validByteLength >= 0 ? Math.Min(validByteLength, pixels.Length) : pixels.Length;
+        int insetX = pixelWidth > 32 ? 10 : 0;
+        int insetY = pixelHeight > 32 ? 10 : 0;
+        int left = insetX, right = pixelWidth - insetX;
+        int top = insetY, bottom = pixelHeight - insetY;
+        if (right <= left || bottom <= top) { left = 0; right = pixelWidth; top = 0; bottom = pixelHeight; }
+
+        int stepX = Math.Max(1, (right - left) / 24);
+        int stepY = Math.Max(1, (bottom - top) / 24);
+        int sampled = 0, zeroEmpty = 0, nonOpaqueWithColor = 0, nonOpaqueAny = 0;
+        for (int y = top; y < bottom; y += stepY)
+        {
+            int rowStart = y * pixelWidth * 4;
+            for (int x = left; x < right; x += stepX)
+            {
+                int idx = rowStart + x * 4;
+                if (idx + 3 >= limit) continue;
+                sampled++;
+                byte a = pixels[idx + 3];
+                if (a != 255)
+                {
+                    nonOpaqueAny++;
+                    if (pixels[idx] == 0 && pixels[idx + 1] == 0 && pixels[idx + 2] == 0 && a == 0)
+                        zeroEmpty++;
+                    else
+                        nonOpaqueWithColor++;
+                }
+            }
+        }
+        if (sampled == 0) return (false, false);
+        bool empty = zeroEmpty * 2 > sampled;
+        bool hasInteriorColor = nonOpaqueWithColor > 0 || (nonOpaqueAny > 0 && !empty);
+        return (hasInteriorColor, empty);
+    }
+
     internal static bool IsClickThroughOrOverlay(int exStyle, bool requiresAlpha, bool isKnownCaptureOverlay) =>
         (exStyle & WsExTransparent) != 0 ||
         (((exStyle & WsExToolWindow) != 0) && requiresAlpha) ||
         isKnownCaptureOverlay;
 
-    internal static bool IsKnownCaptureOverlayProcess(string? processName, int exStyle, bool includeOtherTools = true)
+    internal static bool IsKnownCaptureOverlayProcess(string? processName, int exStyle, bool includeOtherTools = true, int width = 0, int height = 0)
     {
         if (string.IsNullOrEmpty(processName)) return false;
-        return processName.Equals("AweSun", StringComparison.OrdinalIgnoreCase) ||
-            processName.StartsWith("Sunlogin", StringComparison.OrdinalIgnoreCase) ||
-            (includeOtherTools && (
-                processName.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase) ||
-                processName.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase) ||
-                processName.StartsWith("UUremote", StringComparison.OrdinalIgnoreCase) ||
-                processName.StartsWith("ToDesk", StringComparison.OrdinalIgnoreCase) ||
-                processName.StartsWith("Thunder", StringComparison.OrdinalIgnoreCase) ||
-                processName.StartsWith("Xunlei", StringComparison.OrdinalIgnoreCase) ||
-                IsDriverOrGameOverlay(processName, exStyle)));
+        // Full-sized main windows of remote-desktop / download tools (Sunlogin, ToDesk, UUremote, Thunder)
+        // are real opaque foreground windows and must NOT be skipped as transparent floating balls.
+        // Only classify them as overlays when they carry overlay/tool styles or small floating-widget bounds
+        // (or when caller omits bounds, e.g. remote-session detection).
+        bool overlayStyledOrSmall = width <= 0 || height <= 0 ||
+            (exStyle & (WsExToolWindow | WsExNoActivate | WsExTransparent)) != 0 ||
+            width < 320 || height < 240;
+
+        if (processName.Equals("AweSun", StringComparison.OrdinalIgnoreCase) ||
+            processName.StartsWith("Sunlogin", StringComparison.OrdinalIgnoreCase))
+            return overlayStyledOrSmall;
+
+        if (!includeOtherTools) return false;
+
+        if (processName.Equals("NVIDIA Overlay", StringComparison.OrdinalIgnoreCase) ||
+            processName.Equals("NVIDIA Share", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        if (processName.StartsWith("UUremote", StringComparison.OrdinalIgnoreCase) ||
+            processName.StartsWith("ToDesk", StringComparison.OrdinalIgnoreCase) ||
+            processName.StartsWith("Thunder", StringComparison.OrdinalIgnoreCase) ||
+            processName.StartsWith("Xunlei", StringComparison.OrdinalIgnoreCase))
+            return overlayStyledOrSmall;
+
+        return IsDriverOrGameOverlay(processName, exStyle);
     }
 
     internal static bool IsDriverOrGameOverlay(string processName, int exStyle)

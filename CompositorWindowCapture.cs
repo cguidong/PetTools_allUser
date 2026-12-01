@@ -259,6 +259,7 @@ internal static class CompositorWindowCapture
         GpuFrameLease? latestGpu;
         long gpuFrameSerial;
         long directGpuUntil;
+        long cpuFallbackStartedAt;
         int verifiedOpaque;
         Region? requestedRegion;
         NativeCaptureCrop? crop;
@@ -321,10 +322,14 @@ internal static class CompositorWindowCapture
                 {
                     lock (sync)
                     {
-                        if (!disposed && !inFlight && latestGpu != null && !ReferenceEquals(latestGpu, lastCpuReadGpu))
+                        if (!disposed && latestGpu != null && !ReferenceEquals(latestGpu, lastCpuReadGpu))
                         {
-                            inFlight = true;
-                            _ = Task.Run(ReadFramesAsync);
+                            Volatile.Write(ref cpuFallbackStartedAt, now);
+                            if (!inFlight)
+                            {
+                                inFlight = true;
+                                _ = Task.Run(ReadFramesAsync);
+                            }
                         }
                     }
                 }
@@ -403,7 +408,8 @@ internal static class CompositorWindowCapture
             Dispose("failure-" + error.GetType().Name, deferRelease);
         }
         internal bool IsStarting => !Volatile.Read(ref disposed) && !Volatile.Read(ref closed) &&
-            Environment.TickCount64 - createdAt < 500;
+            (Environment.TickCount64 - createdAt < 500 ||
+             (Volatile.Read(ref latest) == null && Environment.TickCount64 - Volatile.Read(ref cpuFallbackStartedAt) < 150));
         internal bool IsExpired => Volatile.Read(ref closed) || Environment.TickCount64 - Interlocked.Read(ref lastUse) >= 30000;
         internal Frame? Latest
         {
@@ -533,6 +539,15 @@ internal static class CompositorWindowCapture
                     long now = Environment.TickCount64;
                     if (VerifiedOpaque && now < Volatile.Read(ref directGpuUntil))
                     {
+                        // Invalidate any older CPU mirror so transitioning back from DirectGPU to multi-window
+                        // CPU composition never flashes a minutes-old stale frame.
+                        var oldCpu = latest;
+                        if (oldCpu != null)
+                        {
+                            Interlocked.Add(ref cachedPixels, -oldCpu.PixelCount);
+                            Volatile.Write(ref latest, null);
+                            oldCpu.Dispose();
+                        }
                         // Zero-readback VRAM fast path: skip CPU staging Map() entirely and signal immediately.
                         contentActiveUntil = now + 600;
                         notifyDirectGpu = true;

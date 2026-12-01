@@ -213,7 +213,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         }
     }
 
-    public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination)
+    public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination, int expectedPassId = 0)
     {
         if (disposed || deviceLost || width <= 0 || height <= 0 || srcX < 0 || srcY < 0) return false;
         int rowBytes = checked(width * 4);
@@ -222,6 +222,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         lock (gpuGate)
         {
             if (disposed || deviceLost || stagedTexture == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+            if (expectedPassId > 0 && stagedPassId != expectedPassId) return false;
             if (srcX + width > stagedCopyW || srcY + height > stagedCopyH) return false;
 
             if (metricsStagingTexture == IntPtr.Zero || metricsStagingW != width || metricsStagingH != height)
@@ -301,42 +302,53 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
 
         lock (gpuGate)
         {
-            if (disposed || deviceLost || d3dDevice == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
-            if (passId > 0 && passId < latestAcceptedPassId) return false;
-
-            int needW = Math.Max(copyWidth, minBackingWidth);
-            int needH = Math.Max(copyHeight, minBackingHeight);
-            if (stagedTexture == IntPtr.Zero || needW > stagedTexW || needH > stagedTexH)
-            {
-                int allocW = Math.Max(stagedTexW, (needW + 63) & ~63);
-                int allocH = Math.Max(stagedTexH, (needH + 63) & ~63);
-                if (!EnsureStagedTextureLocked(allocW, allocH)) return false;
-            }
-
-            var dstBox = new D3d11Box
-            {
-                Left = 0,
-                Top = 0,
-                Front = 0,
-                Right = (uint)copyWidth,
-                Bottom = (uint)copyHeight,
-                Back = 1
-            };
-            uint srcRowPitch = (uint)(sourceWidth * 4);
-            int startByte = checked((srcY * sourceWidth + srcX) * 4);
-            fixed (byte* basePtr = bgraPixels)
-            {
-                byte* srcPtr = basePtr + startByte;
-                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, D3d11Box*, void*, uint, uint, void>)Slot(d3dContext, ContextUpdateSubresourceSlot))
-                    (d3dContext, stagedTexture, 0, &dstBox, srcPtr, srcRowPitch, 0);
-            }
-            stagedCopyW = copyWidth;
-            stagedCopyH = copyHeight;
-            stagedPassId = passId;
-            if (passId > latestAcceptedPassId) latestAcceptedPassId = passId;
-            hasStagedFrame = true;
-            return true;
+            return StagePixelsLocked(bgraPixels, sourceWidth, sourceHeight, srcX, srcY,
+                copyWidth, copyHeight, minBackingWidth, minBackingHeight, passId);
         }
+    }
+
+    bool StagePixelsLocked(byte[] bgraPixels, int sourceWidth, int sourceHeight,
+        int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId)
+    {
+        if (disposed || deviceLost || d3dDevice == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+        if (passId > 0 && passId < latestAcceptedPassId) return false;
+        if (srcX < 0 || srcY < 0 || copyWidth <= 0 || copyHeight <= 0 ||
+            srcX + copyWidth > sourceWidth || srcY + copyHeight > sourceHeight) return false;
+        long requiredBytes = (long)sourceWidth * sourceHeight * 4;
+        if (bgraPixels.Length < requiredBytes) return false;
+
+        int needW = Math.Max(copyWidth, minBackingWidth);
+        int needH = Math.Max(copyHeight, minBackingHeight);
+        if (stagedTexture == IntPtr.Zero || needW > stagedTexW || needH > stagedTexH)
+        {
+            int allocW = Math.Max(stagedTexW, (needW + 63) & ~63);
+            int allocH = Math.Max(stagedTexH, (needH + 63) & ~63);
+            if (!EnsureStagedTextureLocked(allocW, allocH)) return false;
+        }
+
+        var dstBox = new D3d11Box
+        {
+            Left = 0,
+            Top = 0,
+            Front = 0,
+            Right = (uint)copyWidth,
+            Bottom = (uint)copyHeight,
+            Back = 1
+        };
+        uint srcRowPitch = (uint)(sourceWidth * 4);
+        int startByte = checked((srcY * sourceWidth + srcX) * 4);
+        fixed (byte* basePtr = bgraPixels)
+        {
+            byte* srcPtr = basePtr + startByte;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, D3d11Box*, void*, uint, uint, void>)Slot(d3dContext, ContextUpdateSubresourceSlot))
+                (d3dContext, stagedTexture, 0, &dstBox, srcPtr, srcRowPitch, 0);
+        }
+        stagedCopyW = copyWidth;
+        stagedCopyH = copyHeight;
+        stagedPassId = passId;
+        if (passId > latestAcceptedPassId) latestAcceptedPassId = passId;
+        hasStagedFrame = true;
+        return true;
     }
 
     public bool Commit(int offsetX, int offsetY, uint dpi, int viewWidth, int viewHeight,
@@ -351,38 +363,41 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         bool presentedNow = false;
         if (presentStagedFrame)
         {
-            bool passMismatch;
             lock (gpuGate)
             {
-                passMismatch = expectedPassId > 0 && hasStagedFrame && stagedPassId != expectedPassId;
-                if (passMismatch) hasStagedFrame = false;
-            }
-            if (!hasStagedFrame && fallbackPixels != null && fallbackSourceWidth > 0 && fallbackSourceHeight > 0)
-            {
-                if (visualDrag)
-                    StagePixels(fallbackPixels, fallbackSourceWidth, fallbackSourceHeight, 0, 0,
-                        fallbackSourceWidth, fallbackSourceHeight, fallbackSourceWidth, fallbackSourceHeight, expectedPassId);
-                else
-                    StagePixels(fallbackPixels, fallbackSourceWidth, fallbackSourceHeight,
-                        offsetX, offsetY, viewWidth, viewHeight, viewWidth, viewHeight, expectedPassId);
-            }
+                if (disposed || deviceLost || surfaceInterop == IntPtr.Zero)
+                    return false;
 
-            lock (gpuGate)
-            {
+                if (expectedPassId > 0 && hasStagedFrame && stagedPassId != expectedPassId)
+                {
+                    // If a newer pass already staged pixels, refuse to overwrite it with an older pass.
+                    if (stagedPassId > expectedPassId) return false;
+                    hasStagedFrame = false;
+                }
+                if (!hasStagedFrame && fallbackPixels != null && fallbackSourceWidth > 0 && fallbackSourceHeight > 0)
+                {
+                    if (visualDrag)
+                        StagePixelsLocked(fallbackPixels, fallbackSourceWidth, fallbackSourceHeight, 0, 0,
+                            fallbackSourceWidth, fallbackSourceHeight, fallbackSourceWidth, fallbackSourceHeight, expectedPassId);
+                    else
+                        StagePixelsLocked(fallbackPixels, fallbackSourceWidth, fallbackSourceHeight,
+                            offsetX, offsetY, viewWidth, viewHeight, viewWidth, viewHeight, expectedPassId);
+                }
+
                 if (disposed || deviceLost || surfaceInterop == IntPtr.Zero || stagedTexture == IntPtr.Zero || !hasStagedFrame)
                     return false;
 
                 int copyW = stagedCopyW;
                 int copyH = stagedCopyH;
-                bool needGrow = copyW > surfaceW || copyH > surfaceH;
-                // After returning from a drag, shrink an oversized drag-atlas surface back to exact stationary
-                // card dimensions so stationary updates always use full-surface BeginDraw(null) with zero DWM
-                // partial-rect quirks and immediately reclaim extra VRAM.
-                bool needShrink = !visualDrag && copyW > 0 && copyH > 0 && (surfaceW > copyW + 64 || surfaceH > copyH + 64);
-                if (needGrow || needShrink)
+                // In stationary mode, keep drawingSurface sized EXACTLY to (copyW, copyH) so every single
+                // stationary BeginDraw passes null (full-surface invalidation, zero partial-rect DWM caching quirks).
+                bool needResize = visualDrag
+                    ? (copyW > surfaceW || copyH > surfaceH)
+                    : (copyW > 0 && copyH > 0 && (surfaceW != copyW || surfaceH != copyH));
+                if (needResize)
                 {
-                    int targetW = needGrow ? Math.Max(surfaceW, stagedTexW) : copyW;
-                    int targetH = needGrow ? Math.Max(surfaceH, stagedTexH) : copyH;
+                    int targetW = visualDrag ? Math.Max(surfaceW, stagedTexW) : copyW;
+                    int targetH = visualDrag ? Math.Max(surfaceH, stagedTexH) : copyH;
                     var size = new Win32Size { Width = targetW, Height = targetH };
                     int rhr = ((delegate* unmanaged[Stdcall]<IntPtr, Win32Size, int>)Slot(surfaceInterop, DrawingSurfaceResizeSlot))
                         (surfaceInterop, size);
@@ -466,13 +481,15 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
             lastTransform = matrix;
             hasLastTransform = true;
         }
-        // Force DirectComposition to dirty surfaceBrush -> spriteVisual -> LiquidGlassBrush's
+        // Force DirectComposition to dirty BOTH surfaceBrush AND spriteVisual -> LiquidGlassBrush's
         // CompositionBackdropBrush whenever new pixels were drawn while stationary (matrix unchanged),
         // preventing stale glass frames after rapid black/white window switches or long idle periods.
         if (presentedNow)
         {
             presentDirtyParity = !presentDirtyParity;
-            surfaceBrush.Offset = new Vector2(presentDirtyParity ? 0.0001f : 0f, 0f);
+            float nudge = presentDirtyParity ? 0.002f : 0f;
+            surfaceBrush.Offset = new Vector2(nudge, 0f);
+            spriteVisual.Offset = new Vector3(nudge, 0f, 0f);
         }
 
         return presentedNow || hasPresentedFrame;

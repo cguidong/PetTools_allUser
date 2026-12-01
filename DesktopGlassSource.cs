@@ -434,8 +434,12 @@ internal sealed partial class DesktopGlassSource : IDisposable
                 lastRenderingTick = GlassProfile.Timestamp();
             }
             BeforeRender?.Invoke();
+            if (atlas != null && uploadedVersion != atlasVersion && !visualDrag)
+                RenderLatest();
             bool win10LiveNow = ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive;
             if (!visualDrag && !preparingWindowMove && !followMovingHost && !DragPending && !win10LiveNow &&
+                !inFlight && Volatile.Read(ref backgroundFrameWanted) == 0 && Volatile.Read(ref windowMotionDirty) == 0 &&
+                (atlas == null || uploadedVersion == atlasVersion) &&
                 pendingSince == 0 && MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
             {
                 if (atlas != null && lastAppearanceAtlasVersion != atlasVersion)

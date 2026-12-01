@@ -50,7 +50,7 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
         return false;
     }
 
-    public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination)
+    public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination, int expectedPassId = 0)
         => false;
 
     public bool Commit(int offsetX, int offsetY, uint dpi, int viewWidth, int viewHeight,

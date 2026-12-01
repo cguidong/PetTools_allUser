@@ -188,4 +188,77 @@ public sealed class OverlayFilterPolicyTests
             exStyle: 0, className: "ThunderWnd",
             width: 800, height: 600, isKnownCaptureOverlay: true, blackOverlay: false, isLayeredAlphaTransparent: false));
     }
+
+    [Fact]
+    public void KnownCaptureOverlayProcess_ProtectsLargeMainRemoteAndDownloadWindows_SkipsFloatingBalls()
+    {
+        // Full-sized Sunlogin / ToDesk / Thunder main windows are real opaque apps, NOT transparent overlays
+        Assert.False(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("SunloginClient", exStyle: 0, includeOtherTools: true, width: 1440, height: 900));
+        Assert.False(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("AweSun", exStyle: 0, includeOtherTools: true, width: 1280, height: 720));
+        Assert.False(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("ToDesk", exStyle: 0, includeOtherTools: true, width: 1280, height: 720));
+        Assert.False(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("Thunder", exStyle: 0, includeOtherTools: true, width: 1024, height: 680));
+
+        // Small floating balls or tool/no-activate/transparent overlays of those same processes ARE skipped
+        Assert.True(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("SunloginClient", exStyle: OverlayFilterPolicy.WsExLayered, includeOtherTools: true, width: 64, height: 140));
+        Assert.True(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("SunloginClient", exStyle: OverlayFilterPolicy.WsExToolWindow, includeOtherTools: true, width: 1200, height: 800));
+        Assert.True(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("Thunder", exStyle: OverlayFilterPolicy.WsExLayered, includeOtherTools: true, width: 88, height: 88));
+        Assert.True(OverlayFilterPolicy.IsKnownCaptureOverlayProcess("NVIDIA Overlay", exStyle: 0, includeOtherTools: true, width: 1920, height: 1080));
+    }
+
+    [Fact]
+    public void ShouldForceOpaqueWgcComposition_OnlyTargetsSolidNonLayeredApps()
+    {
+        // Ordinary Electron / Chromium / Qt / Win32 solid windows
+        Assert.True(OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
+            exStyle: 0, className: "Chrome_WidgetWin_1", width: 1440, height: 900,
+            isKnownCaptureOverlay: false, isLayeredAlphaTransparent: false));
+
+        // Layered / NoRedirection / WinUI / Tool / Transparent / Overlay windows keep normal alpha rules
+        Assert.False(OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
+            exStyle: OverlayFilterPolicy.WsExLayered, className: "Chrome_WidgetWin_1", width: 1440, height: 900,
+            isKnownCaptureOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.False(OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
+            exStyle: OverlayFilterPolicy.WsExNoRedirectionBitmap, className: "WinUIDesktopWin32WindowClass", width: 1000, height: 700,
+            isKnownCaptureOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.False(OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
+            exStyle: OverlayFilterPolicy.WsExToolWindow, className: "Chrome_WidgetWin_1", width: 1000, height: 700,
+            isKnownCaptureOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.False(OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
+            exStyle: 0, className: "Chrome_WidgetWin_1", width: 1000, height: 700,
+            isKnownCaptureOverlay: true, isLayeredAlphaTransparent: false));
+    }
+
+    [Fact]
+    public void InspectSolidWindowWgcAlpha_DistinguishesEmptyGpuSurface_ZeroAlphaColor_AndRoundedCorners()
+    {
+        const int w = 64, h = 64;
+        // 1. All-zero (0,0,0,0) uninitialized WGC frame -> empty transparent interior (must occlude)
+        var emptyBuf = new byte[w * h * 4];
+        var rEmpty = OverlayFilterPolicy.InspectSolidWindowWgcAlpha(emptyBuf, w, h, emptyBuf.Length);
+        Assert.True(rEmpty.IsEmptyTransparentInterior);
+
+        // 2. Real dark/light RGB with A=0 (Electron/Skia backbuffer quirk) -> force opaque
+        var zeroAlphaColor = new byte[w * h * 4];
+        for (int i = 0; i < zeroAlphaColor.Length; i += 4)
+        {
+            zeroAlphaColor[i] = 24; zeroAlphaColor[i + 1] = 24; zeroAlphaColor[i + 2] = 24; zeroAlphaColor[i + 3] = 0;
+        }
+        var rColor = OverlayFilterPolicy.InspectSolidWindowWgcAlpha(zeroAlphaColor, w, h, zeroAlphaColor.Length);
+        Assert.False(rColor.IsEmptyTransparentInterior);
+        Assert.True(rColor.HasNonOpaqueInteriorColor);
+
+        // 3. Solid opaque interior (A=255) with transparent 8px outer corners -> preserve rounded corners
+        var roundedCorners = new byte[w * h * 4];
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++)
+            {
+                bool corner = (x < 8 && y < 8) || (x >= w - 8 && y < 8) || (x < 8 && y >= h - 8) || (x >= w - 8 && y >= h - 8);
+                int idx = (y * w + x) * 4;
+                roundedCorners[idx] = 240; roundedCorners[idx + 1] = 240; roundedCorners[idx + 2] = 240;
+                roundedCorners[idx + 3] = corner ? (byte)0 : (byte)255;
+            }
+        var rCorners = OverlayFilterPolicy.InspectSolidWindowWgcAlpha(roundedCorners, w, h, roundedCorners.Length);
+        Assert.False(rCorners.IsEmptyTransparentInterior);
+        Assert.False(rCorners.HasNonOpaqueInteriorColor);
+    }
 }

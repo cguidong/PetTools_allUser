@@ -28,7 +28,7 @@ internal interface IGlassPresenter : IDisposable
         int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0);
 
     // Reads back ONLY the small card region from staged VRAM texture for 200ms adaptive-ink luminance.
-    bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination);
+    bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination, int expectedPassId = 0);
 
     // Publishes staged pixels (if presentStagedFrame) and updates the screen-anchored sampling transform.
     // Must be called on the UI thread so BeginDraw/EndDraw and CompositionSurfaceBrush.TransformMatrix commit together.
