@@ -19,6 +19,7 @@ internal static partial class WindowBackdropCapture
         internal readonly bool AllowPendingFill;
         internal readonly bool AllowPrintFallback;
         internal readonly List<IntPtr> SourceWindows = new();
+        internal readonly StringBuilder ClassBuffer = new(64);
         internal List<Rect> Uncovered;
         internal int Captured;
         internal int LiveSources;
@@ -45,9 +46,9 @@ internal static partial class WindowBackdropCapture
 
         internal void MarkPending(string reason, IntPtr source)
         {
-            var text = new StringBuilder(64);
-            if (GetClassName(source, text, text.Capacity) <= 0) text.Append("?");
-            LastPendingReason = reason + ":" + text;
+            ClassBuffer.Clear();
+            if (GetClassName(source, ClassBuffer, ClassBuffer.Capacity) <= 0) ClassBuffer.Append("?");
+            LastPendingReason = reason + ":" + ClassBuffer;
             PendingRegion = true;
         }
     }
@@ -109,9 +110,9 @@ internal static partial class WindowBackdropCapture
         if (!OverlapsAny(ctx.Uncovered, bounds)) return true;
 
         int exStyle = GetWindowLong(window, -20);
-        var windowClass = new StringBuilder(64);
-        GetClassName(window, windowClass, windowClass.Capacity);
-        string classText = windowClass.ToString();
+        ctx.ClassBuffer.Clear();
+        GetClassName(window, ctx.ClassBuffer, ctx.ClassBuffer.Capacity);
+        string classText = ctx.ClassBuffer.ToString();
         int boundsW = bounds.Right - bounds.Left;
         int boundsH = bounds.Bottom - bounds.Top;
         bool knownOverlay = IsKnownCaptureOverlayWindow(window, width: boundsW, height: boundsH);

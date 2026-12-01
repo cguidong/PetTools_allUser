@@ -41,10 +41,27 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
     static readonly Guid IidCompositorInterop = new("FAB19398-6D19-4D8A-B752-8F096C396069");
     static readonly Guid IidCompositionDrawingSurfaceInterop = new("2D6355C2-AD57-4EAE-92E4-4C3EFF65D578");
 
+    void OnRenderingDeviceReplaced(CompositionGraphicsDevice sender, RenderingDeviceReplacedEventArgs args)
+    {
+        if (disposed) return;
+        lock (gpuGate)
+        {
+            deviceLost = true;
+            hasStagedFrame = false;
+            hasPresentedFrame = false;
+        }
+        // Discard the dead eGPU/TDR shared D3D11 device immediately so recovery binds to the surviving adapter.
+        CompositorWindowCapture.ResetSharedDevice();
+        try { App.RecordEvent("glass-rendering-device-replaced"); } catch { }
+        DeviceLostDetected?.Invoke();
+    }
+
     bool TryRecoverDeviceOnUiThread()
     {
         try
         {
+            // Always reset the shared WGC D3D11 device first so recovery never re-acquires a removed eGPU device.
+            CompositorWindowCapture.ResetSharedDevice();
             lock (gpuGate)
             {
                 ReleaseGpuResourcesLocked();
@@ -224,6 +241,8 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
             }
             drawingSurface = newSurface;
             graphicsDevice = newGfxDev;
+            newGfxDev.RenderingDeviceReplaced += OnRenderingDeviceReplaced;
+            if (oldGfxDev != null) { try { oldGfxDev.RenderingDeviceReplaced -= OnRenderingDeviceReplaced; } catch { } }
 
             if (surfaceBrush == null)
             {
@@ -284,7 +303,8 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
         try { if (spriteVisual != null) { spriteVisual.Brush = null; spriteVisual.Dispose(); } } catch { }
         try { if (surfaceBrush != null) { surfaceBrush.Surface = null; surfaceBrush.Dispose(); } } catch { }
         try { drawingSurface?.Dispose(); } catch { }
-        try { graphicsDevice?.Dispose(); } catch { }
+        try { if (graphicsDevice != null) { graphicsDevice.RenderingDeviceReplaced -= OnRenderingDeviceReplaced; graphicsDevice.Dispose(); } } catch { }
+        DeviceLostDetected = null;
         spriteVisual = null;
         surfaceBrush = null;
         drawingSurface = null;

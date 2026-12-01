@@ -13,6 +13,7 @@ internal static partial class WindowBackdropCapture
     {
         candidate = default;
         if (!AllowBorderlessWgc || ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled) return false;
+        if (!CompositorWindowCapture.HasAnyVerifiedOpaqueSource) return false;
         if (width <= 0 || height <= 0 || (long)width * height > 8_000_000) return false;
 
         var target = new Rect(targetX, targetY, checked(targetX + width), checked(targetY + height));
@@ -41,6 +42,7 @@ internal static partial class WindowBackdropCapture
         }, IntPtr.Zero);
 
         if (abortedToDesktop || firstWindow == IntPtr.Zero) return false;
+        if (!CompositorWindowCapture.IsSourceVerifiedOpaque(firstWindow)) return false;
 
         // Inset 12px from visualBounds so Win11 8px rounded corners never bypass alpha compositing,
         // while the solid interior of Chrome/Edge/VS Code/Explorer/Win32 apps runs pure VRAM-to-VRAM.

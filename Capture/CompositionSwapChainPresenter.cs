@@ -55,6 +55,18 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     public bool IsHardwareSwapChain => !disposed && !deviceLost && d3dDevice != IntPtr.Zero && drawingSurface != null;
     public bool HasPublishedSurface => hasPresentedFrame && !disposed && !deviceLost;
     public bool CanStageOffUiThread => !disposed && !deviceLost && d3dDevice != IntPtr.Zero;
+    internal event Action? DeviceLostDetected;
+
+    internal void MarkDeviceLostForDisplayReset()
+    {
+        if (disposed) return;
+        lock (gpuGate)
+        {
+            deviceLost = true;
+            hasStagedFrame = false;
+            hasPresentedFrame = false;
+        }
+    }
 
     private CompositionSwapChainPresenter() { }
 
@@ -364,15 +376,14 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
 
         int copyW = stagedCopyW;
         int copyH = stagedCopyH;
-        // In stationary mode, keep drawingSurface sized EXACTLY to (copyW, copyH) so every single
-        // stationary BeginDraw passes null (full-surface invalidation, zero partial-rect DWM caching quirks).
-        bool needResize = visualDrag
-            ? (copyW > surfaceW || copyH > surfaceH)
-            : (copyW > 0 && copyH > 0 && (surfaceW != copyW || surfaceH != copyH));
+        // High-water-mark drawingSurface across drag start/stop so releasing a drag never triggers a synchronous
+        // DirectComposition GPU surface reallocation hitch; TrimBuffers() shrinks oversized surfaces on pause/idle.
+        // In stationary mode, BeginDraw STILL passes null (full-surface invalidation) so DWM never caches stale pixels.
+        bool needResize = copyW > surfaceW || copyH > surfaceH;
         if (needResize)
         {
-            int targetW = visualDrag ? Math.Max(surfaceW, stagedTexW) : copyW;
-            int targetH = visualDrag ? Math.Max(surfaceH, stagedTexH) : copyH;
+            int targetW = visualDrag ? Math.Max(surfaceW, stagedTexW) : Math.Max(surfaceW, copyW);
+            int targetH = visualDrag ? Math.Max(surfaceH, stagedTexH) : Math.Max(surfaceH, copyH);
             var size = new Win32Size { Width = targetW, Height = targetH };
             int rhr = ((delegate* unmanaged[Stdcall]<IntPtr, Win32Size, int>)Slot(surfaceInterop, DrawingSurfaceResizeSlot))
                 (surfaceInterop, size);
@@ -389,9 +400,10 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
         Guid dxgiSurfIid = IidIdxgiSurface;
         IntPtr dxgiSurface = IntPtr.Zero;
         Win32Point updateOffset;
-        // Pass null updateRect on initial/resized/exact-size draws so DirectComposition invalidates the full surface.
+        // Always pass null updateRect when stationary, initial, resized, or full-size so DirectComposition
+        // invalidates the entire surface cleanly with zero partial-rect DWM caching quirks.
         var updateRect = new Win32Rect { Left = 0, Top = 0, Right = copyW, Bottom = copyH };
-        Win32Rect* rectPtr = (!hasPresentedFrame || (copyW == surfaceW && copyH == surfaceH)) ? null : &updateRect;
+        Win32Rect* rectPtr = (!visualDrag || !hasPresentedFrame || (copyW == surfaceW && copyH == surfaceH)) ? null : &updateRect;
         int bhr = ((delegate* unmanaged[Stdcall]<IntPtr, Win32Rect*, Guid*, IntPtr*, Win32Point*, int>)Slot(surfaceInterop, DrawingSurfaceBeginDrawSlot))
             (surfaceInterop, rectPtr, &dxgiSurfIid, &dxgiSurface, &updateOffset);
         if (bhr < 0 && rectPtr != null)

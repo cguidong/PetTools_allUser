@@ -6,11 +6,11 @@ namespace OffWorkWidget;
 // adaptive atlas prefetch runway and critically-damped optical glare spring.
 public static class GlassDragPrefetchPolicy
 {
-    public const int DefaultMovingMarginPx = 224;
+    public const int DefaultMovingMarginPx = 256;
     public const int DxgiWin10MovingMarginPx = 256;
     public const int GdiWin10MovingMarginPx = 144;
     public const int MinEdgeGuardPx = 72;
-    public const int MaxEdgeGuardPx = 168;
+    public const int MaxEdgeGuardPx = 192;
 
     public static int ComputeMovingMarginPx(bool dxgiWin10, bool gdiWin10Fallback) =>
         gdiWin10Fallback ? GdiWin10MovingMarginPx : (dxgiWin10 ? DxgiWin10MovingMarginPx : DefaultMovingMarginPx);

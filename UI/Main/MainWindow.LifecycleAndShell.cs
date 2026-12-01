@@ -214,6 +214,61 @@ public sealed partial class MainWindow
         }
     }
 
+    DispatcherQueueTimer? dwmRecoveryTimer;
+
+    void ReapplyDwmWindowAttributes()
+    {
+        if (disposed || exiting || hwnd == IntPtr.Zero) return;
+        try
+        {
+            int noBorder = -2, ncRenderingDisabled = 1, doNotRound = 1;
+            DwmSetWindowAttribute(hwnd, 34, ref noBorder, 4); // DWMWA_BORDER_COLOR = NONE
+            DwmSetWindowAttribute(hwnd, 33, ref doNotRound, 4); // DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND
+            DwmSetWindowAttribute(hwnd, 2, ref ncRenderingDisabled, 4); // DWMWA_NCRENDERING_POLICY = DISABLED
+            var margins = new GlassMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            DwmExtendFrameIntoClientArea(hwnd, ref margins);
+        }
+        catch { }
+    }
+
+    void ReapplyDwmWindowTransparency(bool recreateGlassBrush)
+    {
+        if (disposed || exiting) return;
+        ReapplyDwmWindowAttributes();
+        glass.RecoverAfterGpuOrDwmReset(backdropCard, recreateBrush: recreateGlassBrush);
+        if (recreateGlassBrush && stats.Background == statsGlass)
+            stats.Background = null;
+        surfaceClipBounds = null;
+        if (!isDragging && !layoutTransitionActive && !petTransitionActive && !stealthTransitionActive)
+            UpdateRenderViewport();
+        else
+            ClearTransparentHostBackground();
+        UpdateAppearance();
+    }
+
+    void ScheduleDwmTransparencyRecovery(bool recreateGlassBrush)
+    {
+        if (disposed || exiting) return;
+        ReapplyDwmWindowTransparency(recreateGlassBrush);
+        // eGPU hot-unplug often finishes migrating DWM from eGPU -> iGPU 200-350ms AFTER the initial
+        // WM_DISPLAYCHANGE / RenderingDeviceReplaced event. Schedule one trailing recovery pass so
+        // DWM transparency and LiquidGlassBrush never remain stuck with a black border ring.
+        if (dwmRecoveryTimer == null)
+        {
+            dwmRecoveryTimer = DispatcherQueue.CreateTimer();
+            dwmRecoveryTimer.IsRepeating = false;
+            dwmRecoveryTimer.Tick += (_, __) =>
+            {
+                if (disposed || exiting) return;
+                ReapplyDwmWindowTransparency(recreateGlassBrush: true);
+                desktopSource.Capture();
+            };
+        }
+        dwmRecoveryTimer.Stop();
+        dwmRecoveryTimer.Interval = TimeSpan.FromMilliseconds(350);
+        dwmRecoveryTimer.Start();
+    }
+
     void OnSessionChanged(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
         if (args.Message.MessageId == 0x001E /* WM_TIMECHANGE */)
@@ -222,24 +277,38 @@ public sealed partial class MainWindow
             DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Refresh(); });
             return;
         }
-        if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ || args.Message.MessageId == 0x02E0 /* WM_DPICHANGED */)
+        if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ ||
+            args.Message.MessageId == 0x02E0 /* WM_DPICHANGED */ ||
+            args.Message.MessageId == 0x031E /* WM_DWMCOMPOSITIONCHANGED */)
         {
-            bool displayChanged = args.Message.MessageId == 0x007E;
-            if (displayChanged)
+            bool displayOrDwmChanged = args.Message.MessageId != 0x02E0;
+            if (displayOrDwmChanged)
             {
-                CompositorWindowCapture.ReleaseAll();
+                // On eGPU hot-unplug or DWM restart, discard the dead shared D3D11 device so WGC
+                // and CompositionSwapChainPresenter re-bind cleanly onto the surviving GPU adapter.
+                CompositorWindowCapture.ResetSharedDevice();
                 ScreenCaptureExperiment.Release();
             }
-            desktopSource.NotifyDpiChanged();
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (disposed || exiting) return;
+                if (displayOrDwmChanged)
+                {
+                    desktopSource.NotifyDisplayOrGpuReset();
+                    ScheduleDwmTransparencyRecovery(recreateGlassBrush: true);
+                }
+                else
+                {
+                    desktopSource.NotifyDpiChanged();
+                    ReapplyDwmWindowAttributes();
+                }
                 if (!isDragging && !layoutTransitionActive && !petTransitionActive && !stealthTransitionActive)
                 {
                     ApplyWidgetSize();
+                    surfaceClipBounds = null;
                     UpdateRenderViewport();
                 }
-                if (displayChanged) EnsureWidgetOnScreen();
+                if (displayOrDwmChanged) EnsureWidgetOnScreen();
             });
             return;
         }
@@ -465,6 +534,8 @@ public sealed partial class MainWindow
 
         layoutTransitionActive = false; layoutTransitionClock.Stop(); CompositionTarget.Rendering -= AnimateLayoutTransition;
         timer?.Stop();
+        dwmRecoveryTimer?.Stop();
+        themeSyncTimer?.Stop();
         startupRevealTimer?.Stop();
         scalePreviewSettleTimer?.Stop();
         scalePreviewThrottleTimer?.Stop();

@@ -25,7 +25,7 @@ public sealed class GlassDragPrefetchPolicyTests
             GlassDragPrefetchPolicy.ComputeEdgeGuardPx(double.NaN, 224));
         Assert.Equal(112, GlassDragPrefetchPolicy.ComputeEdgeGuardPx(1500, 224));
         Assert.Equal(GlassDragPrefetchPolicy.MaxEdgeGuardPx,
-            GlassDragPrefetchPolicy.ComputeEdgeGuardPx(5000, 224));
+            GlassDragPrefetchPolicy.ComputeEdgeGuardPx(5000, 256));
         Assert.Equal(112, GlassDragPrefetchPolicy.ComputeEdgeGuardPx(5000, 144));
     }
 

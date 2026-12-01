@@ -36,12 +36,17 @@ internal sealed partial class DesktopGlassSource
         if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return false;
         if (followMovingHost) ObserveWindowMotion(x, y);
         int offsetX = x - atlasX, offsetY = y - atlasY;
-        if (offsetX < 0 || offsetY < 0 || offsetX + w > atlas.Width || offsetY + h > atlas.Height)
+        bool outOfAtlas = offsetX < 0 || offsetY < 0 || offsetX + w > atlas.Width || offsetY + h > atlas.Height;
+        if (outOfAtlas)
         {
-            // Keep the last complete frame until the new screen region arrives.
-            // Clearing here exposes the black shader input with stale dark text.
+            // Trigger immediate recapture for the new region. During active drag, if the atlas is at least
+            // card-sized, clamp (offsetX, offsetY) to the nearest valid edge so the un-clamped axis keeps
+            // gliding smoothly at full display Hz instead of freezing both axes until the worker returns.
             Capture();
-            return false;
+            if (!visualDrag || !presenter.HasPublishedSurface || atlas.Width < w || atlas.Height < h)
+                return false;
+            offsetX = Math.Clamp(offsetX, 0, atlas.Width - w);
+            offsetY = Math.Clamp(offsetY, 0, atlas.Height - h);
         }
         bool needsPresent = !presenter.HasPublishedSurface ||
             uploadedVersion != atlasVersion ||
@@ -125,7 +130,7 @@ internal sealed partial class DesktopGlassSource
             lastMetricsAt = MotionClock;
             Volatile.Write(ref metrics, pendingMetrics);
         }
-        displayedX = x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
+        displayedX = outOfAtlas ? int.MinValue : x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
         FrameCount++;
         long appearanceStarted = GlassProfile.Timestamp();
         if (FrameCount <= 2 || (!visualDrag && MotionClock >= backgroundMotionUntil))

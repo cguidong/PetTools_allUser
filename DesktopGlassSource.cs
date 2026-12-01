@@ -190,10 +190,48 @@ internal sealed partial class DesktopGlassSource : IDisposable
     internal string? LastError { get; private set; }
     internal Action? FrameUpdated;
     internal Action? MetricsUpdated;
+    internal Action? GpuDeviceRecovered;
     internal bool IsActive { get; private set; }
+    internal bool IsBackgroundMoving => MotionClock < backgroundMotionUntil;
     internal bool DragPending { get; set; }
     internal bool UploadedAtlasThisFrame { get; private set; }
     internal void NotifyDpiChanged() => RefreshDisplayMetrics();
+
+    internal void NotifyDisplayOrGpuReset()
+    {
+        if (disposed) return;
+        RefreshDisplayMetrics();
+        if (presenter is CompositionSwapChainPresenter swapPresenter)
+            swapPresenter.MarkDeviceLostForDisplayReset();
+        uploadedVersion = 0;
+        stagedVersion = 0;
+        displayedX = int.MinValue;
+        hasCapturedSceneStamp = false;
+        if (IsActive && !paused && !frozen)
+        {
+            WakeRendering();
+            RequestFrame();
+        }
+    }
+
+    void OnPresenterDeviceLost()
+    {
+        if (disposed) return;
+        dispatcher.TryEnqueue(DispatcherQueuePriority.High, () =>
+        {
+            if (disposed) return;
+            uploadedVersion = 0;
+            stagedVersion = 0;
+            displayedX = int.MinValue;
+            hasCapturedSceneStamp = false;
+            GpuDeviceRecovered?.Invoke();
+            if (IsActive && !paused && !frozen)
+            {
+                WakeRendering();
+                RequestFrame();
+            }
+        });
+    }
     internal double Luminance => Volatile.Read(ref metrics).Luminance;
     internal double TextLuminance => Volatile.Read(ref metrics).TextLuminance;
     internal double? TextRegionLuminance => Volatile.Read(ref metrics).TextRegionLuminance;
@@ -381,8 +419,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
         if (disposed || IsActive) return;
         RefreshDisplayMetrics();
         surface.Children.Insert(0, image);
-        presenter = CompositionSwapChainPresenter.TryCreate(image);
-        if (presenter == null)
+        var swapPresenter = CompositionSwapChainPresenter.TryCreate(image);
+        if (swapPresenter == null)
         {
             presenter = new WriteableBitmapGlassPresenter();
             presenter.Attach(image);
@@ -390,6 +428,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
         }
         else
         {
+            swapPresenter.DeviceLostDetected += OnPresenterDeviceLost;
+            presenter = swapPresenter;
             if (GlassProfile.Enabled) GlassProfile.Event("glass-presenter=d3d11-composition-surface");
         }
         SynchronizeGeometry();
@@ -519,7 +559,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
         presenter?.Dispose();
         presenter = null;
         BeforeRender = null;
-        FrameUpdated = MetricsUpdated = null;
+        FrameUpdated = MetricsUpdated = GpuDeviceRecovered = null;
         metrics = Metrics.None;
         spareScenePixels = sceneScratchPixels = directMetricsBuffer = null;
         surface.Children.Remove(image);

@@ -171,10 +171,10 @@ internal static unsafe class DxgiDesktopCapture
                                             copiedDirectly = true;
                                         }
                                         // Refresh full-screen backup texture on first frame, format/size change,
-                                        // active drag (prevents 250ms time-travel over 30fps video on timeout), or every 250ms.
+                                        // active drag (capped to 20Hz to avoid 33MB 4K copies every 4ms), or every 250ms.
                                         if (!hasValidDesktopFrame || lastDesktopTex == IntPtr.Zero ||
                                             lastDesktopTexW != desktopW || lastDesktopTexH != desktopH || lastDesktopTexFormat != desktopFormat ||
-                                            CompositorWindowCapture.HostMoving || !copiedDirectly ||
+                                            (CompositorWindowCapture.HostMoving && now - lastFullCopyTick >= 50) || !copiedDirectly ||
                                             now - lastFullCopyTick >= 250)
                                         {
                                             EnsureDesktopCopyLocked(desktopW, desktopH, desktopFormat);

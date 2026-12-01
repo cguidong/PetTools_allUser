@@ -110,9 +110,11 @@ internal static partial class CompositorWindowCapture
     internal static volatile int TargetFrameIntervalMs = FastFrameIntervalMilliseconds;
     static readonly Timer reaper = new Timer(_ => Reap(), null, 1000, 1000);
     static long cachedPixels;
+    static int verifiedOpaqueCount;
     static string? lastError;
     static long revision;
 
+    internal static bool HasAnyVerifiedOpaqueSource => Volatile.Read(ref verifiedOpaqueCount) > 0;
     internal static long Revision => Interlocked.Read(ref revision);
     internal static event Action? ContentChanged;
     internal static string? LastError => Volatile.Read(ref lastError);

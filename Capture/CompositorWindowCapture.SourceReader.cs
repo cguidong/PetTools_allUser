@@ -1,5 +1,6 @@
 using System;
 using System.Buffers;
+using System.Diagnostics;
 using System.Threading;
 using System.Threading.Tasks;
 using Windows.Graphics.Capture;
@@ -92,8 +93,13 @@ internal static partial class CompositorWindowCapture
                     }
                     int nativeFast = Math.Clamp(TargetFrameIntervalMs, 4, FrameIntervalMilliseconds);
                     int interval = refreshRequested ? 0 : (fast ? nativeFast : FrameIntervalMilliseconds);
-                    int delay = interval <= 0 ? 0 : (int)Math.Max(0, interval - (Environment.TickCount64 - lastRead));
-                    if (delay > 0) await Task.Delay(delay);
+                    // Use Stopwatch (sub-ms monotonic clock) instead of Environment.TickCount64 (15.625ms OS tick)
+                    // so 120Hz/144Hz/165Hz/240Hz displays never suffer 15ms quantization stalls during video/scroll/drag.
+                    double elapsedMs = lastReadStamp == 0
+                        ? interval
+                        : (Stopwatch.GetTimestamp() - lastReadStamp) * 1000.0 / Stopwatch.Frequency;
+                    int delay = interval <= 0 ? 0 : (int)Math.Ceiling(interval - elapsedMs);
+                    if (delay >= 2) await Task.Delay(delay);
                     lock (sync)
                     {
                         if (disposed) return;
@@ -102,7 +108,7 @@ internal static partial class CompositorWindowCapture
                         gpuSnapshot = cur;
                         lastCpuReadGpu = cur;
                         regionRefresh = false;
-                        lastRead = Environment.TickCount64;
+                        lastReadStamp = Stopwatch.GetTimestamp();
                     }
                     using (gpuSnapshot)
                     {

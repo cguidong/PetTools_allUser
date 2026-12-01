@@ -18,7 +18,7 @@ internal sealed class GlassBackdrop : IDisposable
     private double hoverAngleOffset, hoverFactorBonus;
     private double dragAngleOffset, dragFactorBonus;
     private double opticalScale = -1;
-    internal LiquidGlassBrush Brush { get; }
+    internal LiquidGlassBrush Brush { get; private set; }
     internal bool IsAnimating =>
         glareAngle != glareTargetAngle || glareFactor != glareTargetFactor ||
         Math.Abs(glareAngleVel) > 0.01 || Math.Abs(glareFactorVel) > 0.005;
@@ -59,6 +59,56 @@ internal sealed class GlassBackdrop : IDisposable
     internal static GlassBackdrop Apply(Window window, Border card)
     {
         return new GlassBackdrop(window, card);
+    }
+
+    // Re-binds TransparentTintBackdrop and optionally rebuilds LiquidGlassBrush on the new Compositor
+    // after an eGPU disconnect, GPU TDR, or DWM composition reset so the outer bevel/guard ring never
+    // turns opaque black.
+    internal void RecoverAfterGpuOrDwmReset(Border card, bool recreateBrush)
+    {
+        if (disposed) return;
+        try
+        {
+            window.SystemBackdrop = null;
+            window.SystemBackdrop = new WinUIEx.TransparentTintBackdrop(Windows.UI.Color.FromArgb(0, 0, 0, 0));
+        }
+        catch { }
+
+        if (recreateBrush)
+        {
+            var prev = Brush;
+            var fresh = new LiquidGlassBrush
+            {
+                BlurAmount = prev.BlurAmount,
+                RefThickness = prev.RefThickness,
+                RefFactor = prev.RefFactor,
+                RefDispersion = prev.RefDispersion,
+                GlareRange = prev.GlareRange,
+                GlareHardness = prev.GlareHardness,
+                GlareFactor = prev.GlareFactor,
+                GlareAngle = prev.GlareAngle,
+                GlareConvergence = prev.GlareConvergence,
+                GlareOppositeFactor = prev.GlareOppositeFactor,
+                RefFresnelRange = prev.RefFresnelRange,
+                RefFresnelHardness = prev.RefFresnelHardness,
+                RefFresnelFactor = prev.RefFresnelFactor,
+                ShapeRadius = prev.ShapeRadius,
+                ShapeRoundness = prev.ShapeRoundness,
+                TintR = prev.TintR,
+                TintG = prev.TintG,
+                TintB = prev.TintB,
+                TintA = prev.TintA
+            };
+            Brush = fresh;
+            opticalScale = -1;
+            if (card.Background == prev)
+                card.Background = fresh;
+        }
+        else if (card.Background == Brush)
+        {
+            card.Background = null;
+            card.Background = Brush;
+        }
     }
 
     internal void SetInteraction(double x, double y, bool active)

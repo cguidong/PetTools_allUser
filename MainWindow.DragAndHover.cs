@@ -111,6 +111,15 @@ public sealed partial class MainWindow
         initialWindowPos = native.Position;
         dragWindowSize = native.Size;
         dragDpi = Math.Max(96u, GetDpiForWindow(hwnd));
+        if (desktopSource.TryGetHostRenderBounds(out int initRx, out int initRy, out _, out _))
+        {
+            dragChildInsetX = initRx - initialWindowPos.X;
+            dragChildInsetY = initRy - initialWindowPos.Y;
+        }
+        else
+        {
+            dragChildInsetX = dragChildInsetY = 0;
+        }
         dragLastMonitor = IntPtr.Zero;
         dragVelX = dragVelY = 0;
         dragAnchorX = point.Position.X / PhysicalScale;
@@ -218,8 +227,7 @@ public sealed partial class MainWindow
         bool firstMove = !dragMoved;
         long moveStarted = GlassProfile.Timestamp();
         SetWindowPos(hwnd, IntPtr.Zero, position.X, position.Y, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
-        if (!firstMove)
-            desktopSource.NotifyHostDragPosition(position.X + dragChildInsetX, position.Y + dragChildInsetY);
+        desktopSource.NotifyHostDragPosition(position.X + dragChildInsetX, position.Y + dragChildInsetY);
         if (GlassProfile.Enabled)
         {
             double moveMs = GlassProfile.Ms(moveStarted);

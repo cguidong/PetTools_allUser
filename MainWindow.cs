@@ -487,6 +487,7 @@ public sealed partial class MainWindow : Window
         desktopSource.NeedsAnimation = () => glass.IsAnimating || textAppearanceClock.IsRunning ||
             statsAppearanceClock.IsRunning || glassAppearanceClock.IsRunning;
         desktopSource.MetricsUpdated = UpdateAppearance;
+        desktopSource.GpuDeviceRecovered = () => ScheduleDwmTransparencyRecovery(recreateGlassBrush: true);
         desktopSource.BeforeRender = () => { UpdateDragFrame(); UpdateScalePreviewBounds(rendering: true); UpdateStatsTransition(); UpdateTextTransition(); UpdateGlassTransition(); };
         surface.Loaded += (_, __) => UpdateRenderViewport();
         surface.Loaded += (_, __) => WarmWidgetMenu();

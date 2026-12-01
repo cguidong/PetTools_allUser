@@ -169,16 +169,19 @@ public sealed partial class MainWindow
         }
         UpdateGlassTransition();
 
-        // Defer heavy XAML RequestedTheme tree rebuilds off the glass render frame (prevents 6-7ms frame hitches)
-        // and debounce stationary rapid video/window flips — always scheduling a trailing sync so the final
-        // theme state is never dropped when rapid switching stops inside the 650ms window.
+        // Defer heavy XAML RequestedTheme tree rebuilds off active drag AND background window crossings
+        // (prevents 6-12ms UI-thread frame hitches), always scheduling a trailing sync so the final
+        // theme state is never dropped once motion settles.
         if (!isDragging)
         {
             var theme = glassTarget > .5 ? ElementTheme.Dark : ElementTheme.Light;
             if (surface.RequestedTheme != theme || hostSurface.RequestedTheme != theme)
             {
                 long nowThemeMs = elapsed.ElapsedMilliseconds;
-                long waitMs = settings.AutomaticAppearance ? 650 - (nowThemeMs - lastRequestedThemeSwitchAt) : 0;
+                bool motionActive = desktopSource.IsBackgroundMoving;
+                long waitMs = motionActive
+                    ? 280
+                    : (settings.AutomaticAppearance ? 650 - (nowThemeMs - lastRequestedThemeSwitchAt) : 0);
                 if (waitMs <= 0)
                 {
                     themeSyncTimer?.Stop();
@@ -194,6 +197,12 @@ public sealed partial class MainWindow
                         themeSyncTimer.Tick += (_, __) =>
                         {
                             if (disposed || isDragging) return;
+                            if (desktopSource.IsBackgroundMoving)
+                            {
+                                themeSyncTimer.Interval = TimeSpan.FromMilliseconds(220);
+                                themeSyncTimer.Start();
+                                return;
+                            }
                             lastRequestedThemeSwitchAt = elapsed.ElapsedMilliseconds;
                             ApplyLatestRequestedTheme();
                         };

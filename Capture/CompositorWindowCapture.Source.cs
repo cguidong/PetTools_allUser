@@ -18,7 +18,7 @@ internal static partial class CompositorWindowCapture
         readonly long diagnosticSource, diagnosticWindow;
         readonly DateTime started = DateTime.UtcNow;
         readonly long createdAt = Environment.TickCount64;
-        long lastUse = Environment.TickCount64, lastRead, lastSizeCheck;
+        long lastUse = Environment.TickCount64, lastReadStamp, lastSizeCheck;
         int poolWidth, poolHeight, widthInset, heightInset;
         bool disposed, inFlight, closed, firstFrameLogged, surfaceMismatchLogged, ownsDevice;
         Frame? latest;
@@ -44,7 +44,13 @@ internal static partial class CompositorWindowCapture
         internal bool VerifiedOpaque
         {
             get => Volatile.Read(ref verifiedOpaque) != 0;
-            set => Volatile.Write(ref verifiedOpaque, value ? 1 : 0);
+            set
+            {
+                int next = value ? 1 : 0;
+                int prev = Interlocked.Exchange(ref verifiedOpaque, next);
+                if (prev != next)
+                    Interlocked.Add(ref verifiedOpaqueCount, next == 1 ? 1 : -1);
+            }
         }
 
         internal bool IsStarting => !Volatile.Read(ref disposed) && !Volatile.Read(ref closed) &&
@@ -323,6 +329,7 @@ internal static partial class CompositorWindowCapture
             {
                 if (disposed) return;
                 disposed = true;
+                VerifiedOpaque = false;
                 Trace("stop reason=" + reason);
                 lastCpuReadGpu = null;
                 var oldGpu = Interlocked.Exchange(ref latestGpu, null);
