@@ -116,6 +116,9 @@ internal static partial class WindowBackdropCapture
         int boundsW = bounds.Right - bounds.Left;
         int boundsH = bounds.Bottom - bounds.Top;
         bool knownOverlay = IsKnownCaptureOverlayWindow(window, width: boundsW, height: boundsH);
+        if (OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle, classText, knownOverlay))
+            return true;
+
         var layer = new WindowLayerInfo(window, nativeHit, bounds, exStyle, classText, knownOverlay);
 
         if (IsHungAppWindow(window))
@@ -317,7 +320,7 @@ internal static partial class WindowBackdropCapture
         // Keep a still-valid scene during GPU warm-up; otherwise occlude real foreground windows
         // instead of penetrating to lower layers.
         if (blackOverlay && (requiresAlpha || ctx.AvoidBlockingSources)) return true;
-        if (AllowBorderlessWgc && !blackOverlay && !IsTrayOverflowWindow(window) && CompositorWindowCapture.IsStarting(window))
+        if (AllowBorderlessWgc && !blackOverlay && !clickThroughOrOverlay && !IsTrayOverflowWindow(window) && CompositorWindowCapture.IsStarting(window))
         {
             ctx.MarkPending("starting", window);
             if (!canFallbackToPrintWindow)

@@ -91,14 +91,17 @@ internal sealed partial class DesktopGlassSource
             expectedPassId: atlasPassId);
         if (!committed)
         {
-            // Hardware surface lost permanently? Transparently degrade to WriteableBitmap fallback.
-            if (presenter.IsHardwareSwapChain == false && presenter is CompositionSwapChainPresenter)
+            // Only permanently degrade to WriteableBitmap when hardware recovery is exhausted,
+            // never on a single transient Commit failure while an eGPU is still re-enumerating.
+            if (presenter is CompositionSwapChainPresenter swapPresenter && swapPresenter.IsPermanentlyFailed)
             {
+                swapPresenter.DeviceLostDetected -= OnPresenterDeviceLost;
                 presenter.Dispose();
                 presenter = new WriteableBitmapGlassPresenter();
                 presenter.Attach(image);
                 uploadedVersion = 0;
                 stagedVersion = 0;
+                try { App.RecordEvent("glass-presenter-degraded=writeablebitmap"); } catch { }
                 if (!atlas.IsDirectGpu && atlas.PixelsBGRA.Length > 0)
                 {
                     committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,

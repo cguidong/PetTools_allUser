@@ -33,10 +33,16 @@ internal static partial class WindowBackdropCapture
                 return true;
             }
             if (!GetWindowVisualBounds(window, out Rect bounds) || !Intersect(target, bounds, out Rect _)) return true;
-            if (IsHungAppWindow(window)) { abortedToDesktop = true; return false; }
+            int candExStyle = GetWindowLong(window, -20);
             var cls = new StringBuilder(64);
             GetClassName(window, cls, cls.Capacity);
-            if (OverlayFilterPolicy.IsShadowWindowClass(cls.ToString())) return true;
+            string candClass = cls.ToString();
+            int candW = bounds.Right - bounds.Left;
+            int candH = bounds.Bottom - bounds.Top;
+            if (OverlayFilterPolicy.ShouldSkipBeforeCapture(candExStyle, candClass,
+                IsKnownCaptureOverlayWindow(window, width: candW, height: candH)))
+                return true;
+            if (IsHungAppWindow(window)) { abortedToDesktop = true; return false; }
             firstWindow = window;
             return false;
         }, IntPtr.Zero);

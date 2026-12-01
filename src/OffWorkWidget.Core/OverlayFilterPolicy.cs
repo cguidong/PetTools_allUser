@@ -21,6 +21,21 @@ internal static class OverlayFilterPolicy
         (className.Equals("popupshadow", StringComparison.OrdinalIgnoreCase) ||
          className.Equals("SysShadow", StringComparison.OrdinalIgnoreCase));
 
+    internal static bool IsTransparentOverlayClass(string? className) =>
+        !string.IsNullOrEmpty(className) &&
+        className.Equals("CEF-OSC-WIDGET", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// Identifies invisible/click-through system or driver overlay windows (e.g. shadow helpers,
+    /// NVIDIA GeForce/App CEF-OSC-WIDGET overlay, click-through driver/remote overlays) that must
+    /// be skipped BEFORE creating a WGC capture session or probing DirectGPU candidacy so they
+    /// never trigger spurious starting:* stalls or break zero-readback VRAM capture.
+    /// </summary>
+    internal static bool ShouldSkipBeforeCapture(int exStyle, string? className, bool isKnownCaptureOverlay) =>
+        IsShadowWindowClass(className) ||
+        IsTransparentOverlayClass(className) ||
+        (isKnownCaptureOverlay && (exStyle & WsExTransparent) != 0);
+
     internal static bool HasNoRedirectionSurface(int exStyle, string? className) =>
         (exStyle & WsExNoRedirectionBitmap) != 0 ||
         string.Equals(className, "WinUIDesktopWin32WindowClass", StringComparison.Ordinal);

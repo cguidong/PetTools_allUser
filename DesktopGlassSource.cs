@@ -69,6 +69,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
     int captureGeneration, pendingStreak;
     long pendingSince;
     string? pendingReason;
+    bool pendingHoldLogged;
     bool pendingFillLogged;
     // A pending window must not freeze the whole glass for seconds. After this
     // grace period the capture fills the missing area from lower layers instead.
@@ -237,6 +238,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
     internal double? TextRegionLuminance => Volatile.Read(ref metrics).TextRegionLuminance;
     internal bool? StatsDark => Volatile.Read(ref metrics).StatsDark;
     internal bool IsReady => IsActive && presenter?.HasPublishedSurface == true && LastError == null;
+    internal bool IsRecovering => IsActive && LastError == null && FrameCount > 0 &&
+        presenter is CompositionSwapChainPresenter { HasPublishedSurface: false, IsPermanentlyFailed: false };
     internal int FrameCount { get; private set; }
     internal int CapturedWindows { get; private set; }
 
@@ -524,10 +527,27 @@ internal sealed partial class DesktopGlassSource : IDisposable
 
     void MarkPending(string phase)
     {
-        if (pendingSince != 0) return;
-        pendingSince = MotionClock;
-        pendingReason = WindowBackdropCapture.LastPendingReason;
-        try { App.RecordEvent("glass pending " + phase + " reason=" + (pendingReason ?? "-")); } catch { }
+        if (pendingSince == 0)
+        {
+            pendingSince = MotionClock;
+            pendingReason = WindowBackdropCapture.LastPendingReason;
+        }
+        // Only record hold events that persist beyond a brief DirectGPU->CPU handoff (>=3 frames or >=60ms)
+        // so normal 3-6ms edge transitions do not spam lifecycle.log while genuine stalls stay visible.
+        if (phase == "hold")
+        {
+            if (!pendingHoldLogged && (pendingStreak >= 2 || MotionClock - pendingSince >= 60))
+            {
+                pendingHoldLogged = true;
+                try { App.RecordEvent("glass pending hold reason=" + (pendingReason ?? "-")); } catch { }
+            }
+            return;
+        }
+        if (!pendingHoldLogged)
+        {
+            pendingHoldLogged = true;
+            try { App.RecordEvent("glass pending " + phase + " reason=" + (pendingReason ?? "-")); } catch { }
+        }
     }
 
     long lastFailureLogAt;

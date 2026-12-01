@@ -45,6 +45,8 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     int stagedPassId;
     int latestAcceptedPassId;
     int consecutiveBeginDrawFailures;
+    int recoveryFailureCount;
+    long nextRecoveryAllowedAt;
     bool presentDirtyParity;
     volatile bool deviceLost;
     volatile bool disposed;
@@ -55,6 +57,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     public bool IsHardwareSwapChain => !disposed && !deviceLost && d3dDevice != IntPtr.Zero && drawingSurface != null;
     public bool HasPublishedSurface => hasPresentedFrame && !disposed && !deviceLost;
     public bool CanStageOffUiThread => !disposed && !deviceLost && d3dDevice != IntPtr.Zero;
+    internal bool IsPermanentlyFailed => disposed || (deviceLost && recoveryFailureCount >= 8);
     internal event Action? DeviceLostDetected;
 
     internal void MarkDeviceLostForDisplayReset()
@@ -65,6 +68,8 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
             deviceLost = true;
             hasStagedFrame = false;
             hasPresentedFrame = false;
+            recoveryFailureCount = 0;
+            nextRecoveryAllowedAt = 0;
         }
     }
 

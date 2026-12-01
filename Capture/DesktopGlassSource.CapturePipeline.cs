@@ -425,12 +425,13 @@ internal sealed partial class DesktopGlassSource
             pendingStreak++;
             return;
         }
-        if (pendingSince != 0)
+        if (pendingSince != 0 && (pendingHoldLogged || pendingFillLogged))
         {
             try { App.RecordEvent("glass pending resolved after " + (MotionClock - pendingSince) + "ms reason=" + (pendingReason ?? "-")); } catch { }
         }
         pendingSince = 0;
         pendingReason = null;
+        pendingHoldLogged = false;
         pendingFillLogged = false;
         pendingStreak = 0;
     }

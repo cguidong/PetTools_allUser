@@ -37,6 +37,7 @@ public sealed partial class MainWindow
         }
         double textTarget;
         double glassTarget;
+        bool holdLastToneDuringRecovery = !desktopSource.IsReady && desktopSource.LastError == null;
         if (settings.AutomaticAppearance)
         {
             if (desktopSource.IsReady)
@@ -45,6 +46,13 @@ public sealed partial class MainWindow
                 textTarget = textLight < .51 ? 1 : textLight > .60 ? 0 : textAppearanceInitialized ? textTargetTone : textLight < .55 ? 1 : 0;
                 double light = desktopSource.Luminance;
                 glassTarget = light < .51 ? 1 : light > .60 ? 0 : glassAppearanceInitialized ? glassTargetTone : light < .55 ? 1 : 0;
+            }
+            else if (holdLastToneDuringRecovery && textAppearanceInitialized && glassAppearanceInitialized)
+            {
+                // Preserve the last measured scene tone while the GPU/DWM surface recovers so
+                // Light-theme Windows over a Dark app never strobe bright white <-> dark black.
+                textTarget = textTargetTone;
+                glassTarget = glassTargetTone;
             }
             else
             {
@@ -62,6 +70,10 @@ public sealed partial class MainWindow
                 // follows the background so it stays readable on any wallpaper.
                 double textLight = desktopSource.TextRegionLuminance ?? desktopSource.TextLuminance;
                 textTarget = textLight < .51 ? 1 : textLight > .60 ? 0 : textAppearanceInitialized ? textTargetTone : textLight < .55 ? 1 : 0;
+            }
+            else if (holdLastToneDuringRecovery && textAppearanceInitialized)
+            {
+                textTarget = textTargetTone;
             }
             else textTarget = SystemTheme.IsDark() ? 1.0 : 0.0;
         }
@@ -123,15 +135,16 @@ public sealed partial class MainWindow
         if (stats.Background != statsBrush) stats.Background = statsBrush;
 
         bool glassReady = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) && desktopSource.IsReady;
+        bool glassRecovering = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) && desktopSource.IsRecovering;
         var expBg = glassReady ? (Brush)glass.Brush : glassFallback;
         if (backdropCard.Background != expBg) backdropCard.Background = expBg;
         // Let the LiquidGlass optical shader own the bevel/Fresnel rim when ready;
-        // only draw a fallback border while capture is unavailable.
-        var fallbackBorder = glassReady ? new Thickness(0) : new Thickness(1);
+        // only draw a fallback border while capture is genuinely unavailable (not during a 30ms GPU reset).
+        var fallbackBorder = (glassReady || glassRecovering) ? new Thickness(0) : new Thickness(1);
         if (backdropCard.BorderThickness != fallbackBorder)
         {
             backdropCard.BorderThickness = fallbackBorder;
-            backdropCard.BorderBrush = glassReady ? null : new SolidColorBrush(Windows.UI.Color.FromArgb(60, 255, 255, 255));
+            backdropCard.BorderBrush = (glassReady || glassRecovering) ? null : new SolidColorBrush(Windows.UI.Color.FromArgb(60, 255, 255, 255));
         }
         if (!glassReady && backdropCard.CornerRadius.TopLeft != 0)
             backdropCard.CornerRadius = new CornerRadius(0);

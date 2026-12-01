@@ -44,24 +44,38 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
     void OnRenderingDeviceReplaced(CompositionGraphicsDevice sender, RenderingDeviceReplacedEventArgs args)
     {
         if (disposed) return;
+        bool needSharedReset;
         lock (gpuGate)
         {
             deviceLost = true;
             hasStagedFrame = false;
             hasPresentedFrame = false;
+            recoveryFailureCount = 0;
+            nextRecoveryAllowedAt = 0;
+            needSharedReset = sharedDeviceGen < 0 || sharedDeviceGen == CompositorWindowCapture.SharedDeviceGeneration;
         }
-        // Discard the dead eGPU/TDR shared D3D11 device immediately so recovery binds to the surviving adapter.
-        CompositorWindowCapture.ResetSharedDevice();
+        // Only reset the shared WGC D3D11 device if it hasn't already moved to a newer generation
+        // (avoids redundant reset cascades during WM_DISPLAYCHANGE + RenderingDeviceReplaced bursts).
+        if (needSharedReset) CompositorWindowCapture.ResetSharedDevice();
         try { App.RecordEvent("glass-rendering-device-replaced"); } catch { }
         DeviceLostDetected?.Invoke();
     }
 
     bool TryRecoverDeviceOnUiThread()
     {
+        long now = Environment.TickCount64;
+        if (now < nextRecoveryAllowedAt) return false;
         try
         {
-            // Always reset the shared WGC D3D11 device first so recovery never re-acquires a removed eGPU device.
-            CompositorWindowCapture.ResetSharedDevice();
+            // Only reset the shared WGC D3D11 device if CompositorWindowCapture has NOT already
+            // advanced to a newer generation; otherwise adopt the already-fresh shared device
+            // instead of bouncing SharedDeviceGeneration in a self-triggering recovery loop.
+            bool needSharedReset;
+            lock (gpuGate)
+            {
+                needSharedReset = sharedDeviceGen < 0 || sharedDeviceGen == CompositorWindowCapture.SharedDeviceGeneration;
+            }
+            if (needSharedReset) CompositorWindowCapture.ResetSharedDevice();
             lock (gpuGate)
             {
                 ReleaseGpuResourcesLocked();
@@ -72,13 +86,17 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
             }
             CreateCompositionSurfaceOnUiThread(Math.Max(64, surfaceW), Math.Max(64, surfaceH));
             hasLastTransform = false;
+            recoveryFailureCount = 0;
+            nextRecoveryAllowedAt = 0;
             try { App.RecordEvent("glass-surface-recovered"); } catch { }
             return true;
         }
         catch (Exception ex)
         {
             deviceLost = true;
-            try { App.RecordEvent("glass-surface-recover-failed " + ex.GetType().Name); } catch { }
+            recoveryFailureCount++;
+            nextRecoveryAllowedAt = Environment.TickCount64 + Math.Min(500, 120 * recoveryFailureCount);
+            try { App.RecordEvent("glass-surface-recover-failed " + ex.GetType().Name + " attempt=" + recoveryFailureCount); } catch { }
             return false;
         }
     }
@@ -220,10 +238,21 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
                 ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)Slot(interopPtr, CompositorCreateGraphicsDeviceSlot))
                     (interopPtr, renderDev, &gfxDevPtr));
             var newGfxDev = MarshalInterface<CompositionGraphicsDevice>.FromAbi(gfxDevPtr);
-            var newSurface = newGfxDev.CreateDrawingSurface2(
-                new SizeInt32(Math.Max(64, width), Math.Max(64, height)),
-                DirectXPixelFormat.B8G8R8A8UIntNormalized,
-                DirectXAlphaMode.Premultiplied);
+            // The glass backdrop surface is 100% opaque (outer rounded contour is owned by surfaceGeometry).
+            // Using DirectXAlphaMode.Ignore prevents A=0 GPU backbuffers (Chromium/Electron/NVIDIA after GPU reset)
+            // from turning into pure-black transparent holes or super-luminous additive white flashes in DComp.
+            CompositionDrawingSurface newSurface;
+            var surfSize = new SizeInt32(Math.Max(64, width), Math.Max(64, height));
+            try
+            {
+                newSurface = newGfxDev.CreateDrawingSurface2(
+                    surfSize, DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Ignore);
+            }
+            catch
+            {
+                newSurface = newGfxDev.CreateDrawingSurface2(
+                    surfSize, DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Premultiplied);
+            }
 
             IntPtr surfRaw = ((IWinRTObject)newSurface).NativeObject.ThisPtr;
             Guid surfInteropIid = IidCompositionDrawingSurfaceInterop;

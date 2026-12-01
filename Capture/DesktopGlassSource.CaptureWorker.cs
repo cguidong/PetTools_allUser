@@ -215,7 +215,8 @@ internal sealed partial class DesktopGlassSource
             double gpuComposeMs = GlassProfile.Ms(composeStarted);
             long gpuMetricsStarted = GlassProfile.Timestamp();
             Metrics? gpuAnalysis = null;
-            if (req.SampleMetrics)
+            bool verifyDirectGpuContent = req.SampleMetrics || (gpuStaged && req.Previous is not { IsDirectGpu: true });
+            if (verifyDirectGpuContent)
             {
                 int readX = req.StageFullAtlasOnWorker ? req.CardX - req.Left : 0;
                 int readY = req.StageFullAtlasOnWorker ? req.CardY - req.Top : 0;
@@ -223,8 +224,23 @@ internal sealed partial class DesktopGlassSource
                 if (activePresenter.TryReadStagedRegion(readX, readY, req.CardWidth, req.CardHeight, ref metricsBuffer, readExpectedPass) &&
                     metricsBuffer != null)
                 {
-                    gpuAnalysis = ComputeMetrics(metricsBuffer, req.CardWidth, req.CardHeight,
-                        req.CardX, req.CardY, req.CardX, req.CardY, req.CardWidth, req.CardHeight, req.Regions);
+                    int validBytes = checked(req.CardWidth * req.CardHeight * 4);
+                    var (_, isEmptyTransparentInterior) =
+                        OverlayFilterPolicy.InspectSolidWindowWgcAlpha(metricsBuffer, req.CardWidth, req.CardHeight, validBytes);
+                    if (isEmptyTransparentInterior)
+                    {
+                        // Guard against Chromium/Electron/NVIDIA GPU-process resets emitting an all-zero
+                        // (0,0,0,0) WGC surface over DirectGPU: revoke VerifiedOpaque and fall back to CPU WGC
+                        // so anti-penetration/empty-wgc occlusion handles it instead of painting pure black.
+                        CompositorWindowCapture.MarkSourceVerifiedOpaque(gpuCandidate.Window, false);
+                        CompositorWindowCapture.RequestRefresh(gpuCandidate.Window);
+                        return null;
+                    }
+                    if (req.SampleMetrics)
+                    {
+                        gpuAnalysis = ComputeMetrics(metricsBuffer, req.CardWidth, req.CardHeight,
+                            req.CardX, req.CardY, req.CardX, req.CardY, req.CardWidth, req.CardHeight, req.Regions);
+                    }
                 }
             }
             var gpuFrame = new WindowBackdropCapture.Frame

@@ -215,6 +215,8 @@ public sealed partial class MainWindow
     }
 
     DispatcherQueueTimer? dwmRecoveryTimer;
+    long lastDwmFullRecoveryAt = -1000;
+    long lastDisplayDeviceResetAt = -1000;
 
     void ReapplyDwmWindowAttributes()
     {
@@ -249,7 +251,19 @@ public sealed partial class MainWindow
     void ScheduleDwmTransparencyRecovery(bool recreateGlassBrush)
     {
         if (disposed || exiting) return;
-        ReapplyDwmWindowTransparency(recreateGlassBrush);
+        long now = elapsed.ElapsedMilliseconds;
+        // Always re-apply cheap DWM attributes immediately so the non-client border never turns black,
+        // but coalesce heavy SystemBackdrop + LiquidGlassBrush rebuilds during rapid eGPU hotplug bursts
+        // (NVIDIA reconnect often emits 5-10 WM_DISPLAYCHANGE/RenderingDeviceReplaced events in 200ms).
+        if (now - lastDwmFullRecoveryAt >= 220)
+        {
+            lastDwmFullRecoveryAt = now;
+            ReapplyDwmWindowTransparency(recreateGlassBrush);
+        }
+        else
+        {
+            ReapplyDwmWindowAttributes();
+        }
         // eGPU hot-unplug often finishes migrating DWM from eGPU -> iGPU 200-350ms AFTER the initial
         // WM_DISPLAYCHANGE / RenderingDeviceReplaced event. Schedule one trailing recovery pass so
         // DWM transparency and LiquidGlassBrush never remain stuck with a black border ring.
@@ -260,6 +274,7 @@ public sealed partial class MainWindow
             dwmRecoveryTimer.Tick += (_, __) =>
             {
                 if (disposed || exiting) return;
+                lastDwmFullRecoveryAt = elapsed.ElapsedMilliseconds;
                 ReapplyDwmWindowTransparency(recreateGlassBrush: true);
                 desktopSource.Capture();
             };
@@ -282,19 +297,27 @@ public sealed partial class MainWindow
             args.Message.MessageId == 0x031E /* WM_DWMCOMPOSITIONCHANGED */)
         {
             bool displayOrDwmChanged = args.Message.MessageId != 0x02E0;
+            bool resetDeviceNow = false;
             if (displayOrDwmChanged)
             {
                 // On eGPU hot-unplug or DWM restart, discard the dead shared D3D11 device so WGC
                 // and CompositionSwapChainPresenter re-bind cleanly onto the surviving GPU adapter.
-                CompositorWindowCapture.ResetSharedDevice();
-                ScreenCaptureExperiment.Release();
+                // Coalesce back-to-back display/DWM storm messages within 120ms to avoid reset thrashing.
+                long nowMs = elapsed.ElapsedMilliseconds;
+                if (nowMs - lastDisplayDeviceResetAt >= 120)
+                {
+                    lastDisplayDeviceResetAt = nowMs;
+                    resetDeviceNow = true;
+                    CompositorWindowCapture.ResetSharedDevice();
+                    ScreenCaptureExperiment.Release();
+                }
             }
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (disposed || exiting) return;
                 if (displayOrDwmChanged)
                 {
-                    desktopSource.NotifyDisplayOrGpuReset();
+                    if (resetDeviceNow) desktopSource.NotifyDisplayOrGpuReset();
                     ScheduleDwmTransparencyRecovery(recreateGlassBrush: true);
                 }
                 else

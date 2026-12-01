@@ -261,4 +261,27 @@ public sealed class OverlayFilterPolicyTests
         Assert.False(rCorners.IsEmptyTransparentInterior);
         Assert.False(rCorners.HasNonOpaqueInteriorColor);
     }
+
+    [Fact]
+    public void ShouldSkipBeforeCapture_SkipsNvidiaCefOverlayShadowsAndClickThroughKnownOverlays()
+    {
+        // NVIDIA Overlay (CEF-OSC-WIDGET) and shadow windows must be skipped BEFORE creating a WGC session
+        Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("CEF-OSC-WIDGET"));
+        Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("cef-osc-widget"));
+        Assert.False(OverlayFilterPolicy.IsTransparentOverlayClass("Chrome_WidgetWin_1"));
+
+        Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle: 0, className: "CEF-OSC-WIDGET", isKnownCaptureOverlay: false));
+        Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle: 0, className: "SysShadow", isKnownCaptureOverlay: false));
+        Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(
+            exStyle: OverlayFilterPolicy.WsExTransparent | OverlayFilterPolicy.WsExLayered,
+            className: "Chrome_WidgetWin_1",
+            isKnownCaptureOverlay: true));
+
+        // Real foreground apps (including Electron/Antigravity) and visible non-click-through windows must NOT be skipped
+        Assert.False(OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle: 0, className: "Chrome_WidgetWin_1", isKnownCaptureOverlay: false));
+        Assert.False(OverlayFilterPolicy.ShouldSkipBeforeCapture(
+            exStyle: OverlayFilterPolicy.WsExLayered | OverlayFilterPolicy.WsExToolWindow,
+            className: "ThunderFloatingBall",
+            isKnownCaptureOverlay: true));
+    }
 }
