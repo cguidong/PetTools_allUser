@@ -49,4 +49,31 @@ public static class GlassDirectGpuPolicy
                (long)srcX + targetWidth <= surfaceWidth &&
                (long)srcY + targetHeight <= surfaceHeight;
     }
+
+    // A moving background window beneath a stationary widget keeps its WGC frame serial unchanged
+    // while its crop offset (SrcX, SrcY) shifts every frame; all crop coordinates and layout stamp
+    // must match before skipping a DirectGPU VRAM copy.
+    public static bool IsDirectGpuFrameUnchanged(
+        bool compareScene,
+        bool previousIsDirectGpu,
+        bool presenterSynced,
+        int previousWidth, int previousHeight,
+        int captureWidth, int captureHeight,
+        bool sameSingleWindow,
+        long previousSerial, long candidateSerial,
+        int previousSrcX, int previousSrcY,
+        int candidateSrcX, int candidateSrcY,
+        ulong previousLayoutStamp, ulong candidateLayoutStamp)
+    {
+        return compareScene &&
+               previousIsDirectGpu &&
+               presenterSynced &&
+               previousWidth == captureWidth &&
+               previousHeight == captureHeight &&
+               sameSingleWindow &&
+               previousSerial == candidateSerial &&
+               previousSrcX == candidateSrcX &&
+               previousSrcY == candidateSrcY &&
+               previousLayoutStamp == candidateLayoutStamp;
+    }
 }

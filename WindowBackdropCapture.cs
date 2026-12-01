@@ -22,6 +22,8 @@ internal static partial class WindowBackdropCapture
         internal IntPtr[] SourceWindows { get; init; } = Array.Empty<IntPtr>();
         internal bool IsDirectGpu { get; init; }
         internal long DirectGpuSerial { get; init; }
+        internal int DirectGpuSrcX { get; init; }
+        internal int DirectGpuSrcY { get; init; }
         internal bool Success => Error == null && (PixelsBGRA.Length != 0 || IsDirectGpu);
     }
 
@@ -171,12 +173,15 @@ internal static partial class WindowBackdropCapture
             for (int index = 3; index < output.Length; index += 4) output[index] = 255;
 
             // Skip the redundant geometry consistency check ONLY while dragging the widget itself;
-            // when the widget is stationary and background windows are being rapidly dragged/switched,
-            // verify Z-order/geometry did not shift mid-capture so torn multi-layer frames are never published.
+            // when the widget is stationary and a background window is smoothly sliding across it
+            // (`avoidBlockingSources == true`), only abort if the Z-order HWND stack changed mid-capture
+            // (`sceneOrder != latestOrder`) — NEVER discard smooth sliding frames just because the
+            // moving window shifted a few pixels during the 1-3ms composition pass.
             if (!CompositorWindowCapture.HostMoving && (ctx.Captured >= 2 || ctx.PendingRegion || ctx.Captured != ctx.LiveSources))
             {
                 ulong latestLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out ulong latestOrder);
-                if (sceneOrder != latestOrder || sceneLayout != latestLayout)
+                bool layoutShifted = !avoidBlockingSources && sceneLayout != latestLayout;
+                if (sceneOrder != latestOrder || layoutShifted)
                     return new Frame { Error = "背景窗口位置已变化。", PendingRegion = true };
             }
 

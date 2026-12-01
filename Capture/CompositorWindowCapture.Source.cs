@@ -115,6 +115,9 @@ internal static partial class CompositorWindowCapture
                         if (!disposed && latestGpu != null && !ReferenceEquals(latestGpu, lastCpuReadGpu))
                         {
                             Volatile.Write(ref cpuFallbackStartedAt, now);
+                            // Bypass the 16ms throttle on DirectGPU -> CPU edge-crossing handoff so the
+                            // CPU cropped frame arrives in <1ms with zero visible stutter.
+                            regionRefresh = true;
                             if (!inFlight)
                             {
                                 inFlight = true;

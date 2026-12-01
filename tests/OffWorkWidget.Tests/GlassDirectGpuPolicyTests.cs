@@ -49,4 +49,38 @@ public sealed class GlassDirectGpuPolicyTests
             targetLeft: 90, targetTop: 200, targetWidth: 500, targetHeight: 400,
             out _, out _));
     }
+
+    [Fact]
+    public void IsDirectGpuFrameUnchanged_DetectsBackgroundWindowSlideEvenWhenSerialUnchanged()
+    {
+        // Exact match -> unchanged
+        Assert.True(GlassDirectGpuPolicy.IsDirectGpuFrameUnchanged(
+            compareScene: true, previousIsDirectGpu: true, presenterSynced: true,
+            previousWidth: 420, previousHeight: 238, captureWidth: 420, captureHeight: 238,
+            sameSingleWindow: true,
+            previousSerial: 42, candidateSerial: 42,
+            previousSrcX: 200, previousSrcY: 120,
+            candidateSrcX: 200, candidateSrcY: 120,
+            previousLayoutStamp: 1001UL, candidateLayoutStamp: 1001UL));
+
+        // Background window slid horizontally under stationary widget (serial unchanged, SrcX shifted 12px) -> MUST re-copy!
+        Assert.False(GlassDirectGpuPolicy.IsDirectGpuFrameUnchanged(
+            compareScene: true, previousIsDirectGpu: true, presenterSynced: true,
+            previousWidth: 420, previousHeight: 238, captureWidth: 420, captureHeight: 238,
+            sameSingleWindow: true,
+            previousSerial: 42, candidateSerial: 42,
+            previousSrcX: 200, previousSrcY: 120,
+            candidateSrcX: 188, candidateSrcY: 120,
+            previousLayoutStamp: 1001UL, candidateLayoutStamp: 1002UL));
+
+        // Vertical slide -> MUST re-copy!
+        Assert.False(GlassDirectGpuPolicy.IsDirectGpuFrameUnchanged(
+            compareScene: true, previousIsDirectGpu: true, presenterSynced: true,
+            previousWidth: 420, previousHeight: 238, captureWidth: 420, captureHeight: 238,
+            sameSingleWindow: true,
+            previousSerial: 42, candidateSerial: 42,
+            previousSrcX: 200, previousSrcY: 120,
+            candidateSrcX: 200, candidateSrcY: 115,
+            previousLayoutStamp: 1001UL, candidateLayoutStamp: 1001UL));
+    }
 }

@@ -73,6 +73,17 @@ internal static partial class WindowBackdropCapture
         return CaptureWindowSlice(window, bounds, target, reusable, minimumRefreshMilliseconds: 1000);
     }
 
+    private static bool HasCachedSnapshot(IntPtr window, int nativeWidth, int nativeHeight)
+    {
+        if (nativeWidth <= 0 || nativeHeight <= 0) return false;
+        lock (snapshotLock)
+        {
+            return snapshots.TryGetValue(window, out var snap) &&
+                snap.Width == nativeWidth && snap.Height == nativeHeight &&
+                snap.Pixels.Length >= (long)nativeWidth * nativeHeight * 4;
+        }
+    }
+
     private static byte[]? CaptureWindowSlice(IntPtr window, Rect bounds, Rect target, byte[]? reusable = null,
         List<Rect>? trayCoverage = null, List<Rect>? windowCoverage = null, int minimumRefreshMilliseconds = 100)
     {

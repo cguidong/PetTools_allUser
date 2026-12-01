@@ -65,7 +65,9 @@ internal sealed partial class DesktopGlassSource
         WakeRendering();
         // Always mark a pending frame so an in-flight pass chains immediately on completion with zero idle gap.
         Volatile.Write(ref backgroundFrameWanted, 1);
-        if (!inFlight || MotionClock - lastPassStart >= motionInterval) KickBackgroundFrame();
+        // Fire immediately when waking from idle, and pace continuous 1000Hz mouse location storms to the
+        // display's native refresh cadence so redundant EnumWindows/DWM probes never choke the dragged app.
+        if (!inFlight && MotionClock - lastPassStart >= Math.Max(2, motionInterval - 2)) KickBackgroundFrame();
     }
 
     void KickBackgroundFrame()
@@ -166,7 +168,7 @@ internal sealed partial class DesktopGlassSource
         {
             if ((int)timer.Interval.TotalMilliseconds != BackgroundMotionInterval)
                 timer.Interval = TimeSpan.FromMilliseconds(BackgroundMotionInterval);
-            if (now - lastPassStart >= motionInterval) RequestFrame();
+            if (now - lastPassStart >= Math.Max(2, motionInterval - 2)) RequestFrame();
         }
         else
         {

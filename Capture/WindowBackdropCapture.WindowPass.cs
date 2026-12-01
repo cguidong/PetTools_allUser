@@ -157,6 +157,7 @@ internal static partial class WindowBackdropCapture
         bool solidNonLayered = OverlayFilterPolicy.ShouldForceOpaqueWgcComposition(
             layer.ExStyle, layer.ClassText, layer.BoundsW, layer.BoundsH, layer.KnownOverlay, layeredAlphaTransparent);
         bool forceOpaqueWgc = false;
+        bool cornerOnlyTransparent = false;
 
         if (hasTransparentPixels && solidOccludableApp)
         {
@@ -179,9 +180,15 @@ internal static partial class WindowBackdropCapture
                 // displays non-layered windows 100% opaquely, so composite opaquely with A=255.
                 forceOpaqueWgc = true;
             }
+            else if (solidNonLayered)
+            {
+                // Only outer 10px rounded corners have A==0; preserve crisp Win11 corner alpha near edges,
+                // while still allowing the 12px-inset DirectGPU VRAM fast path across the solid interior.
+                requiresAlpha = true;
+                cornerOnlyTransparent = true;
+            }
             else
             {
-                // Only outer 10px rounded corners have A==0 (or transparent layered window); preserve crisp alpha.
                 requiresAlpha = true;
             }
         }
@@ -198,7 +205,7 @@ internal static partial class WindowBackdropCapture
             OverlayFilterPolicy.IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
                 0, 0, frame.PixelWidth, frame.PixelHeight, requireOpaque: false);
         CompositorWindowCapture.MarkSourceVerifiedOpaque(window,
-            !requiresAlpha && !forceOpaqueWgc && !blackOverlay &&
+            (!requiresAlpha || cornerOnlyTransparent) && !forceOpaqueWgc && !blackOverlay &&
             !OverlayFilterPolicy.IsFloatingToolOverlayCandidate(layer.ExStyle) && !layer.KnownOverlay);
         if (blackOverlay) return true;
 
@@ -357,7 +364,12 @@ internal static partial class WindowBackdropCapture
         if (pieces.Count == 0) return ctx.Uncovered.Count > 0;
 
         // PrintWindow is synchronous and can stall the source app (notably Qt) while it is moving behind the widget.
-        if (ctx.AvoidBlockingSources && AllowBorderlessWgc && !canFallbackToPrintWindow)
+        // If we ALREADY hold a same-size WindowSnapshot in RAM, CaptureWindowSlice performs a pure 0.1ms memory
+        // crop with zero synchronous PrintWindow call — never stall for 150ms every frame when cached!
+        int nativeW = layer.NativeHit.Right - layer.NativeHit.Left;
+        int nativeH = layer.NativeHit.Bottom - layer.NativeHit.Top;
+        bool hasCachedSnapshot = ctx.AllowPrintFallback && HasCachedSnapshot(window, nativeW, nativeH);
+        if (ctx.AvoidBlockingSources && AllowBorderlessWgc && !canFallbackToPrintWindow && !hasCachedSnapshot)
         {
             ctx.MarkPending("blocking", window);
             if (ctx.AllowPendingFill) return OccludeUncapturableWindow(ctx, layer, isBlackOverlay: blackOverlay);

@@ -125,10 +125,10 @@ internal static partial class CompositorWindowCapture
                         if (!cropDisabled && region != null &&
                             WindowBackdropCapture.TryGetCaptureOrigin(Handle, size.Width, size.Height, out int originX, out int originY))
                         {
-                            // Keep a generous stationary margin (96px) so fast background window drags
-                            // stay inside the cropped WGC frame without 150ms freezes/wallpaper flashes,
-                            // and cap moving margin at 128px since DesktopGlassSource already pads 160px.
-                            int cropMargin = HostMoving ? 128 : 96;
+                            // Stationary crop margin must be at least 2x WindowBackdropCapture's 128px lookAhead
+                            // so idle windows never trigger spurious recrops and fast background windows crossing
+                            // a stationary widget never exhaust the WGC runway mid-drag.
+                            int cropMargin = HostMoving ? 192 : 256;
                             pixelWidth = Math.Min(validWidth, region.Width + cropMargin * 2);
                             pixelHeight = Math.Min(validHeight, region.Height + cropMargin * 2);
                             left = Math.Clamp(region.X - originX - cropMargin, 0, validWidth - pixelWidth);

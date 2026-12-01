@@ -176,7 +176,8 @@ internal sealed partial class DesktopGlassSource
             right = left + atlas.Width; bottom = top + atlas.Height;
         }
 
-        motionBounds = new Win32Rect { Left = left, Top = top, Right = right, Bottom = bottom };
+        int motionPad = followMovingHost || visualDrag ? 0 : 48;
+        motionBounds = new Win32Rect { Left = left - motionPad, Top = top - motionPad, Right = right + motionPad, Bottom = bottom + motionPad };
         bool motionHint = Interlocked.Exchange(ref windowMotionDirty, 0) != 0;
         lastPassStart = now;
         if (motionHint) GlassProfile.Event("window-motion-consumed");
@@ -473,7 +474,7 @@ internal sealed partial class DesktopGlassSource
             ScreenCaptureExperiment.Enabled));
         if (!needsFollowUp) return;
 
-        if (MotionClock - lastPassStart >= motionInterval)
+        if (MotionClock - lastPassStart >= Math.Max(2, motionInterval - 2))
         {
             surface.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, RequestFrame);
         }

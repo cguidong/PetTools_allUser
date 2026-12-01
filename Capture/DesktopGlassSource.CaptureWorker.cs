@@ -172,11 +172,23 @@ internal sealed partial class DesktopGlassSource
         using (gpuCandidate)
         {
             var previous = req.Previous;
-            bool gpuUnchanged = req.CompareScene && previous is { IsDirectGpu: true } &&
-                req.PresenterSynced &&
-                previous.Width == captureW && previous.Height == captureH &&
-                previous.SourceWindows.Length == 1 && previous.SourceWindows[0] == gpuCandidate.Window &&
-                previous.DirectGpuSerial == gpuCandidate.GpuSerial;
+            bool gpuUnchanged = GlassDirectGpuPolicy.IsDirectGpuFrameUnchanged(
+                req.CompareScene,
+                previous is { IsDirectGpu: true },
+                req.PresenterSynced,
+                previous?.Width ?? 0,
+                previous?.Height ?? 0,
+                captureW,
+                captureH,
+                previous != null && previous.SourceWindows.Length == 1 && previous.SourceWindows[0] == gpuCandidate.Window,
+                previous?.DirectGpuSerial ?? 0,
+                gpuCandidate.GpuSerial,
+                previous?.DirectGpuSrcX ?? int.MinValue,
+                previous?.DirectGpuSrcY ?? int.MinValue,
+                gpuCandidate.SrcX,
+                gpuCandidate.SrcY,
+                previous?.LayoutStamp ?? 0,
+                gpuCandidate.LayoutStamp);
             bool gpuStaged = false;
             bool gpuOk = gpuUnchanged;
 
@@ -227,7 +239,9 @@ internal sealed partial class DesktopGlassSource
                 LayoutStamp = gpuCandidate.LayoutStamp,
                 SourceWindows = new[] { gpuCandidate.Window },
                 IsDirectGpu = true,
-                DirectGpuSerial = gpuCandidate.GpuSerial
+                DirectGpuSerial = gpuCandidate.GpuSerial,
+                DirectGpuSrcX = gpuCandidate.SrcX,
+                DirectGpuSrcY = gpuCandidate.SrcY
             };
             return new CapturePassResult
             {

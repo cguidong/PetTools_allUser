@@ -42,8 +42,13 @@ internal static partial class WindowBackdropCapture
 
         if (abortedToDesktop || firstWindow == IntPtr.Zero) return false;
 
+        // Inset 12px from visualBounds so Win11 8px rounded corners never bypass alpha compositing,
+        // while the solid interior of Chrome/Edge/VS Code/Explorer/Win32 apps runs pure VRAM-to-VRAM.
+        const int cornerGuardInset = 12;
         if (!GetWindowVisualBounds(firstWindow, out Rect visualBounds) ||
-            !GlassDirectGpuPolicy.RectContains(visualBounds.Left, visualBounds.Top, visualBounds.Right, visualBounds.Bottom,
+            !GlassDirectGpuPolicy.RectContains(
+                visualBounds.Left + cornerGuardInset, visualBounds.Top + cornerGuardInset,
+                visualBounds.Right - cornerGuardInset, visualBounds.Bottom - cornerGuardInset,
                 target.Left, target.Top, target.Right, target.Bottom))
             return false;
 
