@@ -1,0 +1,164 @@
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using OffWorkWidget;
+using Xunit;
+
+namespace OffWorkWidget.Tests;
+
+public sealed class CoinCapEnforcementTests
+{
+    const string SqliteDll = "winsqlite3.dll";
+
+    [DllImport(SqliteDll, CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_open_v2(byte[] path, out IntPtr db, int flags, IntPtr vfs);
+    [DllImport(SqliteDll, CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_close(IntPtr db);
+    [DllImport(SqliteDll, CallingConvention = CallingConvention.Cdecl)]
+    static extern int sqlite3_exec(IntPtr db, byte[] sql, IntPtr cb, IntPtr arg, out IntPtr errMsg);
+    [DllImport(SqliteDll, CallingConvention = CallingConvention.Cdecl)]
+    static extern void sqlite3_free(IntPtr ptr);
+
+    static void CreateLegacyPlaintextDb(string dbPath, params (string Key, string Value)[] metaRows)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(dbPath)!);
+        int openRc = sqlite3_open_v2(Encoding.UTF8.GetBytes(dbPath + "\0"), out IntPtr db, 6, IntPtr.Zero);
+        Assert.Equal(0, openRc);
+        try
+        {
+            Exec(db, "CREATE TABLE privacy (id INTEGER PRIMARY KEY CHECK(id=1), salt TEXT NOT NULL, hash TEXT NOT NULL, rounds TEXT NOT NULL, salary TEXT NOT NULL);");
+            Exec(db, "CREATE TABLE privacy_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+            foreach (var (k, v) in metaRows)
+                Exec(db, $"INSERT INTO privacy_meta(key, value) VALUES('{k}', '{v}');");
+        }
+        finally
+        {
+            sqlite3_close(db);
+        }
+    }
+
+    static void Exec(IntPtr db, string sql)
+    {
+        int rc = sqlite3_exec(db, Encoding.UTF8.GetBytes(sql + "\0"), IntPtr.Zero, IntPtr.Zero, out IntPtr err);
+        if (err != IntPtr.Zero) sqlite3_free(err);
+        Assert.Equal(0, rc);
+    }
+
+    [Fact]
+    public void LegacyPreEncryptionDb_With9999999Coins_IsForciblyClampedTo9999OnDisk()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-CoinCap-Legacy-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            CreateLegacyPlaintextDb(dbPath,
+                ("coins_balance", "9999999"),
+                ("coins_total", "9999999"),
+                ("retired_effect_refund_pending", "9999999"));
+
+            using (var store = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.Equal(PrivacyStore.CoinBalanceLimit, store.CoinBalance);
+                // Spending 100 must deduct from 9999 -> 9899 (pending refund clamped <= 1000 only refills capped balance, not 9999999)
+                Assert.True(store.UnlockEffect(1));
+                Assert.True(store.CoinBalance <= PrivacyStore.CoinBalanceLimit);
+            }
+
+            // Re-opening confirms 9999 cap was persisted to SQLite
+            using (var reopened = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.True(reopened.CoinBalance <= PrivacyStore.CoinBalanceLimit);
+                reopened.AddCoins(50000);
+                Assert.Equal(PrivacyStore.CoinBalanceLimit, reopened.CoinBalance);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void LegacyPreEncryptionDb_WithoutBalanceRow_ClampsCopiedTotalTo9999()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-CoinCap-NoBal-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            CreateLegacyPlaintextDb(dbPath, ("coins_total", "9999999"));
+
+            using var store = new PrivacyStore(dbPath, 0m);
+            Assert.Equal(PrivacyStore.CoinBalanceLimit, store.CoinBalance);
+            Assert.True(store.UnlockEffect(1)); // Price = 100
+            Assert.Equal(PrivacyStore.CoinBalanceLimit - 100, store.CoinBalance);
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void AlreadyEncryptedDb_With9999999StoredBalance_IsClampedTo9999OnReopen()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-CoinCap-Enc-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            using (var store = new PrivacyStore(dbPath, 0m))
+            {
+                // Simulate a user who already migrated a tampered 9999999 balance into v2-encrypted storage before this fix
+                var writeMeta = typeof(PrivacyStore).GetMethod("WriteMeta",
+                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+                Assert.NotNull(writeMeta);
+                writeMeta!.Invoke(store, new object[] { "coins_balance", "9999999" });
+            }
+
+            // Re-open must forcibly normalize encrypted coins_balance to 9999 on disk
+            using (var reopened = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.Equal(PrivacyStore.CoinBalanceLimit, reopened.CoinBalance);
+                Assert.True(reopened.UnlockEffect(1)); // Price = 100
+                Assert.Equal(9899, reopened.CoinBalance);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void SharedExportedBackup_With9999999Coins_IsClampedTo9999AfterRestore()
+    {
+        string srcDir = Path.Combine(Path.GetTempPath(), "YouPan-CoinCap-Src-" + Guid.NewGuid().ToString("N"));
+        string dstDir = Path.Combine(Path.GetTempPath(), "YouPan-CoinCap-Dst-" + Guid.NewGuid().ToString("N"));
+        string zipPath = Path.Combine(Path.GetTempPath(), "YouPan-CoinCap-Shared-" + Guid.NewGuid().ToString("N") + ".zip");
+        try
+        {
+            // User A had a tampered 9999999 plaintext DB and exported a backup zip to share with User B
+            CreateLegacyPlaintextDb(Path.Combine(srcDir, "privacy.db"),
+                ("coins_balance", "9999999"),
+                ("coins_total", "9999999"));
+            DataBackupService.ExportBackup(srcDir, zipPath, "1.1.85");
+
+            // User B restores that backup via DataBackupService
+            var staged = DataBackupService.StageRestore(zipPath, dstDir, "1.1.85");
+            Assert.True(staged.Valid, staged.ErrorMessage);
+            Assert.True(DataBackupService.ApplyPendingRestoreIfPresent(dstDir));
+
+            // On User B's launch, PrivacyStore migrates & forcibly caps coins_balance to 9999
+            using var userBStore = new PrivacyStore(Path.Combine(dstDir, "privacy.db"), 0m);
+            Assert.Equal(PrivacyStore.CoinBalanceLimit, userBStore.CoinBalance);
+            Assert.True(userBStore.UnlockEffect(1)); // Price = 100
+            Assert.Equal(9899, userBStore.CoinBalance);
+        }
+        finally
+        {
+            try { Directory.Delete(srcDir, true); } catch { }
+            try { Directory.Delete(dstDir, true); } catch { }
+            try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
+        }
+    }
+}

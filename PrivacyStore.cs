@@ -86,7 +86,11 @@ namespace OffWorkWidget
         internal Task CheckpointForBackupAsync()
         {
             if (databasePath == ":memory:") return Task.CompletedTask;
-            return WriteAsync(writer => writer.Execute("PRAGMA wal_checkpoint(TRUNCATE)"), Changes.None);
+            return WriteAsync(writer =>
+            {
+                writer.EnforceCoinBalanceLimit();
+                writer.Execute("PRAGMA wal_checkpoint(TRUNCATE)");
+            }, Changes.None);
         }
 
         void NotifyWriteSubscribers(Action? subscribers)
@@ -122,10 +126,11 @@ namespace OffWorkWidget
                 Execute("CREATE TABLE IF NOT EXISTS privacy_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
                 InitializeMetaEncryption(path);
                 if (ReadMeta("coins_balance") == null)
-                    WriteMeta("coins_balance", ReadMeta("coins_total") ?? "0");
+                    WriteMetaInt("coins_balance", Math.Clamp(ReadMetaInt("coins_total"), 0, CoinBalanceLimit));
                 if (Read() == null) Execute("INSERT OR IGNORE INTO privacy(id,salt,hash,rounds,salary) VALUES(1,'','','',?)", Seal(initialSalary));
                 LoadSalary(); // A damaged database must not fall back to an unlocked default.
                 RefundRetiredEffects();
+                EnforceCoinBalanceLimit();
                 _ = Koi3DLastFeedUtc; // Initialize once here, never on an animation's first read.
             }
             catch { Dispose(); throw; }

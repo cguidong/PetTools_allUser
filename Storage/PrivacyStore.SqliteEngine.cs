@@ -71,11 +71,23 @@ namespace OffWorkWidget
                 foreach (var entry in legacyRows)
                 {
                     if (entry.Key == MetaMasterKeyRow) continue;
-                    if (entry.Key == "coins_balance") hasBalance = true;
-                    else if (entry.Key == "coins_total") legacyTotal = entry.Value;
-                    WriteMeta(entry.Key, entry.Value);
+                    string valueToWrite = entry.Value;
+                    if (entry.Key == "coins_balance")
+                    {
+                        hasBalance = true;
+                        valueToWrite = ClampMetaIntString(entry.Value, CoinBalanceLimit);
+                    }
+                    else if (entry.Key == "retired_effect_refund_pending")
+                    {
+                        valueToWrite = ClampMetaIntString(entry.Value, MaxRetiredEffectRefund);
+                    }
+                    else if (entry.Key == "coins_total")
+                    {
+                        legacyTotal = entry.Value;
+                    }
+                    WriteMeta(entry.Key, valueToWrite);
                 }
-                if (!hasBalance) WriteMeta("coins_balance", legacyTotal ?? "0");
+                if (!hasBalance) WriteMeta("coins_balance", ClampMetaIntString(legacyTotal, CoinBalanceLimit));
                 Execute("COMMIT");
             }
             catch

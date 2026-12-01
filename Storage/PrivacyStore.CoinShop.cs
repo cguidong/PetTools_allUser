@@ -13,8 +13,43 @@ namespace OffWorkWidget
     public sealed partial class PrivacyStore
     {
         public int CoinCount => ReadMetaInt("coins_total");
-        public int CoinBalance => ReadMetaInt("coins_balance");
+        public int CoinBalance => Math.Clamp(ReadMetaInt("coins_balance"), 0, CoinBalanceLimit);
         internal const int CoinBalanceLimit = 9999;
+        // Maximum legitimate retired-effect refund (effects #4=200, #6=500, #18=300).
+        internal const int MaxRetiredEffectRefund = 1000;
+
+        static string ClampMetaIntString(string? raw, int max)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return "0";
+            if (long.TryParse(raw.Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed))
+                return Math.Clamp(parsed, 0L, max).ToString(CultureInfo.InvariantCulture);
+            return "0";
+        }
+
+        // Persistently enforces the 9999 coin balance cap (and pending refund cap) in SQLite on startup,
+        // after backup restore, and before backup export so pre-encryption tampered databases (e.g. 9999999)
+        // are permanently normalized to 9999 on disk.
+        internal void EnforceCoinBalanceLimit()
+        {
+            Execute("BEGIN IMMEDIATE");
+            try
+            {
+                string? rawBalanceText = ReadMeta("coins_balance");
+                int clampedBalance = int.Parse(ClampMetaIntString(rawBalanceText, CoinBalanceLimit), CultureInfo.InvariantCulture);
+                if (rawBalanceText == null || !string.Equals(rawBalanceText.Trim(), clampedBalance.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                    WriteMetaInt("coins_balance", clampedBalance);
+
+                string? rawPendingText = ReadMeta("retired_effect_refund_pending");
+                if (rawPendingText != null)
+                {
+                    int clampedPending = int.Parse(ClampMetaIntString(rawPendingText, MaxRetiredEffectRefund), CultureInfo.InvariantCulture);
+                    if (!string.Equals(rawPendingText.Trim(), clampedPending.ToString(CultureInfo.InvariantCulture), StringComparison.Ordinal))
+                        WriteMetaInt("retired_effect_refund_pending", clampedPending);
+                }
+                Execute("COMMIT");
+            }
+            catch { TryRollback(); throw; }
+        }
         internal event Action? BalanceChanged;
         internal event Action? EffectUnlockedChanged;
         internal void NotifyBalanceChanged() => BalanceChanged?.Invoke();
@@ -91,10 +126,18 @@ namespace OffWorkWidget
         // Preserve any refund that cannot fit in the integer balance until coins are spent.
         void ApplyPendingEffectRefund()
         {
-            int pending = ReadMetaInt("retired_effect_refund_pending");
+            int rawPending = ReadMetaInt("retired_effect_refund_pending");
+            int pending = Math.Clamp(rawPending, 0, MaxRetiredEffectRefund);
+            if (pending != rawPending) WriteMetaInt("retired_effect_refund_pending", pending);
             if (pending == 0) return;
-            int balance = CoinBalance, credit = Math.Min(pending, Math.Max(0, CoinBalanceLimit - balance));
-            if (credit == 0) return;
+            int rawBalance = ReadMetaInt("coins_balance");
+            int balance = Math.Clamp(rawBalance, 0, CoinBalanceLimit);
+            int credit = Math.Min(pending, Math.Max(0, CoinBalanceLimit - balance));
+            if (credit == 0)
+            {
+                if (balance != rawBalance) WriteMetaInt("coins_balance", balance);
+                return;
+            }
             WriteMetaInt("coins_balance", balance + credit);
             WriteMetaInt("retired_effect_refund_pending", pending - credit);
         }
@@ -107,10 +150,12 @@ namespace OffWorkWidget
             try
             {
                 count = CoinCount;
-                int balance = CoinBalance;
+                int rawBalance = ReadMetaInt("coins_balance");
+                int clampedBalance = Math.Clamp(rawBalance, 0, CoinBalanceLimit);
                 count = (int)Math.Min(int.MaxValue, (long)count + amount);
                 WriteMetaInt("coins_total", count);
-                if (balance < CoinBalanceLimit) WriteMetaInt("coins_balance", (int)Math.Min(CoinBalanceLimit, (long)balance + amount));
+                int nextBalance = (int)Math.Clamp((long)clampedBalance + amount, 0, CoinBalanceLimit);
+                if (nextBalance != rawBalance) WriteMetaInt("coins_balance", nextBalance);
                 Execute("COMMIT");
             }
             catch { TryRollback(); throw; }
