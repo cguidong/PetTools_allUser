@@ -73,6 +73,12 @@ internal static partial class WindowBackdropCapture
         {
             dark = true;
         }
+        else if (SystemTheme.IsDark())
+        {
+            // Many Electron / Chromium / custom-chrome dark apps leave DWMWA_USE_IMMERSIVE_DARK_MODE unset (0);
+            // follow Windows system theme instead of flashing bright white over a dark desktop.
+            dark = true;
+        }
         if (dark)
         {
             r = 36; g = 38; b = 43; // Soft dark surface (#24262B)

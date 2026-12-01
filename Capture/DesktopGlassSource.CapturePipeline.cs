@@ -60,7 +60,7 @@ internal sealed partial class DesktopGlassSource
             // PrintWindow is a synchronous cross-process message: one hung source
             // window can block the worker forever and freeze the glass on an old
             // scene. Abandon that pass and stop using blocking sources for a while.
-            captureGeneration++;
+            Interlocked.Increment(ref captureGeneration);
             inFlight = false;
             blockingCooldownUntil = MotionClock + blockingCooldown;
             // Retrying a hung source every second would pile up blocked workers.
@@ -73,7 +73,7 @@ internal sealed partial class DesktopGlassSource
         UpdateRemoteBackdrop(triggerCapture: false);
         bool droppedUnavailable = HasUnavailableSource();
         Volatile.Write(ref backgroundFrameWanted, 0);
-        int pass = ++captureGeneration;
+        int pass = Interlocked.Increment(ref captureGeneration);
         if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return;
         long now = MotionClock;
         SampleDragSpeed(x, y);
@@ -168,6 +168,7 @@ internal sealed partial class DesktopGlassSource
         int previousAtlasX = atlasX, previousAtlasY = atlasY;
         long startingContentRevision = CompositorWindowCapture.Revision;
         var activePresenter = presenter;
+        bool presenterSynced = activePresenter is { HasPublishedSurface: true } && uploadedVersion == atlasVersion && stagedVersion == 0;
         bool stageFullAtlasOnWorker = visualDrag || movingScene;
         int workerMinBackingW = stageFullAtlasOnWorker ? Math.Min(Math.Max(right - left, screenRight - screenLeft), cardWidth + movingMargin * 2) : cardWidth;
         int workerMinBackingH = stageFullAtlasOnWorker ? Math.Min(Math.Max(bottom - top, screenBottom - screenTop), cardHeight + movingMargin * 2) : cardHeight;
@@ -241,24 +242,25 @@ internal sealed partial class DesktopGlassSource
                     using (gpuCandidate)
                     {
                         bool gpuUnchanged = compareScene && previous is { IsDirectGpu: true } &&
+                            presenterSynced &&
                             previous.Width == captureW && previous.Height == captureH &&
                             previous.SourceWindows.Length == 1 && previous.SourceWindows[0] == gpuCandidate.Window &&
                             previous.DirectGpuSerial == gpuCandidate.GpuSerial;
                         bool gpuStaged = false;
                         bool gpuOk = gpuUnchanged;
-                        if (!gpuUnchanged)
+                        if (!gpuUnchanged && pass == Volatile.Read(ref captureGeneration))
                         {
                             if (stageFullAtlasOnWorker)
                             {
                                 gpuStaged = activePresenter.StageGpuSurface(gpuCandidate.Lease.Surface,
                                     gpuCandidate.SrcX, gpuCandidate.SrcY, captureW, captureH,
-                                    workerMinBackingW, workerMinBackingH);
+                                    workerMinBackingW, workerMinBackingH, pass);
                             }
                             else if (cardX >= left && cardY >= top && cardX + cardWidth <= left + captureW && cardY + cardHeight <= top + captureH)
                             {
                                 gpuStaged = activePresenter.StageGpuSurface(gpuCandidate.Lease.Surface,
                                     gpuCandidate.SrcX + (cardX - left), gpuCandidate.SrcY + (cardY - top),
-                                    cardWidth, cardHeight, workerMinBackingW, workerMinBackingH);
+                                    cardWidth, cardHeight, workerMinBackingW, workerMinBackingH, pass);
                             }
                             gpuOk = gpuStaged;
                         }
@@ -327,19 +329,21 @@ internal sealed partial class DesktopGlassSource
                     fresh.Width == previous.Width && fresh.Height == previous.Height &&
                     PixelsEqualFast(fresh.PixelsBGRA, previous.PixelsBGRA);
                 bool stagedOnWorker = false;
-                if (fresh.Success && !unchanged && activePresenter is { CanStageOffUiThread: true })
+                if (fresh.Success && !unchanged && activePresenter is { CanStageOffUiThread: true } &&
+                    pass == Volatile.Read(ref captureGeneration))
                 {
-                    // Upload directly to the D3D11 SwapChain back buffer OFF the UI thread.
-                    // Front buffer remains untouched until UI thread atomically Presents + updates TransformMatrix.
+                    // Upload directly to the D3D11 backing texture OFF the UI thread.
+                    // Pass-id gating inside CompositionSwapChainPresenter ensures an abandoned older pass
+                    // can never overwrite a newer pass's staged pixels during rapid black/white switching.
                     if (stageFullAtlasOnWorker)
                     {
                         stagedOnWorker = activePresenter.StagePixels(fresh.PixelsBGRA, fresh.Width, fresh.Height,
-                            0, 0, fresh.Width, fresh.Height, workerMinBackingW, workerMinBackingH);
+                            0, 0, fresh.Width, fresh.Height, workerMinBackingW, workerMinBackingH, pass);
                     }
                     else if (cardX >= left && cardY >= top && cardX + cardWidth <= left + fresh.Width && cardY + cardHeight <= top + fresh.Height)
                     {
                         stagedOnWorker = activePresenter.StagePixels(fresh.PixelsBGRA, fresh.Width, fresh.Height,
-                            cardX - left, cardY - top, cardWidth, cardHeight, workerMinBackingW, workerMinBackingH);
+                            cardX - left, cardY - top, cardWidth, cardHeight, workerMinBackingW, workerMinBackingH, pass);
                     }
                 }
                 return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, Skipped: false,
@@ -414,6 +418,8 @@ internal sealed partial class DesktopGlassSource
                 {
                     MarkPending("hold");
                     pendingStreak++;
+                    backgroundMotionUntil = Math.Max(backgroundMotionUntil, MotionClock + BackgroundMotionHoldMs);
+                    WakeRendering();
                     if (pendingStreak == 50)
                     {
                         try { App.RecordEvent("glass pending x50 (holding previous scene) reason=" + (pendingReason ?? "-")); } catch { }
@@ -465,6 +471,7 @@ internal sealed partial class DesktopGlassSource
             {
                 atlasX = left; atlasY = top;
                 atlasVersion++;
+                atlasPassId = pass;
                 if (captured.StagedOnWorker && (stageFullAtlasOnWorker || !movedDuringCapture))
                 {
                     stagedVersion = atlasVersion;
@@ -503,10 +510,18 @@ internal sealed partial class DesktopGlassSource
             // The UI continuation can publish before the next render tick; do not hold a ready frame.
             if (!captured.Unchanged || droppedUnavailable)
             {
-                RenderLatest();
-                if (metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil)) MetricsUpdated?.Invoke();
+                bool rendered = RenderLatest();
+                if (rendered && metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil))
+                {
+                    lastAppearanceAtlasVersion = atlasVersion;
+                    MetricsUpdated?.Invoke();
+                }
             }
-            else if (metricsChanged) MetricsUpdated?.Invoke();
+            else if (metricsChanged)
+            {
+                lastAppearanceAtlasVersion = atlasVersion;
+                MetricsUpdated?.Invoke();
+            }
         }
         catch (Exception ex)
         {

@@ -72,17 +72,18 @@ internal sealed partial class DesktopGlassSource
                 int screenH = Math.Max(atlas.Height, GetSystemMetrics(79));
                 int targetW = Math.Min(screenW, w + fullMargin * 2);
                 int targetH = Math.Min(screenH, h + fullMargin * 2);
-                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, 0, 0, atlas.Width, atlas.Height, targetW, targetH);
+                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, 0, 0, atlas.Width, atlas.Height, targetW, targetH, atlasPassId);
             }
             else
             {
-                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, offsetX, offsetY, w, h, w, h);
+                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, offsetX, offsetY, w, h, w, h, atlasPassId);
             }
         }
 
         bool committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,
             presentStagedFrame: needsPresent, visualDrag: visualDrag,
-            fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
+            fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height,
+            expectedPassId: atlasPassId);
         if (!committed)
         {
             // Hardware surface lost permanently? Transparently degrade to WriteableBitmap fallback.
@@ -97,12 +98,15 @@ internal sealed partial class DesktopGlassSource
                 {
                     committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,
                         presentStagedFrame: true, visualDrag: visualDrag,
-                        fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
+                        fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height,
+                        expectedPassId: atlasPassId);
                 }
             }
             if (!committed)
             {
-                // Device recovered or degraded on a direct-GPU frame: trigger immediate recapture.
+                // Device recovered, pass raced, or degraded on a direct-GPU frame: trigger immediate recapture.
+                uploadedVersion = 0;
+                stagedVersion = 0;
                 hasCapturedSceneStamp = false;
                 Capture();
                 return false;
@@ -120,7 +124,10 @@ internal sealed partial class DesktopGlassSource
         FrameCount++;
         long appearanceStarted = GlassProfile.Timestamp();
         if (FrameCount <= 2 || (!visualDrag && MotionClock >= backgroundMotionUntil))
+        {
+            lastAppearanceAtlasVersion = atlasVersion;
             FrameUpdated?.Invoke();
+        }
         double appearanceMs = GlassProfile.Ms(appearanceStarted);
         double intervalMs = lastRenderAt == 0 ? 0 : GlassProfile.Ms(lastRenderAt);
         lastRenderAt = GlassProfile.Timestamp();

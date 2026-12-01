@@ -20,12 +20,12 @@ internal interface IGlassPresenter : IDisposable
 
     // Pure GPU VRAM-to-VRAM staging directly from a WGC IDirect3DSurface (zero CPU readback).
     bool StageGpuSurface(IDirect3DSurface gpuSurface, int srcX, int srcY,
-        int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight);
+        int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0);
 
     // Uploads a sub-rectangle of premultiplied BGRA8 pixels into the presenter's backing surface.
     // When CanStageOffUiThread is true, safe to invoke from the capture worker thread.
     bool StagePixels(byte[] bgraPixels, int sourceWidth, int sourceHeight,
-        int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight);
+        int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0);
 
     // Reads back ONLY the small card region from staged VRAM texture for 200ms adaptive-ink luminance.
     bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination);
@@ -34,7 +34,7 @@ internal interface IGlassPresenter : IDisposable
     // Must be called on the UI thread so BeginDraw/EndDraw and CompositionSurfaceBrush.TransformMatrix commit together.
     bool Commit(int offsetX, int offsetY, uint dpi, int viewWidth, int viewHeight,
         bool presentStagedFrame, bool visualDrag, byte[]? fallbackPixels = null,
-        int fallbackSourceWidth = 0, int fallbackSourceHeight = 0);
+        int fallbackSourceWidth = 0, int fallbackSourceHeight = 0, int expectedPassId = 0);
 
     // Releases oversized backing buffers when paused or hidden.
     void TrimBuffers();

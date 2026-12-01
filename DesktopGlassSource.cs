@@ -32,6 +32,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
     bool uploadedIsFullAtlas;
     int stagedVersion;
     bool stagedIsFullAtlas;
+    int atlasPassId;
+    int lastAppearanceAtlasVersion;
     int motionX, motionY, motionDirectionX, motionDirectionY;
     int displayedWidth, displayedHeight;
     IntPtr renderWindowHandle;
@@ -434,8 +436,13 @@ internal sealed partial class DesktopGlassSource : IDisposable
             BeforeRender?.Invoke();
             bool win10LiveNow = ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive;
             if (!visualDrag && !preparingWindowMove && !followMovingHost && !DragPending && !win10LiveNow &&
-                MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
+                pendingSince == 0 && MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
             {
+                if (atlas != null && lastAppearanceAtlasVersion != atlasVersion)
+                {
+                    lastAppearanceAtlasVersion = atlasVersion;
+                    FrameUpdated?.Invoke();
+                }
                 if (!frozen)
                 {
                     int restMs = ScreenCaptureExperiment.Enabled

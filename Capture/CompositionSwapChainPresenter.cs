@@ -73,6 +73,10 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     int surfaceH;
     bool hasStagedFrame;
     bool hasPresentedFrame;
+    int stagedPassId;
+    int latestAcceptedPassId;
+    int consecutiveBeginDrawFailures;
+    bool presentDirtyParity;
     volatile bool deviceLost;
     volatile bool disposed;
     float lastHostW = -1f, lastHostH = -1f;
@@ -130,7 +134,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     }
 
     public bool StageGpuSurface(IDirect3DSurface gpuSurface, int srcX, int srcY,
-        int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight)
+        int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0)
     {
         if (disposed || deviceLost || gpuSurface == null || copyWidth <= 0 || copyHeight <= 0 || srcX < 0 || srcY < 0)
             return false;
@@ -150,6 +154,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
             lock (gpuGate)
             {
                 if (disposed || deviceLost || d3dDevice == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+                if (passId > 0 && passId < latestAcceptedPassId) return false;
                 if (sharedDeviceGen >= 0 && sharedDeviceGen != CompositorWindowCapture.SharedDeviceGeneration)
                 {
                     deviceLost = true;
@@ -192,6 +197,8 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
                     (d3dContext, stagedTexture, 0, 0, 0, 0, srcTex, 0, &srcBox);
                 stagedCopyW = copyWidth;
                 stagedCopyH = copyHeight;
+                stagedPassId = passId;
+                if (passId > latestAcceptedPassId) latestAcceptedPassId = passId;
                 hasStagedFrame = true;
                 return true;
             }
@@ -285,7 +292,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     }
 
     public bool StagePixels(byte[] bgraPixels, int sourceWidth, int sourceHeight,
-        int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight)
+        int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0)
     {
         if (disposed || deviceLost || bgraPixels == null || copyWidth <= 0 || copyHeight <= 0) return false;
         if (srcX < 0 || srcY < 0 || srcX + copyWidth > sourceWidth || srcY + copyHeight > sourceHeight) return false;
@@ -295,6 +302,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         lock (gpuGate)
         {
             if (disposed || deviceLost || d3dDevice == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+            if (passId > 0 && passId < latestAcceptedPassId) return false;
 
             int needW = Math.Max(copyWidth, minBackingWidth);
             int needH = Math.Max(copyHeight, minBackingHeight);
@@ -324,6 +332,8 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
             }
             stagedCopyW = copyWidth;
             stagedCopyH = copyHeight;
+            stagedPassId = passId;
+            if (passId > latestAcceptedPassId) latestAcceptedPassId = passId;
             hasStagedFrame = true;
             return true;
         }
@@ -331,7 +341,7 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
 
     public bool Commit(int offsetX, int offsetY, uint dpi, int viewWidth, int viewHeight,
         bool presentStagedFrame, bool visualDrag, byte[]? fallbackPixels = null,
-        int fallbackSourceWidth = 0, int fallbackSourceHeight = 0)
+        int fallbackSourceWidth = 0, int fallbackSourceHeight = 0, int expectedPassId = 0)
     {
         if (disposed || spriteVisual == null || surfaceBrush == null || drawingSurface == null) return false;
 
@@ -341,14 +351,20 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         bool presentedNow = false;
         if (presentStagedFrame)
         {
+            bool passMismatch;
+            lock (gpuGate)
+            {
+                passMismatch = expectedPassId > 0 && hasStagedFrame && stagedPassId != expectedPassId;
+                if (passMismatch) hasStagedFrame = false;
+            }
             if (!hasStagedFrame && fallbackPixels != null && fallbackSourceWidth > 0 && fallbackSourceHeight > 0)
             {
                 if (visualDrag)
                     StagePixels(fallbackPixels, fallbackSourceWidth, fallbackSourceHeight, 0, 0,
-                        fallbackSourceWidth, fallbackSourceHeight, fallbackSourceWidth, fallbackSourceHeight);
+                        fallbackSourceWidth, fallbackSourceHeight, fallbackSourceWidth, fallbackSourceHeight, expectedPassId);
                 else
                     StagePixels(fallbackPixels, fallbackSourceWidth, fallbackSourceHeight,
-                        offsetX, offsetY, viewWidth, viewHeight, viewWidth, viewHeight);
+                        offsetX, offsetY, viewWidth, viewHeight, viewWidth, viewHeight, expectedPassId);
             }
 
             lock (gpuGate)
@@ -358,10 +374,15 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
 
                 int copyW = stagedCopyW;
                 int copyH = stagedCopyH;
-                if (copyW > surfaceW || copyH > surfaceH)
+                bool needGrow = copyW > surfaceW || copyH > surfaceH;
+                // After returning from a drag, shrink an oversized drag-atlas surface back to exact stationary
+                // card dimensions so stationary updates always use full-surface BeginDraw(null) with zero DWM
+                // partial-rect quirks and immediately reclaim extra VRAM.
+                bool needShrink = !visualDrag && copyW > 0 && copyH > 0 && (surfaceW > copyW + 64 || surfaceH > copyH + 64);
+                if (needGrow || needShrink)
                 {
-                    int targetW = Math.Max(surfaceW, stagedTexW);
-                    int targetH = Math.Max(surfaceH, stagedTexH);
+                    int targetW = needGrow ? Math.Max(surfaceW, stagedTexW) : copyW;
+                    int targetH = needGrow ? Math.Max(surfaceH, stagedTexH) : copyH;
                     var size = new Win32Size { Width = targetW, Height = targetH };
                     int rhr = ((delegate* unmanaged[Stdcall]<IntPtr, Win32Size, int>)Slot(surfaceInterop, DrawingSurfaceResizeSlot))
                         (surfaceInterop, size);
@@ -378,23 +399,25 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
                 Guid dxgiSurfIid = IidIdxgiSurface;
                 IntPtr dxgiSurface = IntPtr.Zero;
                 Win32Point updateOffset;
-                // Pass null updateRect on initial/resized draws (DirectComposition returns E_INVALIDARG for partial rects on fresh surfaces).
+                // Pass null updateRect on initial/resized/exact-size draws so DirectComposition invalidates the full surface.
                 var updateRect = new Win32Rect { Left = 0, Top = 0, Right = copyW, Bottom = copyH };
-                Win32Rect* rectPtr = (!hasPresentedFrame || copyW == surfaceW && copyH == surfaceH) ? null : &updateRect;
+                Win32Rect* rectPtr = (!hasPresentedFrame || (copyW == surfaceW && copyH == surfaceH)) ? null : &updateRect;
                 int bhr = ((delegate* unmanaged[Stdcall]<IntPtr, Win32Rect*, Guid*, IntPtr*, Win32Point*, int>)Slot(surfaceInterop, DrawingSurfaceBeginDrawSlot))
                     (surfaceInterop, rectPtr, &dxgiSurfIid, &dxgiSurface, &updateOffset);
-                if (bhr == unchecked((int)0x80070057) && rectPtr != null)
+                if (bhr < 0 && rectPtr != null)
                 {
-                    // Fallback to full-surface BeginDraw if driver rejects partial rect update.
+                    // Any partial-rect rejection falls back immediately to full-surface BeginDraw(null).
                     bhr = ((delegate* unmanaged[Stdcall]<IntPtr, Win32Rect*, Guid*, IntPtr*, Win32Point*, int>)Slot(surfaceInterop, DrawingSurfaceBeginDrawSlot))
                         (surfaceInterop, null, &dxgiSurfIid, &dxgiSurface, &updateOffset);
                 }
                 if (bhr < 0 || dxgiSurface == IntPtr.Zero)
                 {
-                    if (IsDeviceLostHr(bhr)) deviceLost = true;
+                    consecutiveBeginDrawFailures++;
+                    if (IsDeviceLostHr(bhr) || consecutiveBeginDrawFailures >= 2) deviceLost = true;
                     try { App.RecordEvent("glass-surface-begindraw-hr=0x" + bhr.ToString("X8")); } catch { }
                     return false;
                 }
+                consecutiveBeginDrawFailures = 0;
 
                 IntPtr dstTex = IntPtr.Zero;
                 try
@@ -442,6 +465,14 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
             surfaceBrush.TransformMatrix = matrix;
             lastTransform = matrix;
             hasLastTransform = true;
+        }
+        // Force DirectComposition to dirty surfaceBrush -> spriteVisual -> LiquidGlassBrush's
+        // CompositionBackdropBrush whenever new pixels were drawn while stationary (matrix unchanged),
+        // preventing stale glass frames after rapid black/white window switches or long idle periods.
+        if (presentedNow)
+        {
+            presentDirtyParity = !presentDirtyParity;
+            surfaceBrush.Offset = new Vector2(presentDirtyParity ? 0.0001f : 0f, 0f);
         }
 
         return presentedNow || hasPresentedFrame;
