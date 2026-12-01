@@ -21,19 +21,21 @@ internal sealed partial class DesktopGlassSource : IDisposable
     // The parent composition clip supplies the single antialiased outer contour.
     readonly Border image = new Border { IsHitTestVisible = false };
     long nextOverlayCheck;
-    readonly ImageBrush sourceBrush = new ImageBrush { Stretch = Stretch.Fill };
-    readonly MatrixTransform samplingTransform = new MatrixTransform();
+    IGlassPresenter? presenter;
     readonly DispatcherQueueTimer timer;
     readonly DispatcherQueue dispatcher;
-    WriteableBitmap? bitmap, atlasBitmap;
-    Stream? bitmapStream, atlasStream;
     bool visualDrag, followMovingHost, preparingWindowMove, retainedVisualBounds;
     Win32Rect visualBounds;
+    bool hasDirectDragPos;
+    int directDragX, directDragY, directDragW, directDragH;
     int uploadedVersion;
+    bool uploadedIsFullAtlas;
+    int stagedVersion;
+    bool stagedIsFullAtlas;
     int motionX, motionY, motionDirectionX, motionDirectionY;
     int displayedWidth, displayedHeight;
     IntPtr renderWindowHandle;
-    byte[]? spareScenePixels, sceneScratchPixels, stationaryUploadBuffer;
+    byte[]? spareScenePixels, sceneScratchPixels;
     long lastSourceAvailabilityCheck, lastUnavailableCheckAt, fastDragHoldUntil;
     bool fastDragLatched;
     uint cachedDpi = 96;
@@ -98,9 +100,9 @@ internal sealed partial class DesktopGlassSource : IDisposable
     // Motion sampling follows the monitor's refresh rate; slower displays keep a
     // 17ms floor so the worker is never asked for more than the compositor shows.
     int motionInterval = 16;
-    const int MovingCaptureMargin = 160;
-    const int FastDragSpeed = 1400, FastMovingCaptureMargin = 240;
-    const int Win10DxgiMovingMargin = 192, Win10DxgiFastMargin = 256;
+    const int MovingCaptureMargin = GlassDragPrefetchPolicy.DefaultMovingMarginPx;
+    const int FastDragSpeed = 1400;
+    const int Win10DxgiMovingMargin = GlassDragPrefetchPolicy.DxgiWin10MovingMarginPx;
     bool win10HighResTimerActive;
     int remoteCheckInFlight;
 
@@ -119,7 +121,6 @@ internal sealed partial class DesktopGlassSource : IDisposable
     double dragSpeed;
     long dragSampleAt;
     IntPtr lastDragMonitor;
-    byte[]? atlasRowPackBuffer;
     int dragSampleX, dragSampleY;
     int windowMotionDirty;
     Win32Rect motionBounds;
@@ -177,6 +178,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
     void RefreshDisplayMetrics()
     {
         motionInterval = DisplayRefreshInterval();
+        CompositorWindowCapture.TargetFrameIntervalMs = motionInterval;
         uint dpi = GetDpiForWindow(handle);
         if (dpi >= 96) cachedDpi = dpi;
     }
@@ -191,7 +193,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
     internal double TextLuminance => Volatile.Read(ref metrics).TextLuminance;
     internal double? TextRegionLuminance => Volatile.Read(ref metrics).TextRegionLuminance;
     internal bool? StatsDark => Volatile.Read(ref metrics).StatsDark;
-    internal bool IsReady => IsActive && sourceBrush.ImageSource != null && LastError == null;
+    internal bool IsReady => IsActive && presenter?.HasPublishedSurface == true && LastError == null;
     internal int FrameCount { get; private set; }
     internal int CapturedWindows { get; private set; }
 
@@ -243,6 +245,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
         CompositorWindowCapture.HostMoving = false;
         CompositorWindowCapture.ReleaseAll();
         ScreenCaptureExperiment.Release();
+        presenter?.TrimBuffers();
     }
 
     internal void Resume()
@@ -370,8 +373,19 @@ internal sealed partial class DesktopGlassSource : IDisposable
     {
         if (disposed || IsActive) return;
         RefreshDisplayMetrics();
-        image.Background = sourceBrush;
         surface.Children.Insert(0, image);
+        presenter = CompositionSwapChainPresenter.TryCreate(image);
+        if (presenter == null)
+        {
+            presenter = new WriteableBitmapGlassPresenter();
+            presenter.Attach(image);
+            try { App.RecordEvent("glass-presenter=writeablebitmap-fallback"); } catch { }
+        }
+        else
+        {
+            if (GlassProfile.Enabled) GlassProfile.Event("glass-presenter=d3d11-composition-surface");
+        }
+        SynchronizeGeometry();
         IsActive = true;
         lastPublishAt = MotionClock;
         WakeRendering();
@@ -486,15 +500,13 @@ internal sealed partial class DesktopGlassSource : IDisposable
         windowEventProc = null;
         Interlocked.Exchange(ref windowMotionDirty, 0);
         atlas = null;
-        bitmapStream?.Dispose(); atlasStream?.Dispose();
-        bitmapStream = atlasStream = null;
-        bitmap = atlasBitmap = null;
+        presenter?.Dispose();
+        presenter = null;
         BeforeRender = null;
         FrameUpdated = MetricsUpdated = null;
         metrics = Metrics.None;
-        spareScenePixels = sceneScratchPixels = stationaryUploadBuffer = atlasRowPackBuffer = null;
+        spareScenePixels = sceneScratchPixels = null;
         surface.Children.Remove(image);
-        sourceBrush.ImageSource = null;
         CompositorWindowCapture.ReleaseAll();
     }
 

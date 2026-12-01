@@ -13,11 +13,15 @@ internal sealed class GlassBackdrop : IDisposable
     private readonly Window window;
     private bool disposed;
     private readonly Stopwatch interactionClock = Stopwatch.StartNew();
-    private double lastInteractionTime, glareAngle = -55, glareTargetAngle = -55;
-    private double glareFactor = 6.2, glareTargetFactor = 6.2;
+    private double lastInteractionTime, glareAngle = -55, glareTargetAngle = -55, glareAngleVel;
+    private double glareFactor = 6.2, glareTargetFactor = 6.2, glareFactorVel;
+    private double hoverAngleOffset, hoverFactorBonus;
+    private double dragAngleOffset, dragFactorBonus;
     private double opticalScale = -1;
     internal LiquidGlassBrush Brush { get; }
-    internal bool IsAnimating => glareAngle != glareTargetAngle || glareFactor != glareTargetFactor;
+    internal bool IsAnimating =>
+        glareAngle != glareTargetAngle || glareFactor != glareTargetFactor ||
+        Math.Abs(glareAngleVel) > 0.01 || Math.Abs(glareFactorVel) > 0.005;
     internal Action? InteractionChanged;
     internal bool IsSupported => true;
     internal string? LastError => LiquidGlassBrush.LastError;
@@ -59,8 +63,32 @@ internal sealed class GlassBackdrop : IDisposable
 
     internal void SetInteraction(double x, double y, bool active)
     {
-        glareTargetAngle = active ? -55 + Math.Clamp(x, -1, 1) * 10 - Math.Clamp(y, -1, 1) * 5 : -55;
-        glareTargetFactor = active ? 8.5 : 6.2;
+        hoverAngleOffset = active ? Math.Clamp(x, -1, 1) * 10 - Math.Clamp(y, -1, 1) * 5 : 0;
+        hoverFactorBonus = active ? 2.3 : 0;
+        RecomputeGlareTargets();
+    }
+
+    internal void SetDragVelocity(double vxDipPerSec, double vyDipPerSec)
+    {
+        double speed = Math.Sqrt(vxDipPerSec * vxDipPerSec + vyDipPerSec * vyDipPerSec);
+        if (speed < 25)
+        {
+            if (dragAngleOffset == 0 && dragFactorBonus == 0) return;
+            dragAngleOffset = 0;
+            dragFactorBonus = 0;
+        }
+        else
+        {
+            dragAngleOffset = Math.Clamp(vxDipPerSec / 110.0 - vyDipPerSec / 220.0, -14.0, 14.0);
+            dragFactorBonus = Math.Clamp((speed - 25.0) / 900.0, 0.0, 1.8) * 1.1;
+        }
+        RecomputeGlareTargets();
+    }
+
+    void RecomputeGlareTargets()
+    {
+        glareTargetAngle = -55 + hoverAngleOffset + dragAngleOffset;
+        glareTargetFactor = 6.2 + Math.Max(hoverFactorBonus, dragFactorBonus);
         if (IsAnimating) InteractionChanged?.Invoke();
     }
 
@@ -70,11 +98,19 @@ internal sealed class GlassBackdrop : IDisposable
         double now = interactionClock.Elapsed.TotalSeconds;
         double delta = Math.Clamp(now - lastInteractionTime, 0, .05);
         lastInteractionTime = now;
-        double blend = animationsEnabled ? 1 - Math.Exp(-delta / .14) : 1;
-        glareAngle += (glareTargetAngle - glareAngle) * blend;
-        glareFactor += (glareTargetFactor - glareFactor) * blend;
-        if (Math.Abs(glareTargetAngle - glareAngle) < .02) glareAngle = glareTargetAngle;
-        if (Math.Abs(glareTargetFactor - glareFactor) < .01) glareFactor = glareTargetFactor;
+        if (animationsEnabled)
+        {
+            // Critically-damped optical spring: fluid mercury glide with zero overshoot.
+            (glareAngle, glareAngleVel) = GlassDragPrefetchPolicy.StepCriticallyDampedSpring(
+                glareAngle, glareAngleVel, glareTargetAngle, omega: 16.0, dt: delta, settleEpsilon: 0.02);
+            (glareFactor, glareFactorVel) = GlassDragPrefetchPolicy.StepCriticallyDampedSpring(
+                glareFactor, glareFactorVel, glareTargetFactor, omega: 14.0, dt: delta, settleEpsilon: 0.008);
+        }
+        else
+        {
+            glareAngle = glareTargetAngle; glareAngleVel = 0;
+            glareFactor = glareTargetFactor; glareFactorVel = 0;
+        }
         if (Math.Abs(Brush.GlareAngle - glareAngle) > .01) Brush.GlareAngle = glareAngle;
         if (Math.Abs(Brush.GlareFactor - glareFactor) > .005) Brush.GlareFactor = glareFactor;
     }

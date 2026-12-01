@@ -234,15 +234,28 @@ internal sealed partial class DesktopGlassSource
         RefreshDisplayMetrics();
         fastDragLatched = false; fastDragHoldUntil = 0;
         followMovingHost = true;
+        hasDirectDragPos = true;
+        directDragX = x; directDragY = y; directDragW = width; directDragH = height;
         CompositorWindowCapture.HostMoving = true;
         SyncWin10TimerPrecision(true);
         motionX = x; motionY = y; motionDirectionX = motionDirectionY = 0;
         Capture();
     }
 
+    // Receives exact physical render origin immediately after SetWindowPos so
+    // CompositionSurfaceBrush.TransformMatrix commits on the exact same frame without ClientToScreen lag.
+    internal void NotifyHostDragPosition(int renderX, int renderY)
+    {
+        if (!followMovingHost || disposed) return;
+        hasDirectDragPos = true;
+        directDragX = renderX;
+        directDragY = renderY;
+    }
+
     internal void EndWindowMove()
     {
         preparingWindowMove = false;
+        hasDirectDragPos = false;
         // Keep moderate-sized scene buffers reusable across drags to avoid repeated LOH allocations and Gen2 GC pauses.
         if (spareScenePixels != null && spareScenePixels.Length > 8 * 1024 * 1024) spareScenePixels = null;
         if (sceneScratchPixels != null && sceneScratchPixels.Length > 8 * 1024 * 1024) sceneScratchPixels = null;
@@ -281,6 +294,7 @@ internal sealed partial class DesktopGlassSource
         Volatile.Write(ref layoutBurstUntil, 0);
         timer.Interval = TimeSpan.FromMilliseconds(CaptureInterval);
         followMovingHost = false;
+        hasDirectDragPos = false;
         CompositorWindowCapture.HostMoving = false;
         SyncWin10TimerPrecision(ScreenCaptureExperiment.IsLiveActive);
         displayedX = int.MinValue;

@@ -99,6 +99,9 @@ internal static class CompositorWindowCapture
     // display frame instead of waiting for a throttle window.
     const int FrameIntervalMilliseconds = 16, FastFrameIntervalMilliseconds = 8, FailureRetryMilliseconds = 5000, DisposedRetryMilliseconds = 250;
     internal static volatile bool HostMoving;
+    // Tracks the active monitor's native frame period (e.g. 6ms at 144Hz, 4ms at 240Hz) so
+    // live background video/scrolling & drag recrops stay locked to the display's real refresh rate.
+    internal static volatile int TargetFrameIntervalMs = FastFrameIntervalMilliseconds;
     static readonly Timer reaper = new Timer(_ => Reap(), null, 1000, 1000);
     static long cachedPixels;
     static string? lastError;
@@ -480,8 +483,9 @@ internal static class CompositorWindowCapture
                         if (!regionRefresh && ReferenceEquals(curCheck, lastCpuReadGpu)) return;
                         refreshRequested = regionRefresh;
                     }
-                    int interval = refreshRequested || fast ? FastFrameIntervalMilliseconds : FrameIntervalMilliseconds;
-                    int delay = (int)Math.Max(0, interval - (Environment.TickCount64 - lastRead));
+                    int nativeFast = Math.Clamp(TargetFrameIntervalMs, 4, FrameIntervalMilliseconds);
+                    int interval = refreshRequested ? 0 : (fast ? nativeFast : FrameIntervalMilliseconds);
+                    int delay = interval <= 0 ? 0 : (int)Math.Max(0, interval - (Environment.TickCount64 - lastRead));
                     if (delay > 0) await Task.Delay(delay);
                     lock (sync)
                     {
@@ -609,7 +613,8 @@ internal static class CompositorWindowCapture
             lock (sync)
             {
                 if (disposed || session == null || fastCapture == fast) return;
-                LimitCaptureRate(session, fast ? FastFrameIntervalMilliseconds : FrameIntervalMilliseconds);
+                int fastMs = Math.Clamp(TargetFrameIntervalMs, 4, FrameIntervalMilliseconds);
+                LimitCaptureRate(session, fast ? fastMs : FrameIntervalMilliseconds);
                 Volatile.Write(ref fastCapture, fast);
             }
         }

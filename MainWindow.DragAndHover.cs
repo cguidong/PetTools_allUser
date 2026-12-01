@@ -200,14 +200,26 @@ public sealed partial class MainWindow
         int dx = currentCursor.X - initialCursor.X, dy = currentCursor.Y - initialCursor.Y;
         if (!dragMoved && Math.Abs(dx) < GetSystemMetrics(68) && Math.Abs(dy) < GetSystemMetrics(69)) return;
         var target = new PointInt32(initialWindowPos.X + dx, initialWindowPos.Y + dy);
-        if (target.X == lastDragPosition.X && target.Y == lastDragPosition.Y) return;
+        if (target.X == lastDragPosition.X && target.Y == lastDragPosition.Y)
+        {
+            if (dragMoved && elapsed.ElapsedMilliseconds - lastDragVelSampleAt > 75)
+                glass.SetDragVelocity(0, 0);
+            return;
+        }
         var position = ClampDragPosition(target);
-        if (position.X == lastDragPosition.X && position.Y == lastDragPosition.Y) return;
+        if (position.X == lastDragPosition.X && position.Y == lastDragPosition.Y)
+        {
+            if (dragMoved && elapsed.ElapsedMilliseconds - lastDragVelSampleAt > 75)
+                glass.SetDragVelocity(0, 0);
+            return;
+        }
         // Keep the HWND at normal size. Pure motion reuses one uploaded scene
         // instead of cropping and uploading the card bitmap at each position.
         bool firstMove = !dragMoved;
         long moveStarted = GlassProfile.Timestamp();
         SetWindowPos(hwnd, IntPtr.Zero, position.X, position.Y, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+        if (!firstMove)
+            desktopSource.NotifyHostDragPosition(position.X + dragChildInsetX, position.Y + dragChildInsetY);
         if (GlassProfile.Enabled)
         {
             double moveMs = GlassProfile.Ms(moveStarted);
@@ -220,6 +232,7 @@ public sealed partial class MainWindow
             dragVelX, dragVelY,
             position.X - lastDragPosition.X, position.Y - lastDragPosition.Y,
             velScale, Math.Max(0.002, velNowSec - lastDragVelSampleSec));
+        glass.SetDragVelocity(dragVelX, dragVelY);
         lastDragVelSampleAt = velNow;
         lastDragVelSampleSec = velNowSec;
         lastDragPosition = position;
@@ -230,6 +243,15 @@ public sealed partial class MainWindow
             SetPetAnimationsDragPaused(true);
             PauseAmbientStoriesForDrag(true);
             desktopSource.BeginWindowMove();
+            if (desktopSource.TryGetHostRenderBounds(out int rx, out int ry, out _, out _))
+            {
+                dragChildInsetX = rx - position.X;
+                dragChildInsetY = ry - position.Y;
+            }
+            else
+            {
+                dragChildInsetX = dragChildInsetY = 0;
+            }
         }
     }
 
@@ -248,6 +270,7 @@ public sealed partial class MainWindow
     IntPtr dragLastMonitor;
     NativeClientRect dragLastMonitorBounds;
     int dragSnappedEdgeX, dragSnappedEdgeY;
+    int dragChildInsetX, dragChildInsetY;
 
     PointInt32 ClampDragPosition(PointInt32 position)
     {
@@ -494,6 +517,7 @@ public sealed partial class MainWindow
         finally
         {
             desktopSource.DragPending = false;
+            glass.SetDragVelocity(0, 0);
 
             try { desktopSource.EndWindowMove(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
             try { card.ReleasePointerCaptures(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }

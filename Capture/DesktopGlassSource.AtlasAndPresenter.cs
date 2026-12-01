@@ -19,6 +19,7 @@ internal sealed partial class DesktopGlassSource
     {
         if (!image.Width.Equals(surface.Width)) image.Width = surface.Width;
         if (!image.Height.Equals(surface.Height)) image.Height = surface.Height;
+        presenter?.UpdateHostSize(surface.Width, surface.Height);
     }
 
     internal bool SynchronizeVisualFrame() => RenderLatest();
@@ -28,7 +29,7 @@ internal sealed partial class DesktopGlassSource
 
     bool RenderLatest()
     {
-        if (disposed || frozen || paused || !IsActive || atlas == null || !IsWindowVisible(handle) || IsIconic(handle)) return false;
+        if (disposed || frozen || paused || !IsActive || atlas == null || presenter == null || !IsWindowVisible(handle) || IsIconic(handle)) return false;
         long renderStarted = GlassProfile.Timestamp();
         double uploadMs = 0;
         SynchronizeGeometry();
@@ -42,93 +43,62 @@ internal sealed partial class DesktopGlassSource
             Capture();
             return false;
         }
-        if (displayedVersion == atlasVersion && displayedX == x && displayedY == y &&
-            displayedWidth == w && displayedHeight == h &&
-            (visualDrag ? uploadedVersion == atlasVersion : bitmap?.PixelWidth == w && bitmap.PixelHeight == h) &&
-            sourceBrush.ImageSource != null) return false;
-        if (visualDrag)
+        bool needsPresent = !presenter.HasPublishedSurface ||
+            uploadedVersion != atlasVersion ||
+            uploadedIsFullAtlas != visualDrag ||
+            (!visualDrag && (displayedX != x || displayedY != y || displayedWidth != w || displayedHeight != h));
+        if (!needsPresent && displayedVersion == atlasVersion && displayedX == x && displayedY == y &&
+            displayedWidth == w && displayedHeight == h) return false;
+
+        long commitStarted = GlassProfile.Timestamp();
+        bool workerStagedExact = needsPresent && presenter.CanStageOffUiThread &&
+            stagedVersion == atlasVersion && stagedIsFullAtlas == visualDrag &&
+            (visualDrag || (displayedX == x && displayedY == y && displayedWidth == w && displayedHeight == h) || (offsetX == 0 && offsetY == 0 && w == atlas.Width && h == atlas.Height));
+        if (needsPresent && !workerStagedExact && presenter.CanStageOffUiThread)
         {
-            if (atlasBitmap == null || atlasBitmap.PixelWidth < atlas.Width || atlasBitmap.PixelHeight < atlas.Height)
+            // Transitioning between stationary/drag or shifted crop on an already-captured atlas:
+            // stage directly into the GPU SwapChain back buffer before the atomic Present.
+            if (visualDrag)
             {
-                atlasStream?.Dispose();
                 int fullMargin = ScreenCaptureExperiment.Enabled ? Win10DxgiMovingMargin : MovingCaptureMargin;
                 int screenW = Math.Max(atlas.Width, GetSystemMetrics(78));
                 int screenH = Math.Max(atlas.Height, GetSystemMetrics(79));
                 int targetW = Math.Min(screenW, w + fullMargin * 2);
                 int targetH = Math.Min(screenH, h + fullMargin * 2);
-                int allocW = Math.Max(Math.Max(atlas.Width, targetW), atlasBitmap?.PixelWidth ?? 0);
-                int allocH = Math.Max(Math.Max(atlas.Height, targetH), atlasBitmap?.PixelHeight ?? 0);
-                atlasBitmap = new WriteableBitmap(allocW, allocH);
-                atlasStream = atlasBitmap.PixelBuffer.AsStream();
-                uploadedVersion = 0;
+                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, 0, 0, atlas.Width, atlas.Height, targetW, targetH);
             }
-            atlasStream ??= atlasBitmap.PixelBuffer.AsStream();
-            if (uploadedVersion != atlasVersion)
-            {
-                long uploadStarted = GlassProfile.Timestamp();
-                if (atlasBitmap.PixelWidth == atlas.Width && atlasBitmap.PixelHeight == atlas.Height)
-                {
-                    atlasStream.Position = 0;
-                    atlasStream.Write(atlas.PixelsBGRA, 0, atlas.PixelsBGRA.Length);
-                }
-                else
-                {
-                    int srcStride = atlas.Width * 4;
-                    int dstStride = atlasBitmap.PixelWidth * 4;
-                    int totalBytes = dstStride * atlas.Height;
-                    if (atlasRowPackBuffer == null || atlasRowPackBuffer.Length < totalBytes)
-                        atlasRowPackBuffer = new byte[totalBytes];
-                    for (int row = 0; row < atlas.Height; row++)
-                        Buffer.BlockCopy(atlas.PixelsBGRA, row * srcStride, atlasRowPackBuffer, row * dstStride, srcStride);
-                    atlasStream.Position = 0;
-                    atlasStream.Write(atlasRowPackBuffer, 0, totalBytes);
-                }
-                atlasBitmap.Invalidate();
-                UploadedAtlasThisFrame = true;
-                uploadedVersion = atlasVersion;
-                uploadMs = GlassProfile.Ms(uploadStarted);
-            }
-            sourceBrush.Stretch = Stretch.None;
-            sourceBrush.AlignmentX = AlignmentX.Left;
-            sourceBrush.AlignmentY = AlignmentY.Top;
-            sourceBrush.Transform = samplingTransform;
-            if (sourceBrush.ImageSource != atlasBitmap) sourceBrush.ImageSource = atlasBitmap;
-            double pixelRatio = 96.0 / Math.Max(96u, cachedDpi);
-            // Reuse the uploaded scene while moving: only its screen-anchored
-            // sampling transform changes until a fresh background frame arrives.
-            samplingTransform.Matrix = new Matrix(pixelRatio, 0, 0, pixelRatio, -offsetX * pixelRatio, -offsetY * pixelRatio);
-        }
-        else
-        {
-            if (bitmap == null || bitmap.PixelWidth != w || bitmap.PixelHeight != h)
-            {
-                bitmapStream?.Dispose();
-                bitmap = new WriteableBitmap(w, h);
-                bitmapStream = bitmap.PixelBuffer.AsStream();
-            }
-            bitmapStream ??= bitmap.PixelBuffer.AsStream();
-            long uploadStarted = GlassProfile.Timestamp();
-            int sourceStride = atlas.Width * 4;
-            int sourceOffset = (offsetY * atlas.Width + offsetX) * 4;
-            var stream = bitmapStream;
-            stream.Position = 0;
-            if (w == atlas.Width)
-                stream.Write(atlas.PixelsBGRA, sourceOffset, sourceStride * h);
             else
             {
-                int rowBytes = w * 4;
-                int totalBytes = rowBytes * h;
-                if (stationaryUploadBuffer == null || stationaryUploadBuffer.Length != totalBytes)
-                    stationaryUploadBuffer = new byte[totalBytes];
-                for (int row = 0; row < h; row++)
-                    Buffer.BlockCopy(atlas.PixelsBGRA, sourceOffset + row * sourceStride, stationaryUploadBuffer, row * rowBytes, rowBytes);
-                stream.Write(stationaryUploadBuffer, 0, totalBytes);
+                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, offsetX, offsetY, w, h, w, h);
             }
-            bitmap.Invalidate();
-            uploadMs = GlassProfile.Ms(uploadStarted);
-            sourceBrush.Transform = null;
-            sourceBrush.Stretch = Stretch.Fill;
-            if (sourceBrush.ImageSource != bitmap) sourceBrush.ImageSource = bitmap;
+        }
+
+        bool committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,
+            presentStagedFrame: needsPresent, visualDrag: visualDrag,
+            fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
+        if (!committed)
+        {
+            // Hardware SwapChain lost permanently? Transparently degrade to WriteableBitmap fallback.
+            if (presenter.IsHardwareSwapChain == false && presenter is CompositionSwapChainPresenter)
+            {
+                presenter.Dispose();
+                presenter = new WriteableBitmapGlassPresenter();
+                presenter.Attach(image);
+                uploadedVersion = 0;
+                stagedVersion = 0;
+                committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,
+                    presentStagedFrame: true, visualDrag: visualDrag,
+                    fallbackPixels: atlas.PixelsBGRA, fallbackSourceWidth: atlas.Width, fallbackSourceHeight: atlas.Height);
+            }
+            if (!committed) return false;
+        }
+        if (needsPresent)
+        {
+            uploadMs = GlassProfile.Ms(commitStarted);
+            UploadedAtlasThisFrame = visualDrag;
+            uploadedVersion = atlasVersion;
+            uploadedIsFullAtlas = visualDrag;
+            stagedVersion = 0;
         }
         displayedX = x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
         FrameCount++;
@@ -146,6 +116,12 @@ internal sealed partial class DesktopGlassSource
 
     internal bool TryGetRenderBounds(out int x, out int y, out int width, out int height)
     {
+        if (followMovingHost && hasDirectDragPos && directDragW > 0 && directDragH > 0)
+        {
+            x = directDragX; y = directDragY;
+            width = directDragW; height = directDragH;
+            return true;
+        }
         if ((visualDrag || retainedVisualBounds) && !followMovingHost)
         {
             x = visualBounds.Left; y = visualBounds.Top;

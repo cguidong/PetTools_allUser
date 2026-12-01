@@ -79,19 +79,22 @@ internal sealed partial class DesktopGlassSource
         SampleDragSpeed(x, y);
         // A static, complete atlas only needs geometry probing every 32ms. Moving
         // the sampling transform still happens every render, without a worker task.
+        bool dxgiWin10 = ScreenCaptureExperiment.Enabled && DxgiDesktopCapture.IsActive;
+        bool gdiWin10Fallback = ScreenCaptureExperiment.Enabled && !DxgiDesktopCapture.IsActive;
+        int movingMargin = GlassDragPrefetchPolicy.ComputeMovingMarginPx(dxgiWin10, gdiWin10Fallback);
+        int edgeGuard = GlassDragPrefetchPolicy.ComputeEdgeGuardPx(dragSpeed, movingMargin);
+        int screenLeft = GetSystemMetrics(76), screenTop = GetSystemMetrics(77);
+        int screenRight = screenLeft + GetSystemMetrics(78), screenBottom = screenTop + GetSystemMetrics(79);
         bool usingScreenCapture = ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled;
         if (usingScreenCapture)
         {
-            // During active drag on Win10, reuse the uploaded atlas at full 1-144Hz via GPU matrix transform
-            // without stalling the UI thread on repeated multi-MB WriteableBitmap uploads, until the card
-            // approaches the atlas edge (40px guard) or a live video refresh window (120ms) elapses.
+            // During active drag on Win10, reuse the uploaded atlas at full native Hz via GPU transform
+            // until the card approaches the velocity-scaled prefetch runway or live refresh window elapses.
             if (followMovingHost && atlas != null && !atlas.PendingRegion && AtlasCovers(x, y, w, h))
             {
-                bool comfortablyInside =
-                    (x >= atlasX + 40 || atlasX <= GetSystemMetrics(76)) &&
-                    (y >= atlasY + 40 || atlasY <= GetSystemMetrics(77)) &&
-                    (x + w <= atlasX + atlas.Width - 40 || atlasX + atlas.Width >= GetSystemMetrics(76) + GetSystemMetrics(78)) &&
-                    (y + h <= atlasY + atlas.Height - 40 || atlasY + atlas.Height >= GetSystemMetrics(77) + GetSystemMetrics(79));
+                bool comfortablyInside = GlassDragPrefetchPolicy.IsComfortablyInside(
+                    x, y, w, h, atlasX, atlasY, atlas.Width, atlas.Height,
+                    screenLeft, screenTop, screenRight, screenBottom, edgeGuard);
                 int dragReuseMs = ScreenCaptureExperiment.IsLiveActive ? 120 : 250;
                 if (comfortablyInside && Volatile.Read(ref windowMotionDirty) == 0 &&
                     MotionClock - lastCaptureAt < dragReuseMs)
@@ -103,13 +106,9 @@ internal sealed partial class DesktopGlassSource
             now >= Volatile.Read(ref layoutBurstUntil) &&
             CompositorWindowCapture.Revision == capturedContentRevision)
         {
-            // Keep a 40px edge-guard prefetch on Win11 (matching Win10) so fast drags start
-            // capturing the next atlas BEFORE hitting the boundary and stalling.
-            bool comfortablyInside =
-                (x >= atlasX + 40 || atlasX <= GetSystemMetrics(76)) &&
-                (y >= atlasY + 40 || atlasY <= GetSystemMetrics(77)) &&
-                (x + w <= atlasX + atlas.Width - 40 || atlasX + atlas.Width >= GetSystemMetrics(76) + GetSystemMetrics(78)) &&
-                (y + h <= atlasY + atlas.Height - 40 || atlasY + atlas.Height >= GetSystemMetrics(77) + GetSystemMetrics(79));
+            bool comfortablyInside = GlassDragPrefetchPolicy.IsComfortablyInside(
+                x, y, w, h, atlasX, atlasY, atlas.Width, atlas.Height,
+                screenLeft, screenTop, screenRight, screenBottom, edgeGuard);
             if (comfortablyInside &&
                 MotionClock - lastCaptureAt < (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000) ? 160 : 250))
                 return;
@@ -117,20 +116,11 @@ internal sealed partial class DesktopGlassSource
         if (preparingWindowMove && !followMovingHost &&
             MotionClock - lastCaptureAt < motionInterval) return;
         if (followMovingHost) ObserveWindowMotion(x, y);
-        // Use a symmetric, hysteresis-stabilized margin tier so atlas dimensions stay constant across turns (zero mid-drag WriteableBitmap thrash).
-        bool dxgiWin10 = ScreenCaptureExperiment.Enabled && DxgiDesktopCapture.IsActive;
-        bool gdiWin10Fallback = ScreenCaptureExperiment.Enabled && !DxgiDesktopCapture.IsActive;
-        // Keep drag atlas margin constant across direction reversals to prevent repeated LOH WriteableBitmap reallocations & Gen2 GC pauses.
-        int movingMargin = gdiWin10Fallback
-            ? 128
-            : (dxgiWin10 ? Win10DxgiMovingMargin : MovingCaptureMargin);
         int margin = followMovingHost || preparingWindowMove ? movingMargin : visualDrag ? CaptureMargin : 0;
         int marginX = margin;
         int marginY = margin;
         int leadX = followMovingHost ? motionDirectionX * (movingMargin / 2) : 0;
         int leadY = followMovingHost ? motionDirectionY * (movingMargin / 2) : 0;
-        int screenLeft = GetSystemMetrics(76), screenTop = GetSystemMetrics(77);
-        int screenRight = screenLeft + GetSystemMetrics(78), screenBottom = screenTop + GetSystemMetrics(79);
         int left = Math.Min(x, Math.Max(screenLeft, x + leadX - marginX));
         int top = Math.Min(y, Math.Max(screenTop, y + leadY - marginY));
         int right = Math.Max(x + w, Math.Min(screenRight, x + w + leadX + marginX));
@@ -177,6 +167,10 @@ internal sealed partial class DesktopGlassSource
             MotionClock - lastMetricsAt >= MetricsRefreshMilliseconds);
         int previousAtlasX = atlasX, previousAtlasY = atlasY;
         long startingContentRevision = CompositorWindowCapture.Revision;
+        var activePresenter = presenter;
+        bool stageFullAtlasOnWorker = visualDrag || movingScene;
+        int workerMinBackingW = stageFullAtlasOnWorker ? Math.Min(Math.Max(right - left, screenRight - screenLeft), cardWidth + movingMargin * 2) : cardWidth;
+        int workerMinBackingH = stageFullAtlasOnWorker ? Math.Min(Math.Max(bottom - top, screenBottom - screenTop), cardHeight + movingMargin * 2) : cardHeight;
         inFlight = true;
         captureStartedAt = MotionClock;
         long gcPauseBefore = GlassProfile.Enabled ? (long)GC.GetTotalPauseDuration().TotalMilliseconds : 0;
@@ -219,7 +213,7 @@ internal sealed partial class DesktopGlassSource
                             previousAtlasX, previousAtlasY, cardX, cardY, cardWidth, cardHeight, regions) : null;
                         return (Frame: previous, Unchanged: true, Scratch: scratchBuffer, Skipped: true,
                             ComposeMs: skippedCompose, Pending: false, LayoutMs: layoutMs, Probed: layoutProbed,
-                            Analysis: skippedMetrics, MetricsMs: GlassProfile.Ms(skippedMetricsStarted));
+                            Analysis: skippedMetrics, MetricsMs: GlassProfile.Ms(skippedMetricsStarted), StagedOnWorker: false);
                     }
                 }
                 int byteCount = checked((right - left) * (bottom - top) * 4);
@@ -249,9 +243,25 @@ internal sealed partial class DesktopGlassSource
                 bool unchanged = compareScene && fresh.Success && previous != null &&
                     fresh.Width == previous.Width && fresh.Height == previous.Height &&
                     PixelsEqualFast(fresh.PixelsBGRA, previous.PixelsBGRA);
+                bool stagedOnWorker = false;
+                if (fresh.Success && !unchanged && activePresenter is { CanStageOffUiThread: true })
+                {
+                    // Upload directly to the D3D11 SwapChain back buffer OFF the UI thread.
+                    // Front buffer remains untouched until UI thread atomically Presents + updates TransformMatrix.
+                    if (stageFullAtlasOnWorker)
+                    {
+                        stagedOnWorker = activePresenter.StagePixels(fresh.PixelsBGRA, fresh.Width, fresh.Height,
+                            0, 0, fresh.Width, fresh.Height, workerMinBackingW, workerMinBackingH);
+                    }
+                    else if (cardX >= left && cardY >= top && cardX + cardWidth <= left + fresh.Width && cardY + cardHeight <= top + fresh.Height)
+                    {
+                        stagedOnWorker = activePresenter.StagePixels(fresh.PixelsBGRA, fresh.Width, fresh.Height,
+                            cardX - left, cardY - top, cardWidth, cardHeight, workerMinBackingW, workerMinBackingH);
+                    }
+                }
                 return (Frame: fresh, Unchanged: unchanged, Scratch: scratch, Skipped: false,
                     ComposeMs: composeMs, Pending: fresh.PendingRegion, LayoutMs: layoutMs, Probed: layoutProbed,
-                    Analysis: analysis, MetricsMs: metricsMs);
+                    Analysis: analysis, MetricsMs: metricsMs, StagedOnWorker: stagedOnWorker);
             });
             // An abandoned pass must never publish: its scene is older than the
             // pass that replaced it.
@@ -371,6 +381,15 @@ internal sealed partial class DesktopGlassSource
             {
                 atlasX = left; atlasY = top;
                 atlasVersion++;
+                if (captured.StagedOnWorker && (stageFullAtlasOnWorker || !movedDuringCapture))
+                {
+                    stagedVersion = atlasVersion;
+                    stagedIsFullAtlas = stageFullAtlasOnWorker;
+                }
+                else
+                {
+                    stagedVersion = 0;
+                }
             }
             capturedContentRevision = sceneContent;
             if (followMovingHost)
