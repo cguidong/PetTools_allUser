@@ -748,7 +748,7 @@ namespace OffWorkWidget.WinUI
                     editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                     editRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-                    var tb = MakeKoiNameBox(savedName, "起个名字（最多8字）", inputSolidBg, 30, 11.5);
+                    var tb = MakeKoiNameBox(savedName, "起个名字", inputSolidBg, 30, 11.5);
                     tb.FontFamily = AppTypography.Ui;
                     var cancelBtn = MakeKoiNameAction("取消", primary: false);
                     var saveBtn = MakeKoiNameAction("保存", primary: true);
