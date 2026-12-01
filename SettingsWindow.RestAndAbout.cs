@@ -71,41 +71,7 @@ namespace OffWorkWidget.WinUI
             verRow.Children.Add(checkNowButton);
             body.Children.Add(verRow);
 
-            // Dedicated User Guide row below version row so neither line wraps awkwardly
-            body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
-            var guideRow = new Grid { ColumnSpacing = 10 };
-            guideRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            guideRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var guideInfo = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-            guideInfo.Children.Add(new TextBlock
-            {
-                Text = "使用说明", FontSize = 13, FontFamily = AppTypography.Ui,
-                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush,
-                IsTextScaleFactorEnabled = false
-            });
-            guideInfo.Children.Add(new TextBlock
-            {
-                Text = "查看快捷操作与隐藏玩法", FontSize = 11.5, Foreground = subInkBrush,
-                TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis,
-                IsTextScaleFactorEnabled = false
-            });
-            guideRow.Children.Add(guideInfo);
-            var guideButton = new Button
-            {
-                Content = "查看", Height = 30, MinWidth = 76, Padding = new Thickness(12, 0, 12, 0),
-                CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0),
-                Background = inputBackgroundBrush, Foreground = inkBrush,
-                FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
-                VerticalAlignment = VerticalAlignment.Center
-            };
-            guideButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
-            guideButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
-            guideButton.Click += (_, __) => { PopSpringElement(guideButton); bridge.OpenWelcomeGuide(); };
-            Grid.SetColumn(guideButton, 1);
-            guideRow.Children.Add(guideButton);
-            body.Children.Add(guideRow);
-
-            // New version card (shown only when AvailableUpdate != null)
+            // New version card (shown only when AvailableUpdate != null, directly below version row)
             var updateCardStack = new StackPanel { Spacing = 8 };
             var updateHeaderRow = new Grid();
             updateHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -200,7 +166,7 @@ namespace OffWorkWidget.WinUI
             };
             body.Children.Add(updateCard);
 
-            // Error & retry banner
+            // Error & retry banner (directly below version/update section)
             var errorInk = updateErrorInkBrush;
             var errorStack = new StackPanel { Spacing = 6 };
             var errorText = new TextBlock { FontSize = 12, Foreground = errorInk, TextWrapping = TextWrapping.Wrap };
@@ -256,6 +222,40 @@ namespace OffWorkWidget.WinUI
                 Visibility = Visibility.Collapsed
             };
             body.Children.Add(errorBanner);
+
+            // Dedicated User Guide row separated below the version & update block
+            body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+            var guideRow = new Grid { ColumnSpacing = 10 };
+            guideRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            guideRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var guideInfo = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            guideInfo.Children.Add(new TextBlock
+            {
+                Text = "使用说明", FontSize = 13, FontFamily = AppTypography.Ui,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush,
+                IsTextScaleFactorEnabled = false
+            });
+            guideInfo.Children.Add(new TextBlock
+            {
+                Text = "查看快捷操作与隐藏玩法", FontSize = 11.5, Foreground = subInkBrush,
+                TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis,
+                IsTextScaleFactorEnabled = false
+            });
+            guideRow.Children.Add(guideInfo);
+            var guideButton = new Button
+            {
+                Content = "查看", Height = 30, MinWidth = 76, Padding = new Thickness(12, 0, 12, 0),
+                CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0),
+                Background = inputBackgroundBrush, Foreground = inkBrush,
+                FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            guideButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            guideButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+            guideButton.Click += (_, __) => { PopSpringElement(guideButton); bridge.OpenWelcomeGuide(); };
+            Grid.SetColumn(guideButton, 1);
+            guideRow.Children.Add(guideButton);
+            body.Children.Add(guideRow);
 
             // Contact Author card at the bottom of About
             body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
