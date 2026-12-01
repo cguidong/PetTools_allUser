@@ -280,9 +280,36 @@ namespace OffWorkWidget.WinUI
             backupRow.Children.Add(backupInfo);
             var backupStatus = new TextBlock
             {
-                FontSize = 11.5, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap,
+                FontSize = 11.5, LineHeight = 18, Foreground = subInkBrush,
+                TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis,
                 Visibility = Visibility.Collapsed, IsTextScaleFactorEnabled = false
             };
+            var backupStatusTimer = DispatcherQueue.CreateTimer();
+            backupStatusTimer.IsRepeating = false;
+            void ClearBackupStatus()
+            {
+                backupStatusTimer.Stop();
+                if (windowClosed) return;
+                backupStatus.Visibility = Visibility.Collapsed;
+                backupStatus.Text = "";
+                ToolTipService.SetToolTip(backupStatus, null);
+            }
+            backupStatusTimer.Tick += (_, __) => ClearBackupStatus();
+            void ShowBackupStatus(string text, bool isError, string? tooltip = null)
+            {
+                if (windowClosed) return;
+                backupStatusTimer.Stop();
+                backupStatus.Foreground = isError ? updateErrorInkBrush : accentBlue;
+                backupStatus.TextWrapping = isError ? TextWrapping.Wrap : TextWrapping.NoWrap;
+                backupStatus.TextTrimming = isError ? TextTrimming.None : TextTrimming.CharacterEllipsis;
+                backupStatus.Text = text;
+                ToolTipService.SetToolTip(backupStatus, tooltip);
+                backupStatus.Visibility = Visibility.Visible;
+                backupStatusTimer.Interval = TimeSpan.FromMilliseconds(isError ? 5000 : 3500);
+                backupStatusTimer.Start();
+            }
+            HiddenForReuse += ClearBackupStatus;
+            Closed += (_, __) => { backupStatusTimer.Stop(); HiddenForReuse -= ClearBackupStatus; };
             Button MakeBackupActionButton(string label)
             {
                 var btn = new Button
@@ -326,21 +353,11 @@ namespace OffWorkWidget.WinUI
                     var file = await picker.PickSaveFileAsync();
                     if (file == null || windowClosed) return;
                     await bridge.ExportBackupAsync(file.Path);
-                    if (!windowClosed)
-                    {
-                        backupStatus.Foreground = accentBlue;
-                        backupStatus.Text = "已导出备份：" + file.Name + "（换机恢复后月薪需重新填写）";
-                        backupStatus.Visibility = Visibility.Visible;
-                    }
+                    ShowBackupStatus("✓ 备份已导出（换机恢复后月薪需重填）", isError: false, tooltip: file.Name);
                 }
                 catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
                 {
-                    if (!windowClosed)
-                    {
-                        backupStatus.Foreground = updateErrorInkBrush;
-                        backupStatus.Text = "导出失败：" + ex.Message;
-                        backupStatus.Visibility = Visibility.Visible;
-                    }
+                    ShowBackupStatus("导出失败：" + ex.Message, isError: true);
                 }
                 finally
                 {
@@ -369,9 +386,7 @@ namespace OffWorkWidget.WinUI
                     if (windowClosed) return;
                     if (!validation.Valid)
                     {
-                        backupStatus.Foreground = updateErrorInkBrush;
-                        backupStatus.Text = validation.ErrorMessage ?? "备份文件无效。";
-                        backupStatus.Visibility = Visibility.Visible;
+                        ShowBackupStatus(validation.ErrorMessage ?? "备份文件无效。", isError: true);
                         return;
                     }
                     var confirm = new ContentDialog
@@ -386,21 +401,12 @@ namespace OffWorkWidget.WinUI
                     };
                     if (await confirm.ShowAsync() != ContentDialogResult.Primary || windowClosed) return;
                     var res = await bridge.RestoreBackupAndRestartAsync(file.Path);
-                    if (!res.Valid && !windowClosed)
-                    {
-                        backupStatus.Foreground = updateErrorInkBrush;
-                        backupStatus.Text = res.ErrorMessage ?? "恢复失败。";
-                        backupStatus.Visibility = Visibility.Visible;
-                    }
+                    if (!res.Valid)
+                        ShowBackupStatus(res.ErrorMessage ?? "恢复失败。", isError: true);
                 }
                 catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
                 {
-                    if (!windowClosed)
-                    {
-                        backupStatus.Foreground = updateErrorInkBrush;
-                        backupStatus.Text = "恢复失败：" + ex.Message;
-                        backupStatus.Visibility = Visibility.Visible;
-                    }
+                    ShowBackupStatus("恢复失败：" + ex.Message, isError: true);
                 }
                 finally
                 {
