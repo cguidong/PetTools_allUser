@@ -43,6 +43,8 @@ internal static partial class WindowBackdropCapture
         if (printBreaker.IsOpen(window, now)) return false;
         if (SendMessageTimeoutW(window, 0 /* WM_NULL */, IntPtr.Zero, IntPtr.Zero, 0x0002 /* SMTO_ABORTIFHUNG */, 50, out _) == IntPtr.Zero)
         {
+            // UIPI ERROR_ACCESS_DENIED (5) on elevated Admin windows or hung windows: trip breaker immediately
+            // so subsequent frames skip the cross-process probe in 0ms and fall into anti-penetration occlusion.
             printBreaker.RecordFailure(window, now);
             return false;
         }
@@ -51,8 +53,39 @@ internal static partial class WindowBackdropCapture
         return ok;
     }
 
+    private static bool IsLayeredAlphaTransparent(IntPtr window, int exStyle)
+    {
+        if ((exStyle & OverlayFilterPolicy.WsExLayered) == 0) return false;
+        if (!GetLayeredWindowAttributes(window, out _, out byte alpha, out uint flags)) return false;
+        return ((flags & 0x1 /* LWA_COLORKEY */) != 0) ||
+               ((flags & 0x2 /* LWA_ALPHA */) != 0 && alpha < 220);
+    }
+
+    // Adaptive solid occlusion surface when a real solid foreground app cannot be captured (e.g. elevated
+    // Admin window under UIPI or Win10 WS_EX_NOREDIRECTIONBITMAP): matches the window's immersive dark/light
+    // mode instead of penetrating to lower layers or flashing a pure black hole.
+    private static void GetWindowOcclusionBgra(IntPtr window, out byte b, out byte g, out byte r)
+    {
+        bool dark = false;
+        if ((DwmGetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, out int darkVal, 4) == 0 ||
+             DwmGetWindowAttribute(window, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 */, out darkVal, 4) == 0) &&
+            darkVal != 0)
+        {
+            dark = true;
+        }
+        if (dark)
+        {
+            r = 36; g = 38; b = 43; // Soft dark surface (#24262B)
+        }
+        else
+        {
+            r = 243; g = 245; b = 248; // Soft light surface (#F3F5F8)
+        }
+    }
+
     [DllImport("user32.dll")] private static extern bool PrintWindow(IntPtr window, IntPtr dc, uint flags);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern IntPtr SendMessageTimeoutW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+    [DllImport("user32.dll")] private static extern bool GetLayeredWindowAttributes(IntPtr hwnd, out uint crKey, out byte bAlpha, out uint dwFlags);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern IntPtr OpenProcess(uint desiredAccess, bool inheritHandle, uint processId);
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] private static extern bool QueryFullProcessImageNameW(IntPtr hProcess, int flags, StringBuilder exeName, ref int size);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool CloseHandle(IntPtr hObject);

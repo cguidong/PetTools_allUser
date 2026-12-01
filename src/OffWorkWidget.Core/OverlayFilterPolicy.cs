@@ -32,6 +32,45 @@ internal static class OverlayFilterPolicy
     internal static bool IsFloatingToolOverlayCandidate(int exStyle) =>
         (exStyle & (WsExToolWindow | WsExNoActivate | WsExLayered)) != 0;
 
+    /// <summary>
+    /// Identifies whether a pure-black WGC GPU frame should be skipped as a floating/transparent overlay.
+    /// Real full-sized WS_EX_LAYERED application windows (e.g. WPS, Electron, WeChat, Feishu, Chrome)
+    /// without tool/no-activate/click-through/known-overlay flags must NOT be skipped as floating balls,
+    /// otherwise the glass penetrates straight through them to lower windows.
+    /// </summary>
+    internal static bool IsBlackGpuOverlayWindow(int exStyle, int width, int height, bool isKnownCaptureOverlay)
+    {
+        if (isKnownCaptureOverlay) return true;
+        if ((exStyle & (WsExToolWindow | WsExNoActivate | WsExTransparent)) != 0) return true;
+        if ((exStyle & WsExLayered) != 0 && (width < 320 || height < 240)) return true;
+        return false;
+    }
+
+    /// <summary>
+    /// Determines whether a window that failed live capture (WGC warm-up/crop/bounds timeout,
+    /// Win10 WS_EX_NOREDIRECTIONBITMAP, UIPI elevated Admin window, hung app, or black PrintWindow
+    /// on a GPU-rendered WS_EX_LAYERED app) represents a real solid foreground application window
+    /// that MUST occlude lower Z-order layers rather than allowing glass to penetrate to lower layers.
+    /// Genuine transparent overlays, click-through layers, shadows, watermarks, floating tool balls,
+    /// and semi-transparent layered windows return false so lower layers continue to show through.
+    /// </summary>
+    internal static bool ShouldOccludeOnCaptureFailure(
+        int exStyle,
+        string? className,
+        int width,
+        int height,
+        bool isKnownCaptureOverlay,
+        bool blackOverlay,
+        bool isLayeredAlphaTransparent)
+    {
+        if (width < 160 || height < 100) return false;
+        if (isKnownCaptureOverlay || blackOverlay || isLayeredAlphaTransparent) return false;
+        if (IsShadowWindowClass(className)) return false;
+        if ((exStyle & (WsExTransparent | WsExToolWindow | WsExNoActivate)) != 0) return false;
+        if (AvoidShellPrintFallback(className, windows11OrNewer: true)) return false;
+        return true;
+    }
+
     internal static bool IsClickThroughOrOverlay(int exStyle, bool requiresAlpha, bool isKnownCaptureOverlay) =>
         (exStyle & WsExTransparent) != 0 ||
         (((exStyle & WsExToolWindow) != 0) && requiresAlpha) ||

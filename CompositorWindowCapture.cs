@@ -149,7 +149,7 @@ internal static class CompositorWindowCapture
             { sources.Remove(hwnd); _ = Task.Run(() => expired.Dispose("expired-on-access")); }
             if (!sources.TryGetValue(hwnd, out var source))
             {
-                if (sources.Count >= 6)
+                if (sources.Count >= 8)
                 {
                     Source? oldest = null;
                     foreach (var candidate in sources.Values)

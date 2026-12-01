@@ -36,7 +36,9 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
     const int DrawingSurfaceResizeSlot = 5;
 
     const int DxgiErrorDeviceRemoved = unchecked((int)0x887A0005);
+    const int DxgiErrorDeviceHung = unchecked((int)0x887A0006);
     const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
+    const int DxgiErrorDriverInternalError = unchecked((int)0x887A0020);
     const uint DxgiFormatB8G8R8A8Unorm = 87;
     const uint D3d11CreateDeviceBgraSupport = 0x20;
     const uint D3d11SdkVersion = 7;
@@ -695,7 +697,9 @@ internal sealed unsafe class CompositionSwapChainPresenter : IGlassPresenter
         hostElement = null;
     }
 
-    static bool IsDeviceLostHr(int hr) => hr == DxgiErrorDeviceRemoved || hr == DxgiErrorDeviceReset;
+    static bool IsDeviceLostHr(int hr) =>
+        hr == DxgiErrorDeviceRemoved || hr == DxgiErrorDeviceHung ||
+        hr == DxgiErrorDeviceReset || hr == DxgiErrorDriverInternalError;
     static IntPtr Slot(IntPtr instance, int slot) => ((IntPtr*)*(IntPtr*)instance)[slot];
 
     [StructLayout(LayoutKind.Sequential)]

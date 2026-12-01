@@ -85,6 +85,7 @@ internal static partial class WindowBackdropCapture
             return CaptureWindowSliceUncached(window, bounds, target);
         }
         WindowSnapshot? snapshot;
+        WindowSnapshot? resizedPrevious = null;
         long now = Environment.TickCount64;
         lock (snapshotLock)
         {
@@ -95,31 +96,41 @@ internal static partial class WindowBackdropCapture
             snapshots.TryGetValue(window, out snapshot);
             if (snapshot != null && (snapshot.Width != width || snapshot.Height != height))
             {
-                snapshots.Remove(window);
+                // Retain the previous snapshot until a fresh capture succeeds so a failed/busy
+                // capture during window resize never causes layer penetration to lower windows.
+                resizedPrevious = snapshot;
                 snapshot = null;
             }
         }
         if (snapshot == null)
         {
             byte[]? initial = CaptureShapedWindow(window, bounds, null, out Rect[] coverage);
-            if (initial == null) return null;
-            snapshot = new WindowSnapshot { Width = width, Height = height, Pixels = initial, Coverage = coverage, Updated = now, Used = now };
-            lock (snapshotLock)
+            if (initial == null)
             {
-                long total = (long)width * height;
-                foreach (var item in snapshots.Values) total += (long)item.Width * item.Height;
-                while (snapshots.Count >= 4 || total > SnapshotPixelBudget)
+                if (resizedPrevious == null) return null;
+                snapshot = resizedPrevious;
+            }
+            else
+            {
+                snapshot = new WindowSnapshot { Width = width, Height = height, Pixels = initial, Coverage = coverage, Updated = now, Used = now };
+                lock (snapshotLock)
                 {
-                    IntPtr oldest = IntPtr.Zero;
-                    long used = long.MaxValue;
-                    foreach (var item in snapshots)
-                        if (item.Value.Used < used) { used = item.Value.Used; oldest = item.Key; }
-                    if (oldest == IntPtr.Zero) break;
-                    var removed = snapshots[oldest];
-                    total -= (long)removed.Width * removed.Height;
-                    snapshots.Remove(oldest);
+                    snapshots.Remove(window);
+                    long total = (long)width * height;
+                    foreach (var item in snapshots.Values) total += (long)item.Width * item.Height;
+                    while (snapshots.Count >= 4 || total > SnapshotPixelBudget)
+                    {
+                        IntPtr oldest = IntPtr.Zero;
+                        long used = long.MaxValue;
+                        foreach (var item in snapshots)
+                            if (item.Value.Used < used) { used = item.Value.Used; oldest = item.Key; }
+                        if (oldest == IntPtr.Zero) break;
+                        var removed = snapshots[oldest];
+                        total -= (long)removed.Width * removed.Height;
+                        snapshots.Remove(oldest);
+                    }
+                    snapshots[window] = snapshot;
                 }
-                snapshots[window] = snapshot;
             }
         }
         lock (snapshotLock)
@@ -167,14 +178,64 @@ internal static partial class WindowBackdropCapture
             if (ReferenceEquals(slice, reusable) &&
                 (bounds.Left > target.Left || bounds.Top > target.Top || bounds.Right < target.Right || bounds.Bottom < target.Bottom))
                 Array.Clear(slice);
-            int left = Math.Max(target.Left, bounds.Left), right = Math.Min(target.Right, bounds.Right);
-            int top = Math.Max(target.Top, bounds.Top), bottom = Math.Min(target.Bottom, bounds.Bottom);
-            if (right > left)
+            int left = Math.Max(target.Left, bounds.Left);
+            int right = Math.Min(target.Right, Math.Min(bounds.Right, bounds.Left + snapshot.Width));
+            int top = Math.Max(target.Top, bounds.Top);
+            int bottom = Math.Min(target.Bottom, Math.Min(bounds.Bottom, bounds.Top + snapshot.Height));
+            if (right > left && top < bottom)
                 for (int y = top; y < bottom; y++)
-                    Buffer.BlockCopy(snapshot.Pixels, ((y - bounds.Top) * width + left - bounds.Left) * 4,
-                        slice, ((y - target.Top) * targetW + left - target.Left) * 4, (right - left) * 4);
+                {
+                    int srcOffset = ((y - bounds.Top) * snapshot.Width + left - bounds.Left) * 4;
+                    int dstOffset = ((y - target.Top) * targetW + left - target.Left) * 4;
+                    int copyBytes = (right - left) * 4;
+                    if (srcOffset >= 0 && srcOffset + copyBytes <= snapshot.Pixels.Length &&
+                        dstOffset >= 0 && dstOffset + copyBytes <= slice.Length)
+                        Buffer.BlockCopy(snapshot.Pixels, srcOffset, slice, dstOffset, copyBytes);
+                }
         }
         return slice;
+    }
+
+    // Attempts to copy any previously cached pixels of the SAME window into output without blocking.
+    // Used by anti-penetration occlusion so a momentarily uncapturable/resizing foreground app keeps
+    // its own real pixels instead of penetrating to lower Z-order layers.
+    private static bool TryCopyCachedSnapshotRegion(IntPtr window, Rect bounds, Rect target,
+        byte[] output, int outputWidth, List<Rect> uncovered, bool hasTransparency, out List<Rect> paintedPieces)
+    {
+        paintedPieces = new List<Rect>();
+        lock (snapshotLock)
+        {
+            if (!snapshots.TryGetValue(window, out var snapshot) || snapshot.Width <= 0 || snapshot.Height <= 0 ||
+                snapshot.Pixels.Length < (long)snapshot.Width * snapshot.Height * 4)
+                return false;
+            snapshot.Used = Environment.TickCount64;
+            var snapRect = new Rect(bounds.Left, bounds.Top,
+                Math.Min(bounds.Right, bounds.Left + snapshot.Width),
+                Math.Min(bounds.Bottom, bounds.Top + snapshot.Height));
+            foreach (Rect remaining in uncovered)
+            {
+                if (!Intersect(remaining, snapRect, out Rect hit)) continue;
+                int pLeft = Math.Max(hit.Left, target.Left);
+                int pRight = Math.Min(hit.Right, target.Right);
+                int pTop = Math.Max(hit.Top, target.Top);
+                int pBottom = Math.Min(hit.Bottom, target.Bottom);
+                int pWidth = pRight - pLeft;
+                if (pWidth <= 0 || pBottom <= pTop) continue;
+                int count = pWidth * 4;
+                for (int y = pTop; y < pBottom; y++)
+                {
+                    int srcOffset = ((y - bounds.Top) * snapshot.Width + pLeft - bounds.Left) * 4;
+                    int dstOffset = ((y - target.Top) * outputWidth + pLeft - target.Left) * 4;
+                    if (srcOffset >= 0 && srcOffset + count <= snapshot.Pixels.Length &&
+                        dstOffset >= 0 && dstOffset + count <= output.Length)
+                    {
+                        CopyOpaqueRow(snapshot.Pixels, output, srcOffset, dstOffset, count, hasTransparency);
+                    }
+                }
+                paintedPieces.Add(new Rect(pLeft, pTop, pRight, pBottom));
+            }
+            return paintedPieces.Count > 0;
+        }
     }
 
     private static byte[]? CaptureShapedWindow(IntPtr window, Rect bounds, byte[]? reusable, out Rect[] coverage)

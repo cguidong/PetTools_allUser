@@ -75,7 +75,7 @@ internal static partial class WindowBackdropCapture
                 return true;
             }
             if (!GetWindowVisualBounds(window, out Rect bounds) || !Intersect(target, bounds, out Rect _)) return true;
-            if (IsHungAppWindow(window)) return true;
+            if (IsHungAppWindow(window)) { abortedToDesktop = true; return false; }
             var cls = new StringBuilder(64);
             GetClassName(window, cls, cls.Capacity);
             if (OverlayFilterPolicy.IsShadowWindowClass(cls.ToString())) return true;
@@ -308,12 +308,109 @@ internal static partial class WindowBackdropCapture
                 }
                 if (!overlaps) return true;
 
-                if (IsHungAppWindow(window)) return true;
-
                 int exStyle = GetWindowLong(window, -20);
                 var windowClass = new StringBuilder(64);
                 GetClassName(window, windowClass, windowClass.Capacity);
                 string classText = windowClass.ToString();
+                bool knownOverlay = IsKnownCaptureOverlayWindow(window);
+                int boundsW = bounds.Right - bounds.Left;
+                int boundsH = bounds.Bottom - bounds.Top;
+
+                // Anti-penetration shield: when a real solid foreground application window cannot be
+                // captured live (hung app, WGC warm-up/crop/bounds timeout, Win10 WS_EX_NOREDIRECTIONBITMAP,
+                // UIPI elevated Admin window, or black PrintWindow on a GPU-composited WS_EX_LAYERED app),
+                // NEVER skip past it to paint lower-layer windows ("穿透到下下层"). Instead:
+                // 1) Reuse any overlapping real pixels from a partial WGC frame or cached snapshot of THIS window;
+                // 2) Fill any remaining uncovered intersection inside this window's bounds with an adaptive
+                //    light/dark solid backdrop and subtract it from `uncovered`.
+                bool OccludeUncapturableWindow(bool isBlackOverlay, CompositorWindowCapture.Frame? partialFrame = null, Rect partialBounds = default)
+                {
+                    if (!OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+                        exStyle, classText, boundsW, boundsH, knownOverlay, isBlackOverlay,
+                        IsLayeredAlphaTransparent(window, exStyle)))
+                    {
+                        return true; // Genuine transparent/floating/click-through overlay: pass through cleanly.
+                    }
+
+                    bool paintedAny = false;
+                    // 1. Paint any overlapping real pixels from a partial WGC frame of THIS SAME window.
+                    if (partialFrame != null && partialBounds.Right > partialBounds.Left && partialBounds.Bottom > partialBounds.Top)
+                    {
+                        var partialHits = new List<Rect>();
+                        foreach (Rect remaining in uncovered)
+                        {
+                            if (Intersect(remaining, bounds, out Rect bHit) && Intersect(bHit, partialBounds, out Rect clipped))
+                            {
+                                if (hasTransparency)
+                                    CompositeOpaque(output, width, target, partialFrame.PixelsBGRA, partialFrame.PixelWidth, partialBounds, clipped);
+                                else
+                                    for (int row = clipped.Top; row < clipped.Bottom; row++)
+                                        Buffer.BlockCopy(partialFrame.PixelsBGRA, ((row - partialBounds.Top) * partialFrame.PixelWidth + clipped.Left - partialBounds.Left) * 4,
+                                            output, ((row - target.Top) * width + clipped.Left - target.Left) * 4, (clipped.Right - clipped.Left) * 4);
+                                partialHits.Add(clipped);
+                            }
+                        }
+                        if (partialHits.Count > 0)
+                        {
+                            paintedAny = true;
+                            foreach (Rect covered in partialHits)
+                            {
+                                var rem = new List<Rect>();
+                                foreach (Rect piece in uncovered) Subtract(piece, covered, rem);
+                                uncovered = rem;
+                            }
+                        }
+                    }
+
+                    // 2. Try previously cached snapshot pixels of THIS SAME window (zero flicker on resize/busy).
+                    if (uncovered.Count > 0 && TryCopyCachedSnapshotRegion(window, bounds, target, output, width, uncovered, hasTransparency, out var cachedHits))
+                    {
+                        paintedAny = true;
+                        foreach (Rect covered in cachedHits)
+                        {
+                            var rem = new List<Rect>();
+                            foreach (Rect piece in uncovered) Subtract(piece, covered, rem);
+                            uncovered = rem;
+                        }
+                    }
+
+                    // 3. Occlude any still-uncovered intersection inside this solid foreground window's bounds
+                    //    with a clean adaptive light/dark tone so lower layers can NEVER penetrate through.
+                    if (uncovered.Count > 0)
+                    {
+                        var solidHits = new List<Rect>();
+                        foreach (Rect remaining in uncovered)
+                            if (Intersect(remaining, bounds, out Rect hit)) solidHits.Add(hit);
+                        if (solidHits.Count > 0)
+                        {
+                            GetWindowOcclusionBgra(window, out byte ob, out byte og, out byte orr);
+                            foreach (Rect hit in solidHits)
+                                FillOpaqueRect(output, width, target, hit, ob, og, orr, hasTransparency);
+                            paintedAny = true;
+                            foreach (Rect covered in solidHits)
+                            {
+                                var rem = new List<Rect>();
+                                foreach (Rect piece in uncovered) Subtract(piece, covered, rem);
+                                uncovered = rem;
+                            }
+                        }
+                    }
+
+                    if (paintedAny)
+                    {
+                        sourceWindows.Add(window);
+                        captured++;
+                    }
+                    return uncovered.Count > 0;
+                }
+
+                if (IsHungAppWindow(window))
+                {
+                    MarkPending("hung", window);
+                    if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: false);
+                    return !preservePendingScene;
+                }
+
                 bool requiresAlpha = OverlayFilterPolicy.RequiresAlphaFromStyle(exStyle, classText);
                 bool blackOverlay = false;
                 // GPU child surfaces need compositor capture even when their top-level
@@ -327,13 +424,13 @@ internal static partial class WindowBackdropCapture
                     int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
                     requiresAlpha |= OverlayFilterPolicy.HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
                     // Overlay tools and floating widgets (e.g. Thunder/迅雷 floating ball, speed balls) can expose
-                    // an empty pure-black GPU surface even when visually transparent. Check cheap overlay eligibility
-                    // BEFORE scanning frame pixels for strict RGB(0,0,0) blackness.
-                    bool floatingToolOverlay = OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle);
-                    blackOverlay = (floatingToolOverlay || IsKnownCaptureOverlayWindow(window)) &&
+                    // an empty pure-black GPU surface even when visually transparent. Full-sized WS_EX_LAYERED
+                    // application windows are NOT floating balls and must never be skipped as black overlays.
+                    bool floatingToolOverlay = OverlayFilterPolicy.IsBlackGpuOverlayWindow(exStyle, boundsW, boundsH, knownOverlay);
+                    blackOverlay = floatingToolOverlay &&
                         OverlayFilterPolicy.IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
                             0, 0, frame.PixelWidth, frame.PixelHeight, requireOpaque: false);
-                    CompositorWindowCapture.MarkSourceVerifiedOpaque(window, !requiresAlpha && !blackOverlay && !floatingToolOverlay && !IsKnownCaptureOverlayWindow(window));
+                    CompositorWindowCapture.MarkSourceVerifiedOpaque(window, !requiresAlpha && !blackOverlay && !OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle) && !knownOverlay);
                     if (blackOverlay) return true;
                     {
                         // A resized HWND can expose PrintWindow's stale black backing.
@@ -342,7 +439,7 @@ internal static partial class WindowBackdropCapture
                         {
                             CompositorWindowCapture.RequestRefresh(window);
                             MarkPending("bounds", window);
-                            if (allowPendingFill) return true;
+                            if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: false);
                             return !preservePendingScene;
                         }
                         if (!IsWindowAvailable(window)) return true;
@@ -363,7 +460,7 @@ internal static partial class WindowBackdropCapture
                                 needed.Right > frameBounds.Right || needed.Bottom > frameBounds.Bottom)
                             {
                                 MarkPending("crop", window);
-                                if (allowPendingFill) return true;
+                                if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: false, partialFrame: frame, partialBounds: frameBounds);
                                 return !preservePendingScene;
                             }
                         }
@@ -406,16 +503,16 @@ internal static partial class WindowBackdropCapture
                     return true;
                 bool isFloatingTool = (exStyle & OverlayFilterPolicy.WsExToolWindow) != 0;
                 bool clickThroughOrOverlay = OverlayFilterPolicy.IsClickThroughOrOverlay(
-                    exStyle, requiresAlpha, IsKnownCaptureOverlayWindow(window));
+                    exStyle, requiresAlpha, knownOverlay);
                 bool noRedirection = OverlayFilterPolicy.HasNoRedirectionSurface(exStyle, classText);
                 // On Win11, PrintWindow(PW_RENDERFULLCONTENT) can capture modern Explorer / WinUI / Store
-                // windows when WGC stalls; if a window returns pure black, the check below skips it safely.
+                // windows when WGC stalls; if a window returns pure black, anti-penetration occlusion handles it safely.
                 bool canFallbackToPrintWindow = OverlayFilterPolicy.CanFallbackToPrintWindow(
                     allowPendingFill, allowPrintFallback, blackOverlay, clickThroughOrOverlay,
                     AllowBorderlessWgc, noRedirection);
 
-                // Keep a still-valid scene during GPU warm-up; otherwise fill from lower layers. PrintWindow
-                // can synchronously stall the source app's UI (notably Qt windows).
+                // Keep a still-valid scene during GPU warm-up; otherwise occlude real foreground windows
+                // instead of penetrating to lower layers.
                 if (blackOverlay && (requiresAlpha || avoidBlockingSources)) return true;
                 if (AllowBorderlessWgc && !blackOverlay && !IsTrayOverflowWindow(window) && CompositorWindowCapture.IsStarting(window))
                 {
@@ -428,16 +525,16 @@ internal static partial class WindowBackdropCapture
                     }
                     else
                     {
-                        if (allowPendingFill) return true;
+                        if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
                         return !preservePendingScene;
                     }
                 }
-                // PrintWindow sends paint requests into the source browser. On Windows 10
-                // keep the last valid glass scene instead of repeatedly repainting Chromium.
+                // PrintWindow sends paint requests into the source browser/shell. Keep the last valid
+                // glass scene during grace, then occlude solid windows instead of penetrating.
                 if (AvoidBrowserPrintFallback(classText, OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)))
                 {
                     MarkPending("browser", window);
-                    if (allowPendingFill) return true;
+                    if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
                     return !preservePendingScene;
                 }
 
@@ -447,7 +544,7 @@ internal static partial class WindowBackdropCapture
                 {
                     if (!AllowBorderlessWgc)
                     {
-                        if (noRedirection) return true; // Skip immediately with 0ms stall (no WGC on Win10)
+                        if (noRedirection) return OccludeUncapturableWindow(isBlackOverlay: blackOverlay); // Win10/Store without WGC: occlude solid app instead of penetrating!
                         // ConsoleWindowClass / ordinary WS_EX_LAYERED windows can use cached PrintWindow slice
                     }
                     else if (canFallbackToPrintWindow)
@@ -461,7 +558,7 @@ internal static partial class WindowBackdropCapture
                     {
                         // An unavailable GPU source is not uncovered desktop wallpaper.
                         MarkPending("alpha", window);
-                        if (allowPendingFill) return true;
+                        if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
                         return !preservePendingScene;
                     }
                 }
@@ -479,11 +576,11 @@ internal static partial class WindowBackdropCapture
                     // PrintWindow is synchronous and can stall the source app (notably
                     // Qt) while it is moving behind the widget. Hold the previous
                     // complete scene during the initial grace window; once expired, fall back
-                    // to cached PrintWindow for real foreground windows instead of penetrating.
+                    // to cached PrintWindow or occlude real foreground windows instead of penetrating.
                     if (avoidBlockingSources && AllowBorderlessWgc && !canFallbackToPrintWindow)
                     {
                         MarkPending("blocking", window);
-                        if (allowPendingFill) return true;
+                        if (allowPendingFill) return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
                         return !preservePendingScene;
                     }
                     byte[]? slice = CaptureWindowSlice(window, bounds, target, sliceBuffer, trayCoverage, windowCoverage,
@@ -493,7 +590,12 @@ internal static partial class WindowBackdropCapture
                         IsBlackCapture(slice, width, new Rect(screenCrop.Left - target.Left, screenCrop.Top - target.Top,
                             screenCrop.Right - target.Left, screenCrop.Bottom - target.Top), requireOpaque: false) &&
                         OverlayFilterPolicy.ShouldSkipBlackPrintWindowCapture(blackOverlay, clickThroughOrOverlay, requiresAlpha, isFloatingTool))
-                        return true;
+                    {
+                        // A solid WS_EX_LAYERED foreground app (Electron/WPS/WeChat/Feishu) whose PrintWindow
+                        // returned pure black must NOT penetrate to Excel underneath — occlude it cleanly!
+                        // Floating tools/overlays still return true (pass through) inside OccludeUncapturableWindow.
+                        return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
+                    }
                     if (slice != null && IsWindowAvailable(window))
                     {
                         sourceWindows.Add(window);
@@ -535,6 +637,12 @@ internal static partial class WindowBackdropCapture
                             foreach (Rect remaining in uncovered) Subtract(remaining, covered, remainingPieces);
                             uncovered = remainingPieces;
                         }
+                    }
+                    else if (slice == null && IsWindowAvailable(window))
+                    {
+                        // PrintWindow failed (e.g. UIPI elevated Admin window or circuit-breaker open):
+                        // occlude real solid foreground windows so lower layers NEVER bleed through.
+                        return OccludeUncapturableWindow(isBlackOverlay: blackOverlay);
                     }
                 }
 
@@ -776,10 +884,35 @@ internal static partial class WindowBackdropCapture
     }
 
     private static void CopyOpaqueRow(byte[] source, byte[] output, int offset, int count, bool blend)
+        => CopyOpaqueRow(source, output, offset, offset, count, blend);
+
+    private static void CopyOpaqueRow(byte[] source, byte[] output, int srcOffset, int dstOffset, int count, bool blend)
     {
-        if (!blend) { Buffer.BlockCopy(source, offset, output, offset, count); return; }
-        for (int i = offset; i < offset + count; i += 4)
-            WriteOpaque(output, i, source[i], source[i + 1], source[i + 2], true);
+        if (!blend)
+        {
+            Buffer.BlockCopy(source, srcOffset, output, dstOffset, count);
+            for (int i = dstOffset + 3; i < dstOffset + count; i += 4) output[i] = 255;
+            return;
+        }
+        for (int i = 0; i < count; i += 4)
+            WriteOpaque(output, dstOffset + i, source[srcOffset + i], source[srcOffset + i + 1], source[srcOffset + i + 2], true);
+    }
+
+    private static void FillOpaqueRect(byte[] output, int outputWidth, Rect target, Rect rect, byte blue, byte green, byte red, bool blend)
+    {
+        int left = Math.Max(rect.Left, target.Left);
+        int right = Math.Min(rect.Right, target.Right);
+        int top = Math.Max(rect.Top, target.Top);
+        int bottom = Math.Min(rect.Bottom, target.Bottom);
+        if (right <= left || bottom <= top) return;
+        for (int y = top; y < bottom; y++)
+        {
+            int rowStart = ((y - target.Top) * outputWidth + left - target.Left) * 4;
+            int rowEnd = rowStart + (right - left) * 4;
+            if (rowStart < 0 || rowEnd > output.Length) continue;
+            for (int i = rowStart; i < rowEnd; i += 4)
+                WriteOpaque(output, i, blue, green, red, blend);
+        }
     }
 
     private static void WriteOpaque(byte[] output, int offset, byte blue, byte green, byte red, bool blend)

@@ -204,6 +204,7 @@ namespace OffWorkWidget.WinUI
             PointInt32 headerWindowStart = default, headerLastPos = default;
             RectInt32 headerDragArea = default;
             RectInt32 headerDragOuter = default;
+            int headerDragWinWidth = 344;
             EventHandler<object>? headerDragTick = null;
             void StopHeaderDrag()
             {
@@ -248,8 +249,9 @@ namespace OffWorkWidget.WinUI
                         var da = DisplayArea.GetFromPoint(new PointInt32(pt.X, pt.Y), DisplayAreaFallback.Nearest);
                         headerDragArea = da.WorkArea;
                         headerDragOuter = da.OuterBounds;
+                        headerDragWinWidth = Math.Max(120, native.Size.Width);
                     }
-                    int winW = Math.Max(120, native.Size.Width);
+                    int winW = headerDragWinWidth;
                     int minX = headerDragArea.X - winW + 80;
                     int maxX = headerDragArea.X + headerDragArea.Width - 80;
                     int maxY = headerDragArea.Y + headerDragArea.Height - 48;
@@ -269,6 +271,7 @@ namespace OffWorkWidget.WinUI
                     if (src is Button) return;
                 if (!GetCursorPos(out headerDragStart)) return;
                 headerWindowStart = headerLastPos = native.Position;
+                headerDragWinWidth = Math.Max(120, native.Size.Width);
                 var da = DisplayArea.GetFromPoint(new PointInt32(headerDragStart.X, headerDragStart.Y), DisplayAreaFallback.Nearest);
                 headerDragArea = da.WorkArea;
                 headerDragOuter = da.OuterBounds;

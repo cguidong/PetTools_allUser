@@ -171,8 +171,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
             finally { if (dc != IntPtr.Zero) ReleaseDC(IntPtr.Zero, dc); }
         }
         if (hz < 1 || hz > 500) hz = 60;
-        // Supports 1-240 Hz cleanly: 200Hz->5ms, 165Hz->6ms, 144Hz->6ms, 120Hz->8ms, 60Hz->16ms, <=30Hz->33ms.
-        return Math.Clamp((int)Math.Floor(1000.0 / hz), 4, 1000);
+        // Supports 1-240+ Hz cleanly: 200Hz->5ms, 165Hz->6ms, 144Hz->6ms, 120Hz->8ms, 60Hz->16ms, <=10Hz->100ms cap.
+        return Math.Clamp((int)Math.Floor(1000.0 / hz), 4, 100);
     }
 
     void RefreshDisplayMetrics()

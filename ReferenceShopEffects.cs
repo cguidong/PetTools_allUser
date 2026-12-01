@@ -134,7 +134,7 @@ public sealed partial class MainWindow
 
     void RenderReferenceEffect(object? sender, object args)
     {
-        if (windowSleepPaused) return;
+        if (windowSleepPaused || minimalIdleActive) return;
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             ClearAmbientShopEffects();
@@ -151,7 +151,7 @@ public sealed partial class MainWindow
         if (now + 0.0015 < referenceNextFrame) return;
         double dt = Math.Clamp(now - referenceFrame, 0.001, .045);
         referenceFrame = now;
-        double interval = batterySaverLowFps ? (1d / 30) : (1d / 60);
+        double interval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : (1d / 60);
         referenceNextFrame = Math.Max(referenceNextFrame + interval, now + interval * 0.5);
 
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;

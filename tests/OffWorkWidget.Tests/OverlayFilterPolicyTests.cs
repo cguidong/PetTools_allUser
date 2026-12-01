@@ -136,4 +136,56 @@ public sealed class OverlayFilterPolicyTests
         Assert.True(OverlayFilterPolicy.ShouldSkipBlackPrintWindowCapture(
             blackOverlay: false, clickThroughOrOverlay: false, requiresAlpha: false, isFloatingTool: true));
     }
+
+    [Fact]
+    public void IsBlackGpuOverlayWindow_ProtectsLargeLayeredApps_WhileSkippingFloatingBallsAndOverlays()
+    {
+        // Full-sized WS_EX_LAYERED modern app (WPS / Electron / Feishu / Chrome / WeChat) is NOT a floating ball
+        Assert.False(OverlayFilterPolicy.IsBlackGpuOverlayWindow(
+            exStyle: OverlayFilterPolicy.WsExLayered, width: 1280, height: 800, isKnownCaptureOverlay: false));
+
+        // Small WS_EX_LAYERED floating ball / speed widget IS skipped when pure black
+        Assert.True(OverlayFilterPolicy.IsBlackGpuOverlayWindow(
+            exStyle: OverlayFilterPolicy.WsExLayered, width: 88, height: 88, isKnownCaptureOverlay: false));
+
+        // ToolWindow / NoActivate / Click-through / Known overlay (Thunder/NVIDIA/ToDesk) IS skipped
+        Assert.True(OverlayFilterPolicy.IsBlackGpuOverlayWindow(
+            exStyle: OverlayFilterPolicy.WsExToolWindow, width: 1200, height: 800, isKnownCaptureOverlay: false));
+        Assert.True(OverlayFilterPolicy.IsBlackGpuOverlayWindow(
+            exStyle: OverlayFilterPolicy.WsExTransparent, width: 1920, height: 1080, isKnownCaptureOverlay: false));
+        Assert.True(OverlayFilterPolicy.IsBlackGpuOverlayWindow(
+            exStyle: 0, width: 1920, height: 1080, isKnownCaptureOverlay: true));
+    }
+
+    [Fact]
+    public void ShouldOccludeOnCaptureFailure_BlocksPenetrationForSolidApps_AllowsOverlaysAndWatermarks()
+    {
+        // Solid foreground app (WPS / Electron / Edge / Elevated Admin / WinUI) MUST occlude lower layers (Excel)
+        Assert.True(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: OverlayFilterPolicy.WsExLayered, className: "Chrome_WidgetWin_1",
+            width: 1200, height: 800, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.True(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: OverlayFilterPolicy.WsExNoRedirectionBitmap, className: "WinUIDesktopWin32WindowClass",
+            width: 1024, height: 700, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.True(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: 0, className: "ApplicationFrameWindow",
+            width: 900, height: 600, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: false));
+
+        // Activate Windows watermark / click-through / toolwindow / no-activate / floating ball MUST pass through
+        Assert.False(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: OverlayFilterPolicy.WsExTransparent | OverlayFilterPolicy.WsExToolWindow | OverlayFilterPolicy.WsExNoActivate,
+            className: "Watermark", width: 400, height: 120, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.False(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: OverlayFilterPolicy.WsExLayered, className: "FloatingBall",
+            width: 96, height: 96, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.False(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: OverlayFilterPolicy.WsExLayered, className: "SemiTransparentApp",
+            width: 800, height: 600, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: true));
+        Assert.False(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: 0, className: "SysShadow",
+            width: 800, height: 600, isKnownCaptureOverlay: false, blackOverlay: false, isLayeredAlphaTransparent: false));
+        Assert.False(OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
+            exStyle: 0, className: "ThunderWnd",
+            width: 800, height: 600, isKnownCaptureOverlay: true, blackOverlay: false, isLayeredAlphaTransparent: false));
+    }
 }

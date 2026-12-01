@@ -371,7 +371,7 @@ public sealed partial class MainWindow
         if (now + 0.0015 < koi3DNextFrame) return;
         float dt = (float)Math.Min(now - koi3DLastFrame, 0.05);
         koi3DLastFrame = now;
-        double frameInterval = batterySaverLowFps ? (1d / 30) : Koi3DFrameInterval;
+        double frameInterval = (isDragging && dragMoved) ? (1d / 30) : batterySaverLowFps ? (1d / 30) : Koi3DFrameInterval;
         koi3DNextFrame = Math.Max(koi3DNextFrame + frameInterval, now + frameInterval * 0.5);
 
         double width = surface.Width / PhysicalScale;
