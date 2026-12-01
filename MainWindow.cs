@@ -274,7 +274,7 @@ public sealed partial class MainWindow : Window
     WelcomeGuideWindow? welcomeGuideWindow;
     System.Collections.Generic.IEnumerator<object?>? settingsBuild;
     DispatcherQueueTimer? settingsBuildTimer;
-    bool settingsOpenRequested, settingsShown, settingsBuildFailed;
+    bool settingsOpenRequested, settingsShown;
     Window? reminderPopup;
     Action<int>? refreshReminderPopup;
     Mutex? instance;
@@ -329,6 +329,7 @@ public sealed partial class MainWindow : Window
             installerExit = new EventWaitHandle(false, EventResetMode.AutoReset, "Local\\OffWorkWidget-InstallerExit-" + instanceKey);
             installerExitWait = ThreadPool.RegisterWaitForSingleObject(installerExit, (_, __) => DispatcherQueue.TryEnqueue(() => { exitReason = "installer"; Exit(); }), null, Timeout.Infinite, false);
         }
+        DataBackupService.ApplyPendingRestoreIfPresent(dataFolder);
         string config = Path.Combine(dataFolder, "settings.xml");
         bool wishAnchorRepaired = false;
         if (File.Exists(config))

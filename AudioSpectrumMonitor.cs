@@ -12,6 +12,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
     public const int BandCount = 20;
     private const int FftSize = 1024;
     private const uint AudclntStreamflagsLoopback = 0x00020000;
+    private const uint AudclntStreamflagsEventCallback = 0x00040000;
     private const uint AudclntBufferflagsSilent = 0x2;
     private const uint ClsctxAll = 23;
     private const uint CoinitMultithreaded = 0x0;
@@ -30,6 +31,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
     private const int ClientGetMixFormatSlot = 8;
     private const int ClientStartSlot = 10;
     private const int ClientStopSlot = 11;
+    private const int ClientSetEventHandleSlot = 13;
     private const int ClientGetServiceSlot = 14;
     private const int CaptureGetBufferSlot = 3;
     private const int CaptureReleaseBufferSlot = 4;
@@ -38,6 +40,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
     private readonly object bandGate = new();
     private readonly float[] sharedBands = new float[BandCount];
     private readonly double[] bandMeanDb = new double[BandCount];
+    private readonly ManualResetEvent stopSignal = new(false);
     private bool bandMeanInitialized;
     private float sharedLow, sharedMid, sharedHigh;
     private long lastActiveAudioTick;
@@ -120,11 +123,30 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                     int expectedAlign = channels * (fmt.BitsPerSample / 8);
                     bool formatSupported = (isFloat || isPcm16) && channels <= 16 && fmt.BlockAlign == expectedAlign;
 
-                    // 40ms buffer in 100ns units (400,000)
+                    // Prefer event-driven WASAPI loopback (zero busy-polling when silent);
+                    // gracefully fall back to standard loopback if a virtual audio driver rejects EVENTCALLBACK.
+                    using var audioEvent = new EventWaitHandle(false, EventResetMode.AutoReset);
+                    bool eventDriven = false;
                     int initHr = ((delegate* unmanaged[Stdcall]<IntPtr, int, uint, long, long, IntPtr, IntPtr, int>)Slot(client, ClientInitializeSlot))
-                        (client, 0 /* SHARED */, AudclntStreamflagsLoopback, 400_000, 0, formatPtr, IntPtr.Zero);
-                    if (initHr != 0)
-                    { SleepWithCancel(1500); continue; }
+                        (client, 0 /* SHARED */, AudclntStreamflagsLoopback | AudclntStreamflagsEventCallback, 400_000, 0, formatPtr, IntPtr.Zero);
+                    if (initHr == 0)
+                    {
+                        IntPtr rawEvent = audioEvent.SafeWaitHandle.DangerousGetHandle();
+                        if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, int>)Slot(client, ClientSetEventHandleSlot))(client, rawEvent) == 0)
+                            eventDriven = true;
+                    }
+                    if (!eventDriven)
+                    {
+                        Marshal.Release(client);
+                        client = IntPtr.Zero;
+                        if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint, IntPtr, IntPtr*, int>)Slot(device, DeviceActivateSlot))
+                            (device, &iidClient, ClsctxAll, IntPtr.Zero, &client) != 0 || client == IntPtr.Zero)
+                        { SleepWithCancel(1500); continue; }
+                        initHr = ((delegate* unmanaged[Stdcall]<IntPtr, int, uint, long, long, IntPtr, IntPtr, int>)Slot(client, ClientInitializeSlot))
+                            (client, 0 /* SHARED */, AudclntStreamflagsLoopback, 400_000, 0, formatPtr, IntPtr.Zero);
+                        if (initHr != 0)
+                        { SleepWithCancel(1500); continue; }
+                    }
 
                     Guid iidCapture = IidAudioCaptureClient;
                     if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, IntPtr*, int>)Slot(client, ClientGetServiceSlot))
@@ -135,6 +157,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                     { SleepWithCancel(1500); continue; }
                     started = true;
 
+                    WaitHandle[] waitHandles = { stopSignal, audioEvent };
                     while (running)
                     {
                         uint packetFrames = 0;
@@ -144,8 +167,17 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 
                         if (packetFrames == 0)
                         {
-                            DecaySharedBands();
-                            Thread.Sleep(14);
+                            bool stillDecaying = DecaySharedBands();
+                            if (eventDriven)
+                            {
+                                // Wakes in <1ms the moment playback starts; backs off to 600ms when completely silent.
+                                int idx = WaitHandle.WaitAny(waitHandles, stillDecaying ? 40 : 600);
+                                if (idx == 0) break;
+                            }
+                            else
+                            {
+                                if (stopSignal.WaitOne(stillDecaying ? 16 : 120)) break;
+                            }
                             continue;
                         }
 
@@ -214,12 +246,21 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                             Volatile.Write(ref lastActiveAudioTick, Environment.TickCount64);
                             ComputeFftBands(ring, ringPos, window, re, im, sampleRate, localBands);
                             PublishBands(localBands);
+                            if (eventDriven)
+                            {
+                                if (WaitHandle.WaitAny(waitHandles, 50) == 0) break;
+                            }
+                            else if (stopSignal.WaitOne(14)) break;
                         }
                         else
                         {
-                            DecaySharedBands();
+                            bool stillDecaying = DecaySharedBands();
+                            if (eventDriven)
+                            {
+                                if (WaitHandle.WaitAny(waitHandles, stillDecaying ? 40 : 600) == 0) break;
+                            }
+                            else if (stopSignal.WaitOne(stillDecaying ? 16 : 120)) break;
                         }
-                        Thread.Sleep(12);
                     }
                 }
                 catch
@@ -241,6 +282,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
         finally
         {
             if (coInit) CoUninitialize();
+            try { stopSignal.Dispose(); } catch { }
         }
     }
 
@@ -340,15 +382,23 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
         }
     }
 
-    private void DecaySharedBands()
+    private bool DecaySharedBands()
     {
+        bool anyNonZero = false;
         lock (bandGate)
         {
-            for (int i = 0; i < BandCount; i++) sharedBands[i] *= 0.86f;
-            sharedLow *= 0.86f;
-            sharedMid *= 0.86f;
-            sharedHigh *= 0.86f;
+            for (int i = 0; i < BandCount; i++)
+            {
+                float v = sharedBands[i] * 0.86f;
+                if (v < 0.002f) v = 0f;
+                else anyNonZero = true;
+                sharedBands[i] = v;
+            }
+            sharedLow = sharedLow * 0.86f < 0.002f ? 0f : sharedLow * 0.86f;
+            sharedMid = sharedMid * 0.86f < 0.002f ? 0f : sharedMid * 0.86f;
+            sharedHigh = sharedHigh * 0.86f < 0.002f ? 0f : sharedHigh * 0.86f;
         }
+        return anyNonZero;
     }
 
     private static void FftInPlace(double[] re, double[] im)
@@ -391,8 +441,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 
     private void SleepWithCancel(int totalMs)
     {
-        for (int waited = 0; waited < totalMs && running; waited += 50)
-            Thread.Sleep(50);
+        if (!running || totalMs <= 0) return;
+        try { stopSignal.WaitOne(totalMs); } catch (ObjectDisposedException) { }
     }
 
     private static IntPtr Slot(IntPtr instance, int slot) => ((IntPtr*)*(IntPtr*)instance)[slot];
@@ -402,9 +452,14 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
         if (disposed) return;
         disposed = true;
         running = false;
-        // CaptureLoop owns and releases every WASAPI/COM resource in its finally.
-        // Never wait for device shutdown on the XAML thread during effect changes.
+        bool hadWorker = worker != null;
         worker = null;
+        // Wake CaptureLoop immediately; CaptureLoop disposes stopSignal in its finally when started.
+        try { stopSignal.Set(); } catch (ObjectDisposedException) { }
+        if (!hadWorker)
+        {
+            try { stopSignal.Dispose(); } catch { }
+        }
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 1)]

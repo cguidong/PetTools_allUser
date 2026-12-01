@@ -71,6 +71,12 @@ public sealed partial class MainWindow
 
         public void OpenWelcomeGuide() => owner.ShowWelcomeGuide(markDismissedOnClose: false);
 
+        public System.Threading.Tasks.Task ExportBackupAsync(string destinationZipPath) =>
+            owner.ExportDataBackupAsync(destinationZipPath);
+
+        public System.Threading.Tasks.Task<BackupValidationResult> RestoreBackupAndRestartAsync(string sourceZipPath) =>
+            owner.RestoreDataBackupAndRestartAsync(sourceZipPath);
+
         public void CancelAllPreviews()
         {
             if (owner.disposed || owner.exiting) return;

@@ -316,6 +316,36 @@ public sealed partial class MainWindow
         else _ = Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, revision));
     }
 
+    bool restartAfterExit;
+    internal async Task ExportDataBackupAsync(string destinationZipPath)
+    {
+        if (exiting || disposed) throw new InvalidOperationException("应用正在退出。");
+        long rev = Interlocked.Increment(ref saveRevision);
+        WriteSettingsSnapshot(CloneSettings(settings), dataFolder, rev);
+        await FlushActivityCoinsForExitAsync();
+        await privacy.CheckpointForBackupAsync();
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.84";
+        await Task.Run(() => DataBackupService.ExportBackup(dataFolder, destinationZipPath, ver));
+    }
+
+    internal async Task<BackupValidationResult> RestoreDataBackupAndRestartAsync(string sourceZipPath)
+    {
+        if (exiting || disposed) return new BackupValidationResult(false, false, false, "应用正在退出。");
+        long rev = Interlocked.Increment(ref saveRevision);
+        WriteSettingsSnapshot(CloneSettings(settings), dataFolder, rev);
+        await FlushActivityCoinsForExitAsync();
+        await privacy.CheckpointForBackupAsync();
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.84";
+        var result = await Task.Run(() => DataBackupService.StageRestore(sourceZipPath, dataFolder, ver));
+        if (result.Valid)
+        {
+            restartAfterExit = true;
+            exitReason = "backup-restore";
+            DispatcherQueue.TryEnqueue(Exit);
+        }
+        return result;
+    }
+
     async void Exit()
     {
         if (exiting) return; exiting = true;
@@ -342,7 +372,7 @@ public sealed partial class MainWindow
         {
             EndDrag(null);
             RememberWindowPosition();
-            if (!smoke)
+            if (!smoke && !restartAfterExit)
             {
                 long revision = System.Threading.Interlocked.Increment(ref saveRevision);
                 var snapshot = CloneSettings(settings);
@@ -357,7 +387,29 @@ public sealed partial class MainWindow
             finally
             {
                 try { DisposeResources(); }
-                finally { try { Close(); } finally { Application.Current.Exit(); } }
+                finally
+                {
+                    if (restartAfterExit)
+                    {
+                        try { instance?.ReleaseMutex(); } catch { }
+                        try { instance?.Dispose(); instance = null; } catch { }
+                        try
+                        {
+                            if (StoreEnvironment.IsPackaged)
+                            {
+                                Microsoft.Windows.AppLifecycle.AppInstance.Restart("");
+                            }
+                            else
+                            {
+                                string? exe = Environment.ProcessPath;
+                                if (!string.IsNullOrEmpty(exe) && File.Exists(exe))
+                                    Process.Start(new ProcessStartInfo(exe) { UseShellExecute = false });
+                            }
+                        }
+                        catch (Exception ex) { App.RecordFailure(ex); }
+                    }
+                    try { Close(); } finally { Application.Current.Exit(); }
+                }
             }
         }
     }

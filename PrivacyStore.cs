@@ -83,6 +83,12 @@ namespace OffWorkWidget
             lock (writeQueueGate) return writeQueueTail;
         }
 
+        internal Task CheckpointForBackupAsync()
+        {
+            if (databasePath == ":memory:") return Task.CompletedTask;
+            return WriteAsync(writer => writer.Execute("PRAGMA wal_checkpoint(TRUNCATE)"), Changes.None);
+        }
+
         void NotifyWriteSubscribers(Action? subscribers)
         {
             if (subscribers == null) return;

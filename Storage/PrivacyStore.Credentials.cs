@@ -15,9 +15,19 @@ namespace OffWorkWidget
         public bool HasPassword { get { return ReadRequired()[1].Length != 0; } }
         public decimal LoadSalary()
         {
-            var clear = NativeDataProtection.Unprotect(Convert.FromBase64String(ReadRequired()[3]), Entropy);
-            try { return decimal.Parse(Encoding.UTF8.GetString(clear), CultureInfo.InvariantCulture); }
-            finally { Array.Clear(clear,0,clear.Length); }
+            try
+            {
+                var clear = NativeDataProtection.Unprotect(Convert.FromBase64String(ReadRequired()[3]), Entropy);
+                try { return decimal.Parse(Encoding.UTF8.GetString(clear), CultureInfo.InvariantCulture); }
+                finally { Array.Clear(clear, 0, clear.Length); }
+            }
+            catch (Exception ex) when (ex is CryptographicException || ex is FormatException || ex is InvalidDataException)
+            {
+                // Cross-PC / cross-account backup restore cannot decrypt another Windows account's DPAPI blob.
+                // Reset salary safely to 0 on this machine while preserving coins, Koi colony, and unlocked effects.
+                try { Execute("UPDATE privacy SET salary=? WHERE id=1", Seal(0m)); } catch { }
+                return 0m;
+            }
         }
         public void SaveSalary(decimal value)
         {

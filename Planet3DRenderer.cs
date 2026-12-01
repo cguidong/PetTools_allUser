@@ -417,7 +417,7 @@ internal sealed class Planet3DRenderer : IDisposable
                         ? LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_specular_2048.jpg"), 512, 256, multiplyAlpha: false)
                         : Task.FromResult<GrayTexture?>(cachedEarthSpec);
                     var tClouds = cachedEarthClouds2K == null
-                        ? LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_clouds_2048.png"), 2048, 1024, multiplyAlpha: true)
+                        ? LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_clouds_2048.jpg"), 2048, 1024, multiplyAlpha: false)
                         : Task.FromResult<GrayTexture?>(cachedEarthClouds2K);
                     await Task.WhenAll(tDay, tLights, tSpec, tClouds).ConfigureAwait(false);
                     lock (CacheLock)
@@ -433,12 +433,12 @@ internal sealed class Planet3DRenderer : IDisposable
 
                     if (gen == cacheGeneration && cachedEarthDay4K == null && cachedEarthDay2K == null)
                     {
-                        var fbDay = await LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_2048.jpg"), 1024, 512).ConfigureAwait(false);
+                        var fbDay = await LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_4096.jpg"), 1024, 512).ConfigureAwait(false);
                         lock (CacheLock) { if (gen == cacheGeneration) cachedEarthDay2K = fbDay; }
                     }
                     if (gen == cacheGeneration && cachedEarthClouds2K == null && cachedEarthClouds1K == null)
                     {
-                        var fbClouds = await LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_clouds_1024.png"), 1024, 512, multiplyAlpha: true).ConfigureAwait(false);
+                        var fbClouds = await LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_clouds_2048.jpg"), 1024, 512, multiplyAlpha: false).ConfigureAwait(false);
                         lock (CacheLock) { if (gen == cacheGeneration) cachedEarthClouds1K = fbClouds; }
                     }
                 }
@@ -462,7 +462,7 @@ internal sealed class Planet3DRenderer : IDisposable
                 try
                 {
                     var tDay = cachedEarthDay2K == null
-                        ? LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_2048.jpg"), 1024, 512)
+                        ? LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_4096.jpg"), 1024, 512)
                         : Task.FromResult<RgbTexture?>(cachedEarthDay2K);
                     var tLights = cachedEarthLights == null
                         ? LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_lights_2048.png"), 1024, 512)
@@ -471,7 +471,7 @@ internal sealed class Planet3DRenderer : IDisposable
                         ? LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_specular_2048.jpg"), 512, 256, multiplyAlpha: false)
                         : Task.FromResult<GrayTexture?>(cachedEarthSpec);
                     var tClouds = cachedEarthClouds1K == null
-                        ? LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_clouds_1024.png"), 1024, 512, multiplyAlpha: true)
+                        ? LoadGrayTextureAsync(Path.Combine(planetsDir, "earth_clouds_2048.jpg"), 1024, 512, multiplyAlpha: false)
                         : Task.FromResult<GrayTexture?>(cachedEarthClouds1K);
                     await Task.WhenAll(tDay, tLights, tSpec, tClouds).ConfigureAwait(false);
                     lock (CacheLock)

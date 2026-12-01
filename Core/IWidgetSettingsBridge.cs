@@ -36,6 +36,8 @@ internal interface IWidgetSettingsBridge
     void TriggerKoi3DBirthCeremony(PrivacyStore.Koi3DBirthOutcome outcome, int rareVariant);
     void PingKoi3DFish(int index);
     void OpenWelcomeGuide();
+    System.Threading.Tasks.Task ExportBackupAsync(string destinationZipPath);
+    System.Threading.Tasks.Task<BackupValidationResult> RestoreBackupAndRestartAsync(string sourceZipPath);
 
     /// <summary>
     /// Atomically clears all transient live-preview overrides when the settings session ends without saving.

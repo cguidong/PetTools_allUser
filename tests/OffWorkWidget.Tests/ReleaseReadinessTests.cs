@@ -208,4 +208,114 @@ public sealed class ReleaseReadinessTests
         Assert.Equal(-1, Logic.UntilRest(new DateTime(2026, 12, 1, 10, 0, 0), allWork));
         Assert.Equal("尚未设置可用的休息日期", Logic.RestDescription(new DateTime(2026, 12, 1, 10, 0, 0), allWork, -1));
     }
+
+    [Fact]
+    public void DataBackupService_ExportValidateStageAndApplyRestore_RoundTripsAtomically()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "YouPan_BackupTest_" + Guid.NewGuid().ToString("N"));
+        string sourceDir = Path.Combine(tempRoot, "用户A 数据");
+        string targetDir = Path.Combine(tempRoot, "用户B 数据");
+        string backupZip = Path.Combine(tempRoot, "YouPan-Backup.zip");
+        Directory.CreateDirectory(sourceDir);
+        Directory.CreateDirectory(targetDir);
+
+        try
+        {
+            // Seed source data (settings.xml + valid SQLite privacy.db)
+            var srcSettings = new Settings { Start = "08:30", End = "17:30", PayDay = 25, PetId = "panda" };
+            using (var fs = File.Create(Path.Combine(sourceDir, "settings.xml")))
+                new XmlSerializer(typeof(Settings)).Serialize(fs, srcSettings);
+
+            using (var store = new PrivacyStore(Path.Combine(sourceDir, "privacy.db"), 12000m))
+            {
+                store.AddCoins(5000);
+                Assert.True(store.UnlockEffect(23));
+                store.SelectEffect(23);
+            }
+
+            // Export backup
+            DataBackupService.ExportBackup(sourceDir, backupZip, "v1.1.84");
+            Assert.True(File.Exists(backupZip));
+
+            // Validate backup
+            var check = DataBackupService.ValidateBackup(backupZip);
+            Assert.True(check.Valid);
+            Assert.True(check.HasSettings);
+            Assert.True(check.HasPrivacyDb);
+
+            // Seed existing data in targetDir + stale WAL/SHM files to verify safety backup & WAL cleanup
+            using (var fs = File.Create(Path.Combine(targetDir, "settings.xml")))
+                new XmlSerializer(typeof(Settings)).Serialize(fs, new Settings { Start = "10:00", End = "19:00", PetId = "cow-cat" });
+            File.WriteAllText(Path.Combine(targetDir, "privacy.db-wal"), "stale-wal");
+            File.WriteAllText(Path.Combine(targetDir, "privacy.db-shm"), "stale-shm");
+
+            // Stage restore & verify automatic pre-restore safety backup was created
+            var staged = DataBackupService.StageRestore(backupZip, targetDir, "v1.1.84");
+            Assert.True(staged.Valid);
+            Assert.NotEmpty(Directory.GetFiles(Path.Combine(targetDir, "backups"), "pre-restore-*.zip"));
+
+            // Apply pending restore on startup
+            Assert.True(DataBackupService.ApplyPendingRestoreIfPresent(targetDir));
+            Assert.False(Directory.Exists(Path.Combine(targetDir, "pending-restore")));
+            Assert.False(File.Exists(Path.Combine(targetDir, "privacy.db-wal")));
+            Assert.False(File.Exists(Path.Combine(targetDir, "privacy.db-shm")));
+
+            // Verify restored settings & coins
+            using (var fs = File.OpenRead(Path.Combine(targetDir, "settings.xml")))
+            {
+                var restored = (Settings)new XmlSerializer(typeof(Settings)).Deserialize(fs)!;
+                Assert.Equal("08:30", restored.Start);
+                Assert.Equal(25, restored.PayDay);
+                Assert.Equal("panda", restored.PetId);
+            }
+            using (var restoredStore = new PrivacyStore(Path.Combine(targetDir, "privacy.db"), 0m))
+            {
+                Assert.True(restoredStore.EffectUnlocked(23));
+                Assert.Equal(23, restoredStore.SelectedEffect);
+                Assert.True(restoredStore.CoinCount > 0);
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void DataBackupService_RejectsCorruptFakeDbAndTraversalArchives()
+    {
+        string tempRoot = Path.Combine(Path.GetTempPath(), "YouPan_BadBackup_" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(tempRoot);
+        try
+        {
+            // 1. Not a zip
+            string notZip = Path.Combine(tempRoot, "corrupt.zip");
+            File.WriteAllText(notZip, "this is not a zip");
+            Assert.False(DataBackupService.ValidateBackup(notZip).Valid);
+
+            // 2. Zip with fake non-SQLite privacy.db
+            string fakeDbZip = Path.Combine(tempRoot, "fake-db.zip");
+            using (var zip = System.IO.Compression.ZipFile.Open(fakeDbZip, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var entry = zip.CreateEntry("privacy.db");
+                using var w = new StreamWriter(entry.Open());
+                w.Write("NOT A REAL SQLITE DATABASE HEADER");
+            }
+            Assert.False(DataBackupService.ValidateBackup(fakeDbZip).Valid);
+
+            // 3. Zip with path traversal entry
+            string traversalZip = Path.Combine(tempRoot, "traversal.zip");
+            using (var zip = System.IO.Compression.ZipFile.Open(traversalZip, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                var entry = zip.CreateEntry("../evil.xml");
+                using var w = new StreamWriter(entry.Open());
+                w.Write("<evil/>");
+            }
+            Assert.False(DataBackupService.ValidateBackup(traversalZip).Valid);
+        }
+        finally
+        {
+            try { Directory.Delete(tempRoot, recursive: true); } catch { }
+        }
+    }
 }

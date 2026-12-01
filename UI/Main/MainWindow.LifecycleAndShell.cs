@@ -50,9 +50,8 @@ public sealed partial class MainWindow
             RememberWindowPosition();
             Save();
             ClearTransparentHostBackground();
-            // Prepare the first settings window incrementally on the idle timer instead of
-            // synchronously building the entire visual tree inside the startup reveal tick.
-            PrepareSettingsWindow();
+            // Build SettingsWindow lazily on first OpenSettings() instead of allocating a hidden
+            // XAML island + Acrylic backdrop at startup for users who only view the desktop widget.
             startupMaskActive = false;
             SetLayeredWindowAttributes(hwnd, 0, 255, 2 /* LWA_ALPHA */);
             UpdateRenderViewport();
@@ -275,6 +274,13 @@ public sealed partial class MainWindow
                     Refresh();
                 });
             }
+            else if (powerEvent == 10 /* PBT_APMPOWERSTATUSCHANGE */)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (!disposed && !exiting) UpdateWindowSleepState(force: true);
+                });
+            }
             return;
         }
         if (args.Message.MessageId != 0x02B1) return;
@@ -326,7 +332,6 @@ public sealed partial class MainWindow
     void PrepareSettingsWindow()
     {
         if (settingsWindow != null || exiting || disposed) return;
-        settingsBuildFailed = false;
         var bridge = EnsureSettingsBridge();
         settingsWindow = new SettingsWindow(settings, privacy, bridge);
         settingsWindow.HiddenForReuse += () =>
@@ -344,16 +349,6 @@ public sealed partial class MainWindow
             settingsShown = false;
             if (disposed || exiting) return;
             bridge.CancelAllPreviews();
-            // A failed build must wait for a manual retry rather than repeatedly
-            // constructing the same broken settings window in the background.
-            if (!settingsBuildFailed) _ = Task.Delay(1500).ContinueWith(_ =>
-            {
-                if (!disposed && !exiting && !settingsBuildFailed)
-                    DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
-                    {
-                        if (!disposed && !exiting && !settingsBuildFailed) PrepareSettingsWindow();
-                    });
-            }, TaskScheduler.Default);
         };
         settingsBuild = settingsWindow.BuildContent();
         if (settingsBuildTimer == null)
@@ -383,7 +378,6 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             App.RecordFailure(ex);
-            settingsBuildFailed = true;
             settingsBuildTimer?.Stop();
             var failedBuild = settingsBuild;
             settingsBuild = null;
@@ -393,7 +387,7 @@ public sealed partial class MainWindow
             settingsShown = false;
             try { failedBuild?.Dispose(); }
             catch (Exception cleanupError) { App.RecordFailure(cleanupError); }
-            try { failedWindow?.Close(); }
+            try { failedWindow?.ForceClose(); }
             catch (Exception cleanupError) { App.RecordFailure(cleanupError); }
             return;
         }

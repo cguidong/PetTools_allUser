@@ -230,8 +230,12 @@ public sealed partial class MainWindow
         bool onBatterySaver = false;
         try
         {
-            onBatterySaver = GetSystemPowerStatus(out SystemPowerStatus power)
-                && power.ACLineStatus == 0 && (power.SystemStatusFlag & 1) != 0;
+            if (GetSystemPowerStatus(out SystemPowerStatus power))
+            {
+                bool energySaverOn = (power.SystemStatusFlag & 1) != 0;
+                bool lowBatteryOnDc = power.ACLineStatus == 0 && power.BatteryLifePercent <= 20;
+                onBatterySaver = energySaverOn || lowBatteryOnDc;
+            }
         }
         catch { }
 

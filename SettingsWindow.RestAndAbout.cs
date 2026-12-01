@@ -30,9 +30,11 @@ namespace OffWorkWidget.WinUI
             verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
             var verInfoStack = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            var asmVer = typeof(SettingsWindow).Assembly.GetName().Version;
+            string fallbackVersion = asmVer != null ? $"v{asmVer.Major}.{asmVer.Minor}.{asmVer.Build}" : "v1.1.84";
             var verValue = new TextBlock
             {
-                Text = "当前版本 " + (updateService?.CurrentVersionDisplay ?? "v1.1.23"),
+                Text = "当前版本 " + (updateService?.CurrentVersionDisplay ?? fallbackVersion),
                 FontSize = 13, FontFamily = AppTypography.Ui, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
                 Foreground = inkBrush, IsTextScaleFactorEnabled = false
             };
@@ -256,6 +258,157 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(guideButton, 1);
             guideRow.Children.Add(guideButton);
             body.Children.Add(guideRow);
+
+            // One-click local data backup & restore row (settings.xml + privacy.db)
+            body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
+            var backupSection = new StackPanel { Spacing = 6 };
+            var backupRow = new Grid { ColumnSpacing = 10 };
+            backupRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            backupRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var backupInfo = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+            backupInfo.Children.Add(new TextBlock
+            {
+                Text = "数据备份", FontSize = 13, FontFamily = AppTypography.Ui,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Foreground = inkBrush,
+                IsTextScaleFactorEnabled = false
+            });
+            backupInfo.Children.Add(new TextBlock
+            {
+                Text = "导出或恢复设置、金币与锦鲤", FontSize = 11.5, Foreground = subInkBrush,
+                TextWrapping = TextWrapping.Wrap, IsTextScaleFactorEnabled = false
+            });
+            backupRow.Children.Add(backupInfo);
+            var backupStatus = new TextBlock
+            {
+                FontSize = 11.5, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap,
+                Visibility = Visibility.Collapsed, IsTextScaleFactorEnabled = false
+            };
+            Button MakeBackupActionButton(string label)
+            {
+                var btn = new Button
+                {
+                    Content = label, Height = 30, MinWidth = 52, Padding = new Thickness(10, 0, 10, 0),
+                    CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0),
+                    Background = inputBackgroundBrush, Foreground = inkBrush,
+                    FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                btn.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+                btn.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+                return btn;
+            }
+            var exportBackupBtn = MakeBackupActionButton("导出");
+            var importBackupBtn = MakeBackupActionButton("恢复");
+            var backupButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, VerticalAlignment = VerticalAlignment.Center };
+            backupButtons.Children.Add(exportBackupBtn);
+            backupButtons.Children.Add(importBackupBtn);
+            Grid.SetColumn(backupButtons, 1);
+            backupRow.Children.Add(backupButtons);
+            backupSection.Children.Add(backupRow);
+            backupSection.Children.Add(backupStatus);
+            bool backupBusy = false;
+            exportBackupBtn.Click += async (_, __) =>
+            {
+                if (backupBusy || windowClosed) return;
+                PopSpringElement(exportBackupBtn);
+                backupBusy = true;
+                exportBackupBtn.IsEnabled = false;
+                importBackupBtn.IsEnabled = false;
+                try
+                {
+                    var picker = new Windows.Storage.Pickers.FileSavePicker
+                    {
+                        SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.Desktop,
+                        SuggestedFileName = "YouPan-Backup-" + DateTime.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture)
+                    };
+                    picker.FileTypeChoices.Add("有盼备份文件", new List<string> { ".zip" });
+                    WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+                    var file = await picker.PickSaveFileAsync();
+                    if (file == null || windowClosed) return;
+                    await bridge.ExportBackupAsync(file.Path);
+                    if (!windowClosed)
+                    {
+                        backupStatus.Foreground = accentBlue;
+                        backupStatus.Text = "已导出备份：" + file.Name + "（换机恢复后月薪需重新填写）";
+                        backupStatus.Visibility = Visibility.Visible;
+                    }
+                }
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
+                {
+                    if (!windowClosed)
+                    {
+                        backupStatus.Foreground = updateErrorInkBrush;
+                        backupStatus.Text = "导出失败：" + ex.Message;
+                        backupStatus.Visibility = Visibility.Visible;
+                    }
+                }
+                finally
+                {
+                    backupBusy = false;
+                    if (!windowClosed) { exportBackupBtn.IsEnabled = true; importBackupBtn.IsEnabled = true; }
+                }
+            };
+            importBackupBtn.Click += async (_, __) =>
+            {
+                if (backupBusy || windowClosed) return;
+                PopSpringElement(importBackupBtn);
+                backupBusy = true;
+                exportBackupBtn.IsEnabled = false;
+                importBackupBtn.IsEnabled = false;
+                try
+                {
+                    var picker = new Windows.Storage.Pickers.FileOpenPicker
+                    {
+                        SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.Desktop
+                    };
+                    picker.FileTypeFilter.Add(".zip");
+                    WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+                    var file = await picker.PickSingleFileAsync();
+                    if (file == null || windowClosed) return;
+                    var validation = await Task.Run(() => OffWorkWidget.DataBackupService.ValidateBackup(file.Path));
+                    if (windowClosed) return;
+                    if (!validation.Valid)
+                    {
+                        backupStatus.Foreground = updateErrorInkBrush;
+                        backupStatus.Text = validation.ErrorMessage ?? "备份文件无效。";
+                        backupStatus.Visibility = Visibility.Visible;
+                        return;
+                    }
+                    var confirm = new ContentDialog
+                    {
+                        Title = "确认恢复数据备份",
+                        Content = "将使用所选备份覆盖当前配置、金币与锦鲤进度，并自动重启有盼。\n\n恢复前系统会自动保存一份当前数据的安全备份；如跨电脑恢复，月薪需重新填写。",
+                        PrimaryButtonText = "确认恢复",
+                        CloseButtonText = "取消",
+                        DefaultButton = ContentDialogButton.Close,
+                        XamlRoot = root.XamlRoot,
+                        RequestedTheme = root.ActualTheme
+                    };
+                    if (await confirm.ShowAsync() != ContentDialogResult.Primary || windowClosed) return;
+                    var res = await bridge.RestoreBackupAndRestartAsync(file.Path);
+                    if (!res.Valid && !windowClosed)
+                    {
+                        backupStatus.Foreground = updateErrorInkBrush;
+                        backupStatus.Text = res.ErrorMessage ?? "恢复失败。";
+                        backupStatus.Visibility = Visibility.Visible;
+                    }
+                }
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
+                {
+                    if (!windowClosed)
+                    {
+                        backupStatus.Foreground = updateErrorInkBrush;
+                        backupStatus.Text = "恢复失败：" + ex.Message;
+                        backupStatus.Visibility = Visibility.Visible;
+                    }
+                }
+                finally
+                {
+                    backupBusy = false;
+                    if (!windowClosed) { exportBackupBtn.IsEnabled = true; importBackupBtn.IsEnabled = true; }
+                }
+            };
+            body.Children.Add(backupSection);
 
             // Contact Author card at the bottom of About
             body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
