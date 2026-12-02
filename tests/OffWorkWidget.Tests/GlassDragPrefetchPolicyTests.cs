@@ -73,4 +73,41 @@ public sealed class GlassDragPrefetchPolicyTests
         Assert.Equal(target, value);
         Assert.Equal(0.0, velocity);
     }
+
+    [Fact]
+    public void ComputeVelocityLeadPx_ShiftsImmediatelyOnFastReversalsAndClamps()
+    {
+        // Ultra-fast rightward fling -> positive lead clamped to 65% of margin (166px for 256px margin)
+        var (leadX, leadY) = GlassDragPrefetchPolicy.ComputeVelocityLeadPx(4000, 0, fallbackDirX: -1, fallbackDirY: 0, atlasMarginPx: 256);
+        Assert.Equal(166, leadX);
+        Assert.Equal(0, leadY);
+
+        // Instant leftward reversal -> flips negative immediately even if fallbackDirX is stale (+1)
+        var (revX, _) = GlassDragPrefetchPolicy.ComputeVelocityLeadPx(-1200, 0, fallbackDirX: 1, fallbackDirY: 0, atlasMarginPx: 256);
+        Assert.Equal(-96, revX);
+
+        // Slow drag (<120 px/s) -> uses fallback direction (half margin)
+        var (slowX, slowY) = GlassDragPrefetchPolicy.ComputeVelocityLeadPx(40, -30, fallbackDirX: 1, fallbackDirY: -1, atlasMarginPx: 256);
+        Assert.Equal(128, slowX);
+        Assert.Equal(-128, slowY);
+    }
+
+    [Fact]
+    public void CanKeepAnchoredDragAtlas_MatchesEdgeGuardSoPrefetchIsNeverCancelled()
+    {
+        // Card at x=260, width=250 inside atlas [100..560] has 50px right margin.
+        // Under fast fling with edgeGuard=120px, MUST return false so prefetch recenters ahead instead of cancelling!
+        Assert.False(GlassDragPrefetchPolicy.CanKeepAnchoredDragAtlas(
+            x: 260, y: 200, width: 250, height: 140,
+            atlasX: 100, atlasY: 100, atlasWidth: 460, atlasHeight: 340,
+            screenLeft: 0, screenTop: 0, screenRight: 1920, screenBottom: 1080,
+            edgeGuardPx: 120));
+
+        // Card well inside atlas with 120px+ margin on all sides -> keeps anchored atlas
+        Assert.True(GlassDragPrefetchPolicy.CanKeepAnchoredDragAtlas(
+            x: 230, y: 230, width: 200, height: 120,
+            atlasX: 100, atlasY: 100, atlasWidth: 480, atlasHeight: 380,
+            screenLeft: 0, screenTop: 0, screenRight: 1920, screenBottom: 1080,
+            edgeGuardPx: 120));
+    }
 }

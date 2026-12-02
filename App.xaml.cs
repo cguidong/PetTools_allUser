@@ -17,7 +17,21 @@ public partial class App : Application
     {
         try { Directory.SetCurrentDirectory(AppContext.BaseDirectory); } catch { }
         EnsureInteractiveProcessPriority();
-        UnhandledException += (_, e) => RecordFailure(e.Exception);
+        UnhandledException += (_, e) =>
+        {
+            var ex = e.Exception;
+            if (ex != null)
+            {
+                RecordFailure(ex);
+                string msg = (ex.Message ?? "").Replace('\r', ' ').Replace('\n', ' ');
+                if (msg.Length > 200) msg = msg.Substring(0, 200);
+                RecordEvent("unhandled-xaml " + ex.GetType().Name + " hr=0x" + ex.HResult.ToString("X8") + " " + msg);
+            }
+            else
+            {
+                RecordEvent("unhandled-xaml null");
+            }
+        };
         // Threads outside the XAML dispatcher do not reach UnhandledException;
         // record them instead of leaving an unexplained process exit.
         AppDomain.CurrentDomain.UnhandledException += (_, e) =>

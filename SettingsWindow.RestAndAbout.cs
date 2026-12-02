@@ -333,7 +333,6 @@ namespace OffWorkWidget.WinUI
             backupRow.Children.Add(backupButtons);
             backupSection.Children.Add(backupRow);
             backupSection.Children.Add(backupStatus);
-            bool backupBusy = false;
             exportBackupBtn.Click += async (_, __) =>
             {
                 if (backupBusy || windowClosed) return;
@@ -473,7 +472,7 @@ namespace OffWorkWidget.WinUI
                 Height = 28, MinWidth = 80, Padding = new Thickness(12, 0, 12, 0),
                 CornerRadius = new CornerRadius(14),
                 Background = inputBackgroundBrush,
-                BackgroundTransition = copyBgTransition,
+                BackgroundTransition = animationSettings.AnimationsEnabled ? copyBgTransition : null,
                 Child = copyLabelHost
             };
             var transparentBtnBrush = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
@@ -1060,6 +1059,7 @@ namespace OffWorkWidget.WinUI
             }
             void AnimateAdjustmentReveal(object? sender, object args)
             {
+                if (windowClosed) { FinishAdjustmentReveal(); return; }
                 double progress = animationSettings.AnimationsEnabled ? Math.Clamp(adjustmentClock.Elapsed.TotalMilliseconds / 260, 0, 1) : 1;
                 double eased = progress * progress * (3 - 2 * progress);
                 adjustmentHeight = adjustmentFrom + (adjustmentTo - adjustmentFrom) * eased;

@@ -63,6 +63,9 @@ namespace OffWorkWidget
             }
             if (db != IntPtr.Zero)
             {
+                // Synchronize in-memory read cache after any background writer commit so UI hot paths
+                // stay 100% consistent without ever hitting SQLite + HMAC + AES-GCM per render frame.
+                InvalidateMetaCache();
                 if ((changes & Changes.Parameters) != 0)
                 {
                     koi3DHungryInteractionEnabled = null;

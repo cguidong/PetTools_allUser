@@ -15,6 +15,8 @@ internal static partial class CompositorWindowCapture
     {
         int references = 1;
         readonly bool pooled;
+        int cachedHasTransparent = -1;
+        int cachedIsBlack = -1;
         internal int Width { get; }
         internal int Height { get; }
         internal int PixelLeft { get; }
@@ -26,6 +28,25 @@ internal static partial class CompositorWindowCapture
         internal byte[] PixelsBGRA { get; }
         internal DateTime CaptureStartedUtc { get; }
         internal DateTime CapturedAtUtc { get; }
+
+        internal bool HasTransparentPixels()
+        {
+            int state = Volatile.Read(ref cachedHasTransparent);
+            if (state >= 0) return state != 0;
+            int validBytes = checked(PixelWidth * PixelHeight * 4);
+            bool hasAlpha = OverlayFilterPolicy.HasTransparentCapturePixels(PixelsBGRA, validBytes);
+            Volatile.Write(ref cachedHasTransparent, hasAlpha ? 1 : 0);
+            return hasAlpha;
+        }
+
+        internal bool IsBlackFrame()
+        {
+            int state = Volatile.Read(ref cachedIsBlack);
+            if (state >= 0) return state != 0;
+            bool black = OverlayFilterPolicy.IsBlackCapture(PixelsBGRA, PixelWidth, 0, 0, PixelWidth, PixelHeight, requireOpaque: false);
+            Volatile.Write(ref cachedIsBlack, black ? 1 : 0);
+            return black;
+        }
 
         internal Frame(int width, int height, byte[] pixels, DateTime started)
             : this(width, height, pixels, started, 0, 0, width, height) { }
@@ -89,12 +110,13 @@ internal static partial class CompositorWindowCapture
         internal Region(int x, int y, int width, int height) { X = x; Y = y; Width = width; Height = height; }
     }
 
-    const long PixelBudget = 16_000_000;
+    const long PixelBudget = 32_000_000;
     static readonly object gate = new object();
     static readonly object sharedDeviceLock = new object();
     static IDirect3DDevice? sharedCaptureDevice;
     static int sharedDeviceGeneration;
     internal static int SharedDeviceGeneration => Volatile.Read(ref sharedDeviceGeneration);
+    internal static volatile bool PresenterIgnoresAlpha;
     static readonly Dictionary<IntPtr, Source> sources = new Dictionary<IntPtr, Source>();
     static readonly Dictionary<IntPtr, (long Until, int Failures)> retryAfter = new Dictionary<IntPtr, (long Until, int Failures)>();
     // Diagnostic IDs are process-local and do not expose native window handles.
@@ -232,14 +254,35 @@ internal static partial class CompositorWindowCapture
 
     static void Reap()
     {
-        var removed = new List<Source>();
+        KeyValuePair<IntPtr, Source>[] snapshot;
         lock (gate)
         {
-            foreach (var pair in sources)
-                if (pair.Value.IsExpired || !WindowBackdropCapture.IsWindowAvailable(pair.Key)) removed.Add(pair.Value);
-            foreach (var source in removed) sources.Remove(source.Handle);
+            if (sources.Count == 0) return;
+            snapshot = new KeyValuePair<IntPtr, Source>[sources.Count];
+            ((ICollection<KeyValuePair<IntPtr, Source>>)sources).CopyTo(snapshot, 0);
         }
-        foreach (var source in removed) source.Dispose(source.IsExpired ? "reaper-expired" : "window-unavailable");
+        var toRemove = new List<(IntPtr Handle, Source Source, bool Expired)>();
+        foreach (var pair in snapshot)
+        {
+            bool expired = pair.Value.IsExpired;
+            if (expired || !WindowBackdropCapture.IsWindowAvailable(pair.Key))
+                toRemove.Add((pair.Key, pair.Value, expired));
+        }
+        if (toRemove.Count == 0) return;
+        var disposedList = new List<(Source Source, bool Expired)>();
+        lock (gate)
+        {
+            foreach (var item in toRemove)
+            {
+                if (sources.TryGetValue(item.Handle, out var current) && ReferenceEquals(current, item.Source))
+                {
+                    sources.Remove(item.Handle);
+                    disposedList.Add((item.Source, item.Expired));
+                }
+            }
+        }
+        foreach (var item in disposedList)
+            item.Source.Dispose(item.Expired ? "reaper-expired" : "window-unavailable", deferRelease: true);
     }
 
     static bool Reserve(long delta)

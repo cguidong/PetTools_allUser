@@ -48,6 +48,7 @@ internal sealed class GlassBackdrop : IDisposable
             RefFresnelFactor = 2.4,
             ShapeRadius = 0.38,
             ShapeRoundness = 2,
+            FallbackColor = Windows.UI.Color.FromArgb(200, 245, 245, 248),
             TintA = 0
         };
         card.Background = Brush;
@@ -60,6 +61,30 @@ internal sealed class GlassBackdrop : IDisposable
     {
         return new GlassBackdrop(window, card);
     }
+
+    internal static LiquidGlassBrush CloneBrush(LiquidGlassBrush source) => new()
+    {
+        BlurAmount = source.BlurAmount,
+        RefThickness = source.RefThickness,
+        RefFactor = source.RefFactor,
+        RefDispersion = source.RefDispersion,
+        GlareRange = source.GlareRange,
+        GlareHardness = source.GlareHardness,
+        GlareFactor = source.GlareFactor,
+        GlareAngle = source.GlareAngle,
+        GlareConvergence = source.GlareConvergence,
+        GlareOppositeFactor = source.GlareOppositeFactor,
+        RefFresnelRange = source.RefFresnelRange,
+        RefFresnelHardness = source.RefFresnelHardness,
+        RefFresnelFactor = source.RefFresnelFactor,
+        ShapeRadius = source.ShapeRadius,
+        ShapeRoundness = source.ShapeRoundness,
+        FallbackColor = source.FallbackColor,
+        TintR = source.TintR,
+        TintG = source.TintG,
+        TintB = source.TintB,
+        TintA = source.TintA
+    };
 
     // Re-binds TransparentTintBackdrop and optionally rebuilds LiquidGlassBrush on the new Compositor
     // after an eGPU disconnect, GPU TDR, or DWM composition reset so the outer bevel/guard ring never
@@ -77,31 +102,13 @@ internal sealed class GlassBackdrop : IDisposable
         if (recreateBrush)
         {
             var prev = Brush;
-            var fresh = new LiquidGlassBrush
-            {
-                BlurAmount = prev.BlurAmount,
-                RefThickness = prev.RefThickness,
-                RefFactor = prev.RefFactor,
-                RefDispersion = prev.RefDispersion,
-                GlareRange = prev.GlareRange,
-                GlareHardness = prev.GlareHardness,
-                GlareFactor = prev.GlareFactor,
-                GlareAngle = prev.GlareAngle,
-                GlareConvergence = prev.GlareConvergence,
-                GlareOppositeFactor = prev.GlareOppositeFactor,
-                RefFresnelRange = prev.RefFresnelRange,
-                RefFresnelHardness = prev.RefFresnelHardness,
-                RefFresnelFactor = prev.RefFresnelFactor,
-                ShapeRadius = prev.ShapeRadius,
-                ShapeRoundness = prev.ShapeRoundness,
-                TintR = prev.TintR,
-                TintG = prev.TintG,
-                TintB = prev.TintB,
-                TintA = prev.TintA
-            };
+            var fresh = CloneBrush(prev);
             Brush = fresh;
             opticalScale = -1;
-            if (card.Background == prev)
+            // Re-attach fresh brush even if a transient GPU TDR previously swapped card.Background
+            // to glassFallback, so LiquidGlassBrush reconnects on the surviving Compositor instead
+            // of staying permanently degraded for the rest of the session.
+            if (card.Background == prev || (HardwareCapabilityProbe.Current.HasHardwareGpu && card.Background is SolidColorBrush))
                 card.Background = fresh;
         }
         else if (card.Background == Brush)
@@ -148,7 +155,7 @@ internal sealed class GlassBackdrop : IDisposable
         double now = interactionClock.Elapsed.TotalSeconds;
         double delta = Math.Clamp(now - lastInteractionTime, 0, .05);
         lastInteractionTime = now;
-        if (animationsEnabled)
+        if (animationsEnabled && HardwareCapabilityProbe.Current.HasHardwareGpu)
         {
             // Critically-damped optical spring: fluid mercury glide with zero overshoot.
             (glareAngle, glareAngleVel) = GlassDragPrefetchPolicy.StepCriticallyDampedSpring(

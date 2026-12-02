@@ -34,6 +34,7 @@ public sealed partial class MainWindow
     EffectParameters koi3DParameters;
     double koi3DLastFrame, koi3DNextFrame;
     bool koi3DPausedGlass;
+    bool koi3DSuspendedForIdle;
 
     void SyncKoi3DGlassPause(int opacity)
     {
@@ -143,7 +144,7 @@ public sealed partial class MainWindow
             try
             {
                 byte[] pixels = Koi3DAquariumRenderer.GetStudioThumbnailBytes(v, out _, out _);
-                dispatcher.TryEnqueue(() =>
+                dispatcher.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
                 {
                     try
                     {
@@ -340,9 +341,19 @@ public sealed partial class MainWindow
         if (windowSleepPaused || minimalIdleActive || !IsWindowVisible(hwnd) || IsIconic(hwnd))
         {
             koi3DLastFrame = elapsed.Elapsed.TotalSeconds;
-            koi3DRenderer?.CancelBreachApproach();
-            koi3DRenderer?.SetHungryFishAway(false);
-            koi3DHungryWindow?.Suspend();
+            if (!koi3DSuspendedForIdle)
+            {
+                koi3DSuspendedForIdle = true;
+                koi3DRenderer?.CancelBreachApproach();
+                koi3DRenderer?.SetHungryFishAway(false);
+                koi3DHungryWindow?.Suspend();
+            }
+            return;
+        }
+        koi3DSuspendedForIdle = false;
+        if (layoutTransitionActive || IsScalePreviewAnimating)
+        {
+            koi3DLastFrame = elapsed.Elapsed.TotalSeconds;
             return;
         }
         if (koi3DRenderer == null || koi3DImage == null) return;
@@ -361,20 +372,29 @@ public sealed partial class MainWindow
         // Opaque water suspends the glass render callback that normally reveals the preview host.
         if (koi3DPausedGlass && scalePreviewRevealPending) UpdateScalePreviewBounds(rendering: true);
 
-        // Stagger the 1.27MB Koi3D WriteableBitmap upload by 1 VSync frame (~6.9ms at 144Hz) when
-        // DesktopGlassSource just uploaded a multi-MB drag atlas in the same UI frame, preventing
-        // double-texture upload hitches during ultra-fast drag at 0% water opacity.
-        if (!isDragging || !desktopSource.UploadedAtlasThisFrame)
-            koi3DRenderer.TryPresentOnUiThread();
-
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now + 0.0015 < koi3DNextFrame) return;
-        float dt = (float)Math.Min(now - koi3DLastFrame, 0.05);
-        koi3DLastFrame = now;
         bool activeDrag = isDragging && dragMoved;
         double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: true, activeDrag, out int targetFps);
-        koi3DNextFrame = Math.Max(koi3DNextFrame + frameInterval, now + frameInterval * 0.5);
+        bool readyForNextStep = now + GetAdaptiveEffectPacingTolerance(frameInterval) >= koi3DNextFrame;
         long frameWorkStart = StartAdaptiveEffectFrameSample();
+
+        // Stagger the 1.27MB Koi3D WriteableBitmap upload when DesktopGlassSource just uploaded
+        // a drag atlas in the same UI frame, and pause aquarium UI uploads during SettingsWindow /
+        // ReminderPreview / WelcomeGuide dragging (matching Planet3D & MagmaRing3D) so the shared
+        // UI thread stays 100% smooth for dragging while the dedicated-thread following koi keeps swimming.
+        if ((!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging)
+            koi3DRenderer.TryPresentOnUiThread();
+
+        if (!readyForNextStep) return;
+        float dt = (float)EffectFrameRatePolicy.ComputeSafeDeltaTime(now - koi3DLastFrame, desktopSource?.ExactDisplayRefreshHz ?? 60.0, 0.05);
+        koi3DLastFrame = now;
+        koi3DNextFrame = Math.Max(koi3DNextFrame + frameInterval, now + frameInterval * 0.5);
+
+        if (settingsWindowDragging)
+        {
+            UpdateKoi3DHungryOverlay();
+            return;
+        }
 
         double width = surface.Width / PhysicalScale;
         double height = surface.Height / PhysicalScale;
@@ -486,7 +506,7 @@ public sealed partial class MainWindow
             }
             return;
         }
-        if (nowMs - koi3DHungryVariantCheckedAt >= 1500)
+        if (!settingsWindowDragging && nowMs - koi3DHungryVariantCheckedAt >= 1500)
         {
             koi3DHungryVariantCheckedAt = nowMs;
             try
@@ -506,12 +526,20 @@ public sealed partial class MainWindow
             catch (Exception ex) when (ex is IOException || ex is ObjectDisposedException || ex is InvalidOperationException)
             { }
         }
-        koi3DRenderer?.GetHungryFishAppearance(out koi3DHungryVariant, out koi3DHungryScale);
+        // Wait until shared koi textures finish baking on the background thread so
+        // constructing the solo overlay never stalls on SharedTexLock.
+        if (koi3DRenderer?.TexturesReady != true) return;
+        koi3DRenderer.GetHungryFishAppearance(out koi3DHungryVariant, out koi3DHungryScale);
         // The interaction state owns exit/landing: hovering over the tank keeps the fish inside.
-        koi3DHungryWindow ??= new Koi3DHungryFishWindow();
+        if (koi3DHungryWindow == null)
+        {
+            koi3DHungryWindow = new Koi3DHungryFishWindow();
+            koi3DHungryWindow.SetUiDragging(auxDragCoordinator.IsAnyDragActive);
+        }
         var pos = native.Position;
         var size = native.Size;
         var rect = new Windows.Graphics.RectInt32(pos.X, pos.Y, size.Width, size.Height);
-        koi3DHungryWindow.Update(mode, koi3DHungryVariant, koi3DHungryScale, rect, UsesDayEffectPalette(), koi3DRenderer);
+        int moveFps = Math.Clamp(desktopSource?.DisplayRefreshHz ?? 60, 60, 120);
+        koi3DHungryWindow.Update(mode, koi3DHungryVariant, koi3DHungryScale, rect, UsesDayEffectPalette(), koi3DRenderer, moveFps);
     }
 }

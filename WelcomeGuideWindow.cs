@@ -26,6 +26,7 @@ internal sealed class WelcomeGuideWindow : Window
     IntPtr hwnd;
     IntPtr frameRenderHandle;
     AppWindow? appWindow;
+    Windows.Foundation.TypedEventHandler<AppWindow, AppWindowChangedEventArgs>? appWindowChangedHandler;
     WinUIEx.Messaging.WindowMessageMonitor? frameMonitor;
     WinUIEx.Messaging.WindowMessageMonitor? renderFrameMonitor;
     readonly Grid windowSurface = new();
@@ -33,9 +34,14 @@ internal sealed class WelcomeGuideWindow : Window
     readonly SystemBackdropElement frostedBackground = new() { CornerRadius = new CornerRadius(WindowCornerRadius), IsHitTestVisible = false };
     CompositionRoundedRectangleGeometry? windowGeometry;
     bool draggingWindow;
+    bool guideClosed;
     Win32Point dragStartCursor;
     PointInt32 dragStartPos;
     PointInt32 lastDraggedPos;
+    RectInt32 dragWorkArea;
+    RectInt32 dragOuterBounds;
+    int dragWinWidth = 420;
+    internal event Action<bool, IntPtr>? DragStateChanged;
 
     internal WelcomeGuideWindow(ElementTheme requestedTheme, Action? onDismissed = null)
     {
@@ -47,12 +53,14 @@ internal sealed class WelcomeGuideWindow : Window
             (requestedTheme == ElementTheme.Default && Application.Current.RequestedTheme == ApplicationTheme.Dark);
 
         SystemBackdrop = new WinUIEx.TransparentTintBackdrop(Color.FromArgb(0, 0, 0, 0));
-        if (Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController.IsSupported())
-        {
-            try { frostedBackground.SystemBackdrop = new DesktopAcrylicBackdrop(); } catch { }
-        }
+        var safeAcrylic = ActiveAcrylicBackdrop.CreateSafeAcrylic();
+        frostedBackground.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+        frostedBackground.SystemBackdrop = safeAcrylic;
+        bool hasAcrylic = safeAcrylic != null;
 
-        var outerSurfaceBg = new SolidColorBrush(isDark ? Color.FromArgb(232, 28, 29, 34) : Color.FromArgb(236, 247, 247, 245));
+        var outerSurfaceBg = new SolidColorBrush(hasAcrylic
+            ? (isDark ? Color.FromArgb(232, 28, 29, 34) : Color.FromArgb(236, 247, 247, 245))
+            : (isDark ? Color.FromArgb(248, 28, 29, 34) : Color.FromArgb(250, 247, 247, 245)));
         var outerBorderBrush = new SolidColorBrush(isDark ? Color.FromArgb(38, 255, 255, 255) : Color.FromArgb(26, 0, 0, 0));
         var cardBg = new SolidColorBrush(isDark ? Color.FromArgb(198, 42, 43, 50) : Color.FromArgb(232, 255, 255, 255));
         var cardBorder = new SolidColorBrush(isDark ? Color.FromArgb(22, 255, 255, 255) : Color.FromArgb(16, 0, 0, 0));
@@ -129,38 +137,81 @@ internal sealed class WelcomeGuideWindow : Window
 
         void OnDragRenderTick(object? sender, object args)
         {
-            if (!draggingWindow || hwnd == IntPtr.Zero || !GetCursorPos(out var pt)) return;
+            if (guideClosed || !draggingWindow || hwnd == IntPtr.Zero || appWindow == null) { StopGuideDrag(fromRenderTick: true); return; }
+            if (!MainWindow.IsPrimaryMouseButtonDown()) { StopGuideDrag(fromRenderTick: true); return; }
+            if (!GetCursorPos(out var pt)) return;
             int nx = dragStartPos.X + (pt.X - dragStartCursor.X);
             int ny = dragStartPos.Y + (pt.Y - dragStartCursor.Y);
+            // Only re-query WinRT DisplayArea when crossing monitor bounds, not on every 100-200Hz VSync tick.
+            if (dragOuterBounds.Width <= 0 || pt.X < dragOuterBounds.X || pt.X >= dragOuterBounds.X + dragOuterBounds.Width ||
+                pt.Y < dragOuterBounds.Y || pt.Y >= dragOuterBounds.Y + dragOuterBounds.Height)
+            {
+                var da = DisplayArea.GetFromPoint(new PointInt32(pt.X, pt.Y), DisplayAreaFallback.Nearest);
+                dragWorkArea = da.WorkArea;
+                dragOuterBounds = da.OuterBounds;
+                dragWinWidth = Math.Max(120, appWindow.Size.Width);
+            }
+            nx = Math.Clamp(nx, dragWorkArea.X - Math.Max(0, dragWinWidth - 120), dragWorkArea.X + dragWorkArea.Width - 120);
+            ny = Math.Clamp(ny, dragWorkArea.Y, Math.Max(dragWorkArea.Y, dragWorkArea.Y + dragWorkArea.Height - 72));
             if (nx == lastDraggedPos.X && ny == lastDraggedPos.Y) return;
             lastDraggedPos = new PointInt32(nx, ny);
             SetWindowPos(hwnd, IntPtr.Zero, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
         }
-        void StopGuideDrag(Pointer? ptr = null)
+        void StopGuideDrag(bool fromRenderTick = false)
         {
             if (!draggingWindow) return;
             draggingWindow = false;
             CompositionTarget.Rendering -= OnDragRenderTick;
-            if (ptr != null) headerGrid.ReleasePointerCapture(ptr);
+            if (fromRenderTick && !guideClosed)
+            {
+                // Defer cross-window drag notification & pointer capture release until after
+                // CompositionTarget.Rendering unwinds to prevent CXcpDispatcher::CheckReentrancy fail-fast.
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    DragStateChanged?.Invoke(false, IntPtr.Zero);
+                    if (guideClosed || draggingWindow) return;
+                    try { headerGrid.ReleasePointerCaptures(); } catch { }
+                });
+            }
+            else
+            {
+                DragStateChanged?.Invoke(false, IntPtr.Zero);
+                if (!guideClosed)
+                    DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (guideClosed || draggingWindow) return;
+                        try { headerGrid.ReleasePointerCaptures(); } catch { }
+                    });
+            }
         }
         headerGrid.PointerPressed += (_, e) =>
         {
-            if (e.GetCurrentPoint(headerGrid).Properties.IsLeftButtonPressed && appWindow != null && GetCursorPos(out var pt))
+            if (guideClosed || !e.GetCurrentPoint(headerGrid).Properties.IsLeftButtonPressed || appWindow == null) return;
+            if (!GetCursorPos(out var pt)) return;
+            var da = DisplayArea.GetFromPoint(new PointInt32(pt.X, pt.Y), DisplayAreaFallback.Nearest);
+            dragWorkArea = da.WorkArea;
+            dragOuterBounds = da.OuterBounds;
+            dragWinWidth = Math.Max(120, appWindow.Size.Width);
+            try { headerGrid.CapturePointer(e.Pointer); } catch { }
+            if (!draggingWindow)
             {
-                draggingWindow = headerGrid.CapturePointer(e.Pointer);
-                if (draggingWindow)
-                {
-                    dragStartCursor = pt;
-                    dragStartPos = appWindow.Position;
-                    lastDraggedPos = dragStartPos;
-                    CompositionTarget.Rendering += OnDragRenderTick;
-                }
+                draggingWindow = true;
+                dragStartCursor = pt;
+                dragStartPos = appWindow.Position;
+                lastDraggedPos = dragStartPos;
+                DragStateChanged?.Invoke(true, hwnd);
+                CompositionTarget.Rendering += OnDragRenderTick;
             }
+            e.Handled = true;
         };
-        headerGrid.PointerReleased += (_, e) => StopGuideDrag(e.Pointer);
-        headerGrid.PointerCanceled += (_, e) => StopGuideDrag(e.Pointer);
-        headerGrid.PointerCaptureLost += (_, __) => StopGuideDrag();
-        Closed += (_, __) => StopGuideDrag();
+        headerGrid.PointerReleased += (_, __) => StopGuideDrag();
+        headerGrid.PointerCanceled += (_, __) => StopGuideDrag();
+        headerGrid.PointerCaptureLost += (_, __) =>
+        {
+            if (draggingWindow && !MainWindow.IsPrimaryMouseButtonDown()) StopGuideDrag();
+        };
+        Activated += (_, a) => { if (a.WindowActivationState == WindowActivationState.Deactivated) StopGuideDrag(); };
+        Closed += (_, __) => { guideClosed = true; StopGuideDrag(); };
 
         Grid.SetRow(headerGrid, 0);
         root.Children.Add(headerGrid);
@@ -402,22 +453,49 @@ internal sealed class WelcomeGuideWindow : Window
         root.Loaded += (_, __) => UpdateWindowContour();
 
         UiTypography.Apply(windowSurface, isDark);
-        Content = windowSurface;
-        Closed += (_, __) =>
+        bool cleanedUp = false;
+        void CleanupVisualsBeforeDestroy()
         {
-            hwnd = IntPtr.Zero;
+            if (cleanedUp) return;
+            cleanedUp = true;
+            guideClosed = true;
+            NotifyDismissed();
             StopGuideDrag();
-            renderFrameMonitor?.Dispose();
-            frameMonitor?.Dispose();
-            frostedBackground.SystemBackdrop = null;
-            SystemBackdrop = null;
+            if (appWindow != null && appWindowChangedHandler != null)
+            {
+                try { appWindow.Changed -= appWindowChangedHandler; } catch { }
+                appWindowChangedHandler = null;
+            }
+            if (renderFrameMonitor != null)
+            {
+                try { renderFrameMonitor.WindowMessageReceived -= SuppressFrameBackground; } catch { }
+                try { renderFrameMonitor.Dispose(); } catch { }
+                renderFrameMonitor = null;
+            }
+            if (frameMonitor != null)
+            {
+                try { frameMonitor.WindowMessageReceived -= SuppressFrameBackground; } catch { }
+                try { frameMonitor.Dispose(); } catch { }
+                frameMonitor = null;
+            }
+            try { frostedBackground.SystemBackdrop = null; } catch { }
+            try { SystemBackdrop = null; } catch { }
             try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(windowContent).Clip = null; } catch { }
             var geo = windowGeometry;
             windowGeometry = null;
             try { geo?.Dispose(); } catch { }
-            NotifyDismissed();
+        }
+        Content = windowSurface;
+        Closed += (_, __) =>
+        {
+            hwnd = IntPtr.Zero;
+            CleanupVisualsBeforeDestroy();
         };
         ConfigureWindow();
+        if (appWindow != null)
+        {
+            appWindow.Closing += (_, __) => CleanupVisualsBeforeDestroy();
+        }
     }
 
     void NotifyDismissed()
@@ -450,10 +528,13 @@ internal sealed class WelcomeGuideWindow : Window
         try { DwmSetWindowAttribute(hwnd, 2 /* DWMWA_NCRENDERING_POLICY */, ref ncDisabled, sizeof(int)); } catch { }
         try { DwmSetWindowAttribute(hwnd, 33 /* DWMWA_WINDOW_CORNER_PREFERENCE */, ref noRound, sizeof(int)); } catch { }
         try { DwmSetWindowAttribute(hwnd, 34 /* DWMWA_BORDER_COLOR */, ref noBorder, sizeof(int)); } catch { }
+        var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        try { DwmExtendFrameIntoClientArea(hwnd, ref margins); } catch { }
 
         frameMonitor = new WinUIEx.Messaging.WindowMessageMonitor(hwnd);
         frameMonitor.WindowMessageReceived += SuppressFrameBackground;
-        appWindow.Changed += (_, args) => { if (args.DidSizeChange) UpdateWindowContour(); };
+        appWindowChangedHandler = (_, args) => { if (!guideClosed && args.DidSizeChange) UpdateWindowContour(); };
+        appWindow.Changed += appWindowChangedHandler;
 
         double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
         int w = (int)Math.Round(480 * dpi);
@@ -516,5 +597,7 @@ internal sealed class WelcomeGuideWindow : Window
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] static extern int SetWindowRgn(IntPtr hwnd, IntPtr hrgn, bool redraw);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr childAfter, string? cls, string? title);
+    [StructLayout(LayoutKind.Sequential)] struct DwmMargins { public int Left, Right, Top, Bottom; }
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+    [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref DwmMargins margins);
 }

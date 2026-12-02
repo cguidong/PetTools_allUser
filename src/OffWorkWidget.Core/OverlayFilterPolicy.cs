@@ -23,7 +23,10 @@ internal static class OverlayFilterPolicy
 
     internal static bool IsTransparentOverlayClass(string? className) =>
         !string.IsNullOrEmpty(className) &&
-        className.Equals("CEF-OSC-WIDGET", StringComparison.OrdinalIgnoreCase);
+        (className.Equals("CEF-OSC-WIDGET", StringComparison.OrdinalIgnoreCase) ||
+         className.Equals("AMDDVROverlay", StringComparison.OrdinalIgnoreCase) ||
+         className.Equals("RTSSOSD", StringComparison.OrdinalIgnoreCase) ||
+         className.Equals("YouPanHungryKoi3DOverlay", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Identifies invisible/click-through system or driver overlay windows (e.g. shadow helpers,
@@ -241,7 +244,16 @@ internal static class OverlayFilterPolicy
     internal static bool HasTransparentCapturePixels(byte[] pixels, int validByteLength = -1)
     {
         int limit = validByteLength >= 0 ? Math.Min(validByteLength, pixels.Length) : pixels.Length;
-        for (int i = 3; i < limit; i += 4)
+        const ulong alphaMask = 0xFF000000_FF000000UL;
+        var span = pixels.AsSpan(0, limit);
+        var pairs = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(span);
+        for (int i = 0; i < pairs.Length; i++)
+        {
+            if ((pairs[i] & alphaMask) != alphaMask)
+                return true;
+        }
+        int tailStart = pairs.Length * 8 + 3;
+        for (int i = tailStart; i < limit; i += 4)
             if (pixels[i] != 255) return true;
         return false;
     }

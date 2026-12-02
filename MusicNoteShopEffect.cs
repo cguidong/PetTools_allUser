@@ -22,6 +22,7 @@ public sealed partial class MainWindow
     {
         internal required TextBlock Text;
         internal required TranslateTransform Move;
+        internal required SolidColorBrush ForegroundBrush;
         internal double X, Y, Vx, Vy, Alpha, Size, Hue;
     }
 
@@ -30,6 +31,7 @@ public sealed partial class MainWindow
     readonly List<ScaleTransform> musicBarScales = new(MusicBarCount);
     double musicLastLayoutW = -1, musicLastLayoutH = -1;
     readonly List<MusicNoteParticle> musicNotes = new();
+    readonly Stack<MusicNoteParticle> musicNotePool = new();
     readonly float[] musicRawBands = new float[MusicBarCount];
     readonly double[] musicSmoothBands = new double[MusicBarCount];
     readonly double[] musicTypingPeaks = new double[MusicBarCount];
@@ -112,7 +114,7 @@ public sealed partial class MainWindow
 
     void StopMusicNoteEffect()
     {
-        if (!musicActive && musicAudioMonitor == null && musicBars.Count == 0 && musicNotes.Count == 0) return;
+        if (!musicActive && musicAudioMonitor == null && musicBars.Count == 0 && musicNotes.Count == 0 && musicNotePool.Count == 0) return;
         musicActive = false;
         CompositionTarget.Rendering -= ProtectEffectFrame(AnimateMusicNoteEffect);
 
@@ -123,6 +125,8 @@ public sealed partial class MainWindow
 
         foreach (var note in musicNotes) ambientEffects.Children.Remove(note.Text);
         musicNotes.Clear();
+        foreach (var note in musicNotePool) ambientEffects.Children.Remove(note.Text);
+        musicNotePool.Clear();
 
         musicAudioMonitor?.Dispose();
         musicAudioMonitor = null;
@@ -194,11 +198,11 @@ public sealed partial class MainWindow
         }
 
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now + 0.0015 < musicNextFrame) return;
-        double dt = Math.Min(now - musicLastFrame, 0.05);
-        musicLastFrame = now;
         bool activeDrag = isDragging && dragMoved;
         double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
+        if (now + GetAdaptiveEffectPacingTolerance(frameInterval) < musicNextFrame) return;
+        double dt = EffectFrameRatePolicy.ComputeSafeDeltaTime(now - musicLastFrame, desktopSource?.ExactDisplayRefreshHz ?? 60.0, 0.05);
+        musicLastFrame = now;
         musicNextFrame = Math.Max(musicNextFrame + frameInterval, now + frameInterval * 0.5);
         long frameWorkStart = StartAdaptiveEffectFrameSample();
 
@@ -226,7 +230,7 @@ public sealed partial class MainWindow
         double slotW = areaW / MusicBarCount;
 
         Point pointer = default;
-        bool inside = !isDragging && TryGetHoverPoint(out pointer);
+        bool inside = !isDragging && !settingsWindowDragging && TryGetHoverPoint(out pointer);
         pointer = new Point(pointer.X / PhysicalScale, pointer.Y / PhysicalScale);
         inside &= pointer.X >= 0 && pointer.Y >= 0 && pointer.X <= width && pointer.Y <= height;
 
@@ -244,7 +248,8 @@ public sealed partial class MainWindow
             double target;
             if (hasAudio)
             {
-                target = Math.Clamp(musicRawBands[i], 0.04, 1.0);
+                float raw = musicRawBands[i];
+                target = float.IsFinite(raw) ? Math.Clamp(raw, 0.04, 1.0) : 0.04;
             }
             else if (typingActive)
             {
@@ -274,8 +279,11 @@ public sealed partial class MainWindow
         }
 
         // Dynamic rate multiplier: audio FFT when playing; keyboard typing cadence when silent
+        double safeLow = float.IsFinite(low) ? Math.Clamp(low, 0f, 1f) : 0.0;
+        double safeMid = float.IsFinite(mid) ? Math.Clamp(mid, 0f, 1f) : 0.0;
+        double safeHigh = float.IsFinite(high) ? Math.Clamp(high, 0f, 1f) : 0.0;
         double rate = hasAudio
-            ? (0.55 + low * 1.15 + mid * 0.80 + high * 0.70) * speedParam
+            ? (0.55 + safeLow * 1.15 + safeMid * 0.80 + safeHigh * 0.70) * speedParam
             : (0.42 + musicTypingEnergy * 2.15) * speedParam;
 
         // 2. Spawn glowing musical notes from peak frequency bars (paused while actively dragging)
@@ -297,36 +305,47 @@ public sealed partial class MainWindow
             {
                 double hue = 185.0 + (peakIdx / (double)(MusicBarCount - 1)) * 145.0;
                 double fontSize = (11.5 + energy * 8.5) * sizeParam;
-                var move = new TranslateTransform();
-                var text = new TextBlock
-                {
-                    Text = MusicNoteGlyphs[peakIdx % MusicNoteGlyphs.Length],
-                    FontSize = fontSize,
-                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
-                    FontFamily = musicSymbolFont ??= new FontFamily("Segoe UI Symbol"),
-                    Foreground = new SolidColorBrush(HslToColor(hue, lightTheme ? 0.82 : 0.95, lightTheme ? 0.42 : 0.82, 255)),
-                    IsHitTestVisible = false,
-                    IsTextScaleFactorEnabled = false,
-                    RenderTransform = move
-                };
+                Color noteColor = HslToColor(hue, lightTheme ? 0.82 : 0.95, lightTheme ? 0.42 : 0.82, 255);
                 double startX = padX + peakIdx * slotW + slotW * 0.5 - fontSize * 0.35;
                 double startY = Math.Max(10, height - 12 - energy * maxBarH - fontSize * 0.6);
-                move.X = startX;
-                move.Y = startY;
-                text.Opacity = 0.92 * opacityParam;
-                ambientEffects.Children.Add(text);
-                musicNotes.Add(new MusicNoteParticle
+                MusicNoteParticle note;
+                if (musicNotePool.Count > 0)
                 {
-                    Text = text,
-                    Move = move,
-                    X = startX,
-                    Y = startY,
-                    Vx = (Random.Shared.NextDouble() - 0.5) * 20.0 + musicParameters.Wind * 16.0,
-                    Vy = 26.0 + energy * 68.0,
-                    Alpha = 0.92,
-                    Size = fontSize,
-                    Hue = hue
-                });
+                    note = musicNotePool.Pop();
+                    note.Text.Text = MusicNoteGlyphs[peakIdx % MusicNoteGlyphs.Length];
+                    note.Text.FontSize = fontSize;
+                    note.ForegroundBrush.Color = noteColor;
+                    note.Text.Visibility = Visibility.Visible;
+                }
+                else
+                {
+                    var move = new TranslateTransform();
+                    var fg = new SolidColorBrush(noteColor);
+                    var text = new TextBlock
+                    {
+                        Text = MusicNoteGlyphs[peakIdx % MusicNoteGlyphs.Length],
+                        FontSize = fontSize,
+                        FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                        FontFamily = musicSymbolFont ??= new FontFamily("Segoe UI Symbol"),
+                        Foreground = fg,
+                        IsHitTestVisible = false,
+                        IsTextScaleFactorEnabled = false,
+                        RenderTransform = move
+                    };
+                    ambientEffects.Children.Add(text);
+                    note = new MusicNoteParticle { Text = text, Move = move, ForegroundBrush = fg };
+                }
+                note.X = startX;
+                note.Y = startY;
+                note.Vx = (Random.Shared.NextDouble() - 0.5) * 20.0 + musicParameters.Wind * 16.0;
+                note.Vy = 26.0 + energy * 68.0;
+                note.Alpha = 0.92;
+                note.Size = fontSize;
+                note.Hue = hue;
+                note.Move.X = startX;
+                note.Move.Y = startY;
+                note.Text.Opacity = 0.92 * opacityParam;
+                musicNotes.Add(note);
             }
             musicSpawnCooldown = spawnInterval;
         }
@@ -351,7 +370,16 @@ public sealed partial class MainWindow
             n.Alpha -= (0.48 + rate * 0.22) * dt;
             if (n.Alpha <= 0.03 || n.Y < 4 || n.X < -20 || n.X > width + 20)
             {
-                ambientEffects.Children.Remove(n.Text);
+                if (musicNotePool.Count < 32)
+                {
+                    n.Text.Visibility = Visibility.Collapsed;
+                    n.Text.Opacity = 0;
+                    musicNotePool.Push(n);
+                }
+                else
+                {
+                    ambientEffects.Children.Remove(n.Text);
+                }
                 musicNotes.RemoveAt(i);
                 continue;
             }

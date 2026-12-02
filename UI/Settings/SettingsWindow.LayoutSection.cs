@@ -157,6 +157,7 @@ namespace OffWorkWidget.WinUI
             }
             void AnimateCompactReveal(object? s, object e)
             {
+                if (windowClosed) { FinishCompactReveal(); return; }
                 double t = Math.Clamp(compactRevealClock.Elapsed.TotalMilliseconds / 240.0, 0, 1);
                 double eased = 1 - Math.Pow(1 - t, 3);
                 compactCurH = compactFromH + (compactTargetH - compactFromH) * eased;

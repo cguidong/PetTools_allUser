@@ -17,8 +17,24 @@ internal static unsafe class HardwareCapabilityProbe
         bool IsDiscreteGpu,
         HardwarePerformanceTier Tier);
 
-    private static readonly Lazy<Snapshot> Cached = new(ProbeOnce);
-    internal static Snapshot Current => Cached.Value;
+    private static readonly object probeLock = new();
+    private static Snapshot? cached;
+    internal static Snapshot Current
+    {
+        get
+        {
+            var snap = cached;
+            if (snap.HasValue) return snap.Value;
+            return Refresh();
+        }
+    }
+
+    internal static Snapshot Refresh()
+    {
+        var snap = ProbeOnce();
+        lock (probeLock) { cached = snap; }
+        return snap;
+    }
 
     private const int FactoryEnumAdapters1Slot = 12;
     private const int Adapter1GetDesc1Slot = 10;
@@ -29,7 +45,16 @@ internal static unsafe class HardwareCapabilityProbe
     {
         int cores = Math.Max(1, Environment.ProcessorCount);
         long ramMb = QueryTotalRamMb();
-        ProbeGpu(out bool hasHardwareGpu, out bool isDiscreteGpu);
+        bool hasHardwareGpu, isDiscreteGpu;
+        if (D3D11Interop.ForceWarpForTest)
+        {
+            hasHardwareGpu = false;
+            isDiscreteGpu = false;
+        }
+        else
+        {
+            ProbeGpu(out hasHardwareGpu, out isDiscreteGpu);
+        }
         var tier = EffectFrameRatePolicy.ClassifyHardwareTier(cores, ramMb, hasHardwareGpu, isDiscreteGpu);
         return new Snapshot(cores, ramMb, hasHardwareGpu, isDiscreteGpu, tier);
     }

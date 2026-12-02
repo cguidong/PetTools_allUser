@@ -143,6 +143,7 @@ namespace OffWorkWidget.WinUI
             }
             void AnimateCtrlReveal(object? sender, object args)
             {
+                if (windowClosed) { FinishCtrlReveal(); return; }
                 double p = animationSettings.AnimationsEnabled ? Math.Clamp(ctrlRevealClock.Elapsed.TotalMilliseconds / 210.0, 0, 1) : 1;
                 double eased = p * p * (3.0 - 2.0 * p);
                 ctrlH = ctrlFrom + (ctrlTarget - ctrlFrom) * eased;
@@ -459,6 +460,7 @@ namespace OffWorkWidget.WinUI
             }
             void AnimateIdleReveal(object? sender, object args)
             {
+                if (windowClosed) { FinishIdleReveal(); return; }
                 double p = animationSettings.AnimationsEnabled ? Math.Clamp(idleRevealClock.Elapsed.TotalMilliseconds / 220.0, 0, 1) : 1;
                 double eased = p * p * (3.0 - 2.0 * p);
                 idleH = idleFrom + (idleTarget - idleFrom) * eased;

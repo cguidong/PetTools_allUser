@@ -35,12 +35,12 @@ try {
 
     Write-Host "`n=== 3. Publish Payload Integrity & Cleanliness ===" -ForegroundColor Cyan
     $pub = Join-Path $RepoRoot "publish"
-    foreach ($req in @("OffWorkWidget.WinUI.exe", "App.xbf", "OffWorkWidget.WinUI.pri", "assets\planets\earth_clouds_2048.jpg")) {
+    foreach ($req in @("OffWorkWidget.WinUI.exe", "App.xbf", "OffWorkWidget.WinUI.pri", "assets\planets\earth_clouds_2048.jpg", "assets\planets\earth_atmos_2048.jpg", "assets\planets\earth_atmos_4096.jpg")) {
         if (-not (Test-Path (Join-Path $pub $req))) { throw "Missing required publish artifact: $req" }
     }
     $extraMui = Get-ChildItem $pub -Recurse -Filter "*.mui" | Where-Object { $_.Directory.Name -notin @("zh-CN", "zh-TW", "en-US") }
     if ($extraMui.Count -gt 0) { throw "Found $($extraMui.Count) unexpected non-zh/en MUI files in publish\" }
-    $staleMedia = Get-ChildItem (Join-Path $pub "assets") -Recurse -Include "*.webm","*.frames.gz","earth_clouds_2048.png","earth_clouds_1024.png","earth_atmos_2048.jpg"
+    $staleMedia = Get-ChildItem (Join-Path $pub "assets") -Recurse -Include "*.webm","*.frames.gz","earth_clouds_2048.png","earth_clouds_1024.png"
     if ($staleMedia.Count -gt 0) { throw "Found stale media assets in publish\assets: $($staleMedia.Name -join ', ')" }
     $pubStats = Get-ChildItem $pub -Recurse -File | Measure-Object Length -Sum
     Write-Host ("PASS: publish\ clean ({0:N2} MB across {1} files, 0 extra MUI)" -f ($pubStats.Sum/1MB), $pubStats.Count) -ForegroundColor Green

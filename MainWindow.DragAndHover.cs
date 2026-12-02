@@ -25,6 +25,9 @@ namespace OffWorkWidget.WinUI;
 
 public sealed partial class MainWindow
 {
+        // Respect left-handed primary button swap (SM_SWAPBUTTON) instead of hardcoded physical VK_LBUTTON.
+        internal static bool IsPrimaryMouseButtonDown()
+            => (GetAsyncKeyState(GetSystemMetrics(23 /* SM_SWAPBUTTON */) != 0 ? 0x02 : VK_LBUTTON) & 0x8000) != 0;
     Win32Point previousTapCursor;
     PointInt32 doubleTapStartWindow;
     long previousTapAt = -10000;
@@ -98,11 +101,14 @@ public sealed partial class MainWindow
             App.EnsureInteractiveProcessPriority();
         }
         StartDragReleaseMonitor();
+        UpdateActivityRegistration();
         // Only wake the render loop on pointer-down (zero capture cost on pure clicks);
         // wide-atlas capture starts in BeginWindowMove() once the cursor actually moves past the drag threshold.
         desktopSource.DragPending = true;
         desktopSource.WakeRendering();
-        if (koi3DPausedGlass && !pausedDragRendering)
+        // Attach fallback VSync drag driver whenever desktopSource is NOT actively rendering
+        // (covers 100% opaque Koi3D, sleep/paused glass, or pre-Loaded startup drag).
+        if (!desktopSource.IsRendering && !pausedDragRendering)
         {
             pausedDragRendering = true;
             CompositionTarget.Rendering += OnPausedDragRendering;
@@ -173,7 +179,7 @@ public sealed partial class MainWindow
     {
         if (!isDragging || disposed || dragReleasePending) return true;
         // Pointer events can be lost while the HWND moves under the cursor.
-        if (dragUsesMouse && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) == 0)
+        if (dragUsesMouse && !IsPrimaryMouseButtonDown())
         {
             dragReleasePending = true;
             GlassProfile.Event("drag-auto-release");
@@ -295,7 +301,18 @@ public sealed partial class MainWindow
         {
             dragLastMonitor = mon;
             dragLastMonitorBounds = bounds;
-            dragDpi = Math.Max(96u, GetDpiForWindow(hwnd));
+            uint newDpi = Math.Max(96u, GetDpiForWindow(hwnd));
+            if (newDpi != dragDpi)
+            {
+                dragDpi = newDpi;
+                dragWindowSize = native.Size;
+                if (desktopSource.TryGetHostRenderBounds(out int curRx, out int curRy, out _, out _))
+                {
+                    var curPos = native.Position;
+                    dragChildInsetX = curRx - curPos.X;
+                    dragChildInsetY = curRy - curPos.Y;
+                }
+            }
             dragSnappedEdgeX = 0; dragSnappedEdgeY = 0;
             left = bounds.Left; top = bounds.Top; right = bounds.Right; bottom = bounds.Bottom;
         }
@@ -476,9 +493,9 @@ public sealed partial class MainWindow
             return;
         }
         // During ultra-fast drags, WinUI 3 can drop XAML pointer capture transiently while
-        // the left mouse button is still physically held down. Keep dragging seamlessly via
+        // the primary mouse button is still physically held down. Keep dragging seamlessly via
         // GetCursorPos in UpdateDragFrame() and let CheckDragRelease() end on actual button-up.
-        if (isDragging && dragUsesMouse && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0)
+        if (isDragging && dragUsesMouse && IsPrimaryMouseButtonDown())
         {
             try { card.CapturePointer(e.Pointer); } catch { }
             return;
@@ -529,8 +546,8 @@ public sealed partial class MainWindow
 
             try { desktopSource.EndWindowMove(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
             try { card.ReleasePointerCaptures(); } catch (Exception ex) { Debug.WriteLine(ex.Message); }
-            SetPetAnimationsDragPaused(windowSleepPaused || minimalIdleActive);
-            PauseAmbientStoriesForDrag(windowSleepPaused || minimalIdleActive);
+            SetPetAnimationsDragPaused(settingsWindowDragging || windowSleepPaused || minimalIdleActive);
+            PauseAmbientStoriesForDrag(settingsWindowDragging || windowSleepPaused || minimalIdleActive);
             dragSnappedEdgeX = 0; dragSnappedEdgeY = 0;
             StopPausedDragRendering();
             dragReleaseTimer?.Stop();
@@ -539,6 +556,7 @@ public sealed partial class MainWindow
             dragReleasePending = false;
             dragStartedOnPet = false;
             endingDrag = false;
+            UpdateActivityRegistration();
             if (actuallyMoved)
             {
                 lastRequestedThemeSwitchAt = -10000;
@@ -607,7 +625,12 @@ public sealed partial class MainWindow
 
     void ShowContextMenu(Point point, bool mouse)
     {
-        if (disposed || widgetMenuOpen) return;
+        if (disposed) return;
+        if (widgetMenuOpen)
+        {
+            try { widgetMenu?.Hide(); } catch { }
+            widgetMenuOpen = false;
+        }
         if (isDragging) EndDrag(null, sampleFinalPosition: true);
         int screenX, screenY;
         if (mouse)
@@ -667,6 +690,7 @@ public sealed partial class MainWindow
         // Keep XAML opaque at the window level; only mouse input passes through.
         if (clickThrough || startupMaskActive) SetLayeredWindowAttributes(hwnd, 0, startupMaskActive ? (byte)0 : (byte)255, 2 /* LWA_ALPHA */);
         SetWindowPos(hwnd, IntPtr.Zero, 0, 0, 0, 0, 0x0037 /* FRAMECHANGED | NOACTIVATE | NOZORDER | NOMOVE | NOSIZE */);
+        if (!startupMaskActive) desktopSource?.ReapplyCaptureAffinity(forceCycle: true);
     }
 
     int HoverDragDelaySeconds => Math.Clamp(settings.HoverDragSeconds, 1, 3);

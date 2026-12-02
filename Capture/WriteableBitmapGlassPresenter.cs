@@ -24,6 +24,8 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
     public bool IsHardwareSwapChain => false;
     public bool HasPublishedSurface => !disposed && sourceBrush.ImageSource != null;
     public bool CanStageOffUiThread => false;
+    public bool IgnoresAlpha => false;
+    public bool LastCommitPresentedStaged { get; private set; }
 
     public void Attach(FrameworkElement host)
     {
@@ -57,7 +59,12 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
         bool presentStagedFrame, bool visualDrag, byte[]? fallbackPixels = null,
         int fallbackSourceWidth = 0, int fallbackSourceHeight = 0, int expectedPassId = 0)
     {
-        if (disposed || fallbackPixels == null || fallbackSourceWidth <= 0 || fallbackSourceHeight <= 0)
+        LastCommitPresentedStaged = false;
+        if (disposed || fallbackPixels == null || fallbackSourceWidth <= 0 || fallbackSourceHeight <= 0 ||
+            viewWidth <= 0 || viewHeight <= 0)
+            return false;
+        long requiredSourceBytes = (long)fallbackSourceWidth * fallbackSourceHeight * 4;
+        if (requiredSourceBytes <= 0 || requiredSourceBytes > int.MaxValue || fallbackPixels.Length < requiredSourceBytes)
             return false;
 
         if (visualDrag)
@@ -77,13 +84,13 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
                 if (atlasBitmap.PixelWidth == fallbackSourceWidth && atlasBitmap.PixelHeight == fallbackSourceHeight)
                 {
                     atlasStream.Position = 0;
-                    atlasStream.Write(fallbackPixels, 0, fallbackPixels.Length);
+                    atlasStream.Write(fallbackPixels, 0, (int)requiredSourceBytes);
                 }
                 else
                 {
-                    int srcStride = fallbackSourceWidth * 4;
-                    int dstStride = atlasBitmap.PixelWidth * 4;
-                    int totalBytes = dstStride * fallbackSourceHeight;
+                    int srcStride = checked(fallbackSourceWidth * 4);
+                    int dstStride = checked(atlasBitmap.PixelWidth * 4);
+                    int totalBytes = checked(dstStride * fallbackSourceHeight);
                     if (atlasRowPackBuffer == null || atlasRowPackBuffer.Length < totalBytes)
                         atlasRowPackBuffer = new byte[totalBytes];
                     for (int row = 0; row < fallbackSourceHeight; row++)
@@ -92,6 +99,7 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
                     atlasStream.Write(atlasRowPackBuffer, 0, totalBytes);
                 }
                 atlasBitmap.Invalidate();
+                LastCommitPresentedStaged = true;
             }
             sourceBrush.Stretch = Stretch.None;
             sourceBrush.AlignmentX = AlignmentX.Left;
@@ -104,29 +112,40 @@ internal sealed class WriteableBitmapGlassPresenter : IGlassPresenter
         }
         else
         {
-            if (bitmap == null || bitmap.PixelWidth != viewWidth || bitmap.PixelHeight != viewHeight)
+            if (offsetX < 0 || offsetY < 0 ||
+                (long)offsetX + viewWidth > fallbackSourceWidth ||
+                (long)offsetY + viewHeight > fallbackSourceHeight)
+                return false;
+
+            bool resized = bitmap == null || bitmap.PixelWidth != viewWidth || bitmap.PixelHeight != viewHeight;
+            if (resized)
             {
                 bitmapStream?.Dispose();
                 bitmap = new WriteableBitmap(viewWidth, viewHeight);
                 bitmapStream = bitmap.PixelBuffer.AsStream();
+                presentStagedFrame = true;
             }
-            bitmapStream ??= bitmap.PixelBuffer.AsStream();
-            int sourceStride = fallbackSourceWidth * 4;
-            int sourceOffset = (offsetY * fallbackSourceWidth + offsetX) * 4;
-            bitmapStream.Position = 0;
-            if (viewWidth == fallbackSourceWidth)
-                bitmapStream.Write(fallbackPixels, sourceOffset, sourceStride * viewHeight);
-            else
+            if (presentStagedFrame)
             {
-                int rowBytes = viewWidth * 4;
-                int totalBytes = rowBytes * viewHeight;
-                if (stationaryUploadBuffer == null || stationaryUploadBuffer.Length != totalBytes)
-                    stationaryUploadBuffer = new byte[totalBytes];
-                for (int row = 0; row < viewHeight; row++)
-                    Buffer.BlockCopy(fallbackPixels, sourceOffset + row * sourceStride, stationaryUploadBuffer, row * rowBytes, rowBytes);
-                bitmapStream.Write(stationaryUploadBuffer, 0, totalBytes);
+                bitmapStream ??= bitmap!.PixelBuffer.AsStream();
+                int sourceStride = checked(fallbackSourceWidth * 4);
+                int sourceOffset = checked((offsetY * fallbackSourceWidth + offsetX) * 4);
+                bitmapStream.Position = 0;
+                if (viewWidth == fallbackSourceWidth)
+                    bitmapStream.Write(fallbackPixels, sourceOffset, checked(sourceStride * viewHeight));
+                else
+                {
+                    int rowBytes = checked(viewWidth * 4);
+                    int totalBytes = checked(rowBytes * viewHeight);
+                    if (stationaryUploadBuffer == null || stationaryUploadBuffer.Length < totalBytes)
+                        stationaryUploadBuffer = new byte[totalBytes];
+                    for (int row = 0; row < viewHeight; row++)
+                        Buffer.BlockCopy(fallbackPixels, sourceOffset + row * sourceStride, stationaryUploadBuffer, row * rowBytes, rowBytes);
+                    bitmapStream.Write(stationaryUploadBuffer, 0, totalBytes);
+                }
+                bitmap!.Invalidate();
+                LastCommitPresentedStaged = true;
             }
-            bitmap.Invalidate();
             sourceBrush.Transform = null;
             sourceBrush.Stretch = Stretch.Fill;
             if (sourceBrush.ImageSource != bitmap) sourceBrush.ImageSource = bitmap;

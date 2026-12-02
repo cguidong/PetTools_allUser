@@ -13,10 +13,11 @@ internal static class ScreenCaptureExperiment
     internal static readonly bool IsWin10 = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) && !OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
     internal static readonly bool ForceTest = Environment.GetEnvironmentVariable("OFFWORKWIDGET_SCREEN_CAPTURE_TEST") == "1";
     internal static volatile bool Win10RemoteVisible;
+    internal static volatile bool Win10BlackBoxDetected;
     // Desktop duplication requires excluding our HWND to avoid sampling ourselves.
     // Store users must be able to screenshot the widget on both Windows 10 and 11.
     internal static bool PreferScreenCapture => IsWin10 && !StoreEnvironment.IsPackaged;
-    internal static bool Enabled => (ForceTest || PreferScreenCapture) && !Win10RemoteVisible;
+    internal static bool Enabled => (ForceTest || PreferScreenCapture) && !Win10RemoteVisible && !Win10BlackBoxDetected;
     internal static readonly object RemoteGate = new();
     internal static volatile bool RemoteEnabled;
     internal static bool AffinityReady;
@@ -34,6 +35,38 @@ internal static class ScreenCaptureExperiment
 
     internal static bool IsLiveActive => DxgiDesktopCapture.IsLiveActive || Environment.TickCount64 < Volatile.Read(ref liveUntilTick);
     internal static void Release() { DxgiDesktopCapture.Release(); lock (dibGate) ReleaseDibLocked(); }
+    internal static void InvalidateCache()
+    {
+        DxgiDesktopCapture.InvalidateCropCache();
+        lock (dibGate) { lastHashX = int.MinValue; lastHashY = int.MinValue; }
+    }
+
+    internal static double ProbeOuterRingNonBlackRatio(int cardX, int cardY, int cardW, int cardH)
+    {
+        try
+        {
+            const int pad = 8;
+            int vLeft = GetSystemMetrics(SmXVirtualScreen);
+            int vTop = GetSystemMetrics(SmYVirtualScreen);
+            int vRight = vLeft + GetSystemMetrics(SmCxVirtualScreen);
+            int vBottom = vTop + GetSystemMetrics(SmCyVirtualScreen);
+            int probeLeft = Math.Max(vLeft, cardX - pad);
+            int probeTop = Math.Max(vTop, cardY - pad);
+            int probeRight = Math.Min(vRight, cardX + cardW + pad);
+            int probeBottom = Math.Min(vBottom, cardY + cardH + pad);
+            int probeW = probeRight - probeLeft;
+            int probeH = probeBottom - probeTop;
+            if (probeW <= cardW && probeH <= cardH) return -1;
+            if (probeW <= 0 || probeH <= 0 || (long)probeW * probeH > 8_000_000) return -1;
+            var buf = Capture(probeLeft, probeTop, probeW, probeH, out _);
+            return BlackBoxCutoutDetector.MeasureOuterRingNonBlackRatio(
+                buf, probeW, probeH, cardX - probeLeft, cardY - probeTop, cardW, cardH);
+        }
+        catch
+        {
+            return -1;
+        }
+    }
 
     internal static byte[] Capture(int x, int y, int width, int height, byte[]? buffer = null)
         => Capture(x, y, width, height, out _, buffer);
@@ -42,7 +75,7 @@ internal static class ScreenCaptureExperiment
     {
         if (width <= 0 || height <= 0) throw new ArgumentOutOfRangeException(nameof(width), "Capture dimensions must be positive.");
         int size = checked(checked(width * height) * 4);
-        if (buffer == null || buffer.Length != size) buffer = new byte[size];
+        if (buffer == null || buffer.Length < size) buffer = new byte[size];
 
         // Windows 10 GPU fast path: DXGI Desktop Duplication (~1ms GPU crop, zero DWM/GDI stall).
         // Seamlessly falls back to cached-DIB GDI below on UAC, lock screen, or multi-monitor boundary spanning.
@@ -83,40 +116,50 @@ internal static class ScreenCaptureExperiment
                 EnsureDib(screen, width, height);
                 if (!fullCover)
                 {
-                    // Clear only when partially straddling outside the virtual desktop
-                    new Span<byte>((void*)cachedBits, size).Clear();
+                    // Clear only the active rows when partially straddling outside the virtual desktop
+                    int rowBytes = checked(cachedWidth * 4);
+                    new Span<byte>((void*)cachedBits, checked(rowBytes * height)).Clear();
                 }
 
                 if (!BitBlt(cachedMemoryDc, checked((int)(left - x)), checked((int)(top - y)),
                     checked((int)(right - left)), checked((int)(bottom - top)),
                     screen, checked((int)left), checked((int)top), Srccopy))
                 {
+                    int err = Marshal.GetLastWin32Error();
                     ReleaseDibLocked();
-                    throw new Win32Exception(Marshal.GetLastWin32Error());
+                    throw new Win32Exception(err != 0 ? err : 5 /* ERROR_ACCESS_DENIED */);
                 }
 
-                // Single-pass 64-bit copy + alpha=255 (2 pixels per iteration, ~10x faster than Marshal.Copy + byte loop)
+                // Single-pass 64-bit copy + alpha=255 (supports high-water-mark cachedWidth >= width without GDI DIB thrash)
                 fixed (byte* dstBytes = buffer)
                 {
-                    ulong* src = (ulong*)cachedBits;
-                    ulong* dst = (ulong*)dstBytes;
-                    int pairs = size >> 3;
                     const ulong alphaMask = 0xFF000000FF000000UL;
-                    for (int i = 0; i < pairs; i++)
-                        dst[i] = src[i] | alphaMask;
-                    if ((size & 7) != 0)
+                    int dstStride = checked(width * 4);
+                    int srcStride = checked(cachedWidth * 4);
+                    int pairsPerRow = width >> 1;
+                    bool hasOdd = (width & 1) != 0;
+                    for (int row = 0; row < height; row++)
                     {
-                        uint* srcTail = (uint*)(src + pairs);
-                        uint* dstTail = (uint*)(dst + pairs);
-                        *dstTail = *srcTail | 0xFF000000U;
+                        ulong* src64 = (ulong*)((byte*)cachedBits + (long)row * srcStride);
+                        ulong* dst64 = (ulong*)(dstBytes + (long)row * dstStride);
+                        for (int i = 0; i < pairsPerRow; i++)
+                            dst64[i] = src64[i] | alphaMask;
+                        if (hasOdd)
+                        {
+                            uint* srcTail = (uint*)(src64 + pairsPerRow);
+                            uint* dstTail = (uint*)(dst64 + pairsPerRow);
+                            *dstTail = *srcTail | 0xFF000000U;
+                        }
                     }
 
                     // Ultra-fast 32-point stride hash to detect video playback or app switching behind the widget
+                    ulong* dstAll = (ulong*)dstBytes;
+                    int pairs = size >> 3;
                     ulong hash = 14695981039346656037UL;
                     int step = Math.Max(1, pairs / 32);
                     for (int i = 0; i < pairs; i += step)
                     {
-                        hash ^= dst[i];
+                        hash ^= dstAll[i];
                         hash *= 1099511628211UL;
                     }
                     bool sameRegion = x == lastHashX && y == lastHashY && width == lastHashW && height == lastHashH;
@@ -141,10 +184,12 @@ internal static class ScreenCaptureExperiment
     private static void EnsureDib(IntPtr screen, int width, int height)
     {
         if (cachedMemoryDc != IntPtr.Zero && cachedBitmap != IntPtr.Zero && cachedBits != IntPtr.Zero &&
-            cachedWidth == width && cachedHeight == height)
+            cachedWidth >= width && cachedHeight >= height)
             return;
 
         ReleaseDibLocked();
+        int allocW = Math.Max(cachedWidth, (width + 127) & ~127);
+        int allocH = Math.Max(cachedHeight, (height + 127) & ~127);
         IntPtr memory = CreateCompatibleDC(screen);
         if (memory == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
         var info = new BitmapInfo
@@ -152,8 +197,8 @@ internal static class ScreenCaptureExperiment
             Header = new BitmapInfoHeader
             {
                 Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
-                Width = width,
-                Height = -height,
+                Width = allocW,
+                Height = -allocH,
                 Planes = 1,
                 BitCount = 32
             }
@@ -175,8 +220,8 @@ internal static class ScreenCaptureExperiment
         cachedBitmap = bitmap;
         cachedPrevious = previous;
         cachedBits = bits;
-        cachedWidth = width;
-        cachedHeight = height;
+        cachedWidth = allocW;
+        cachedHeight = allocH;
     }
 
     private static void ReleaseDibLocked()

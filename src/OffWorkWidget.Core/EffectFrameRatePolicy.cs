@@ -105,6 +105,65 @@ public static class EffectFrameRatePolicy
     }
 
     public static double FrameIntervalSeconds(int fps) => 1.0 / Math.Clamp(fps, 1, 240);
+
+    /// <summary>
+    /// Normalizes monitor refresh rate reported by DWM / Win32 EnumDisplaySettings / GetDeviceCaps.
+    /// Rejects the Win32 DEVMODE sentinel value 1 (which means "hardware default" on RDP/VM/Basic Display,
+    /// NOT a literal 1Hz display) while still supporting genuine low-refresh panels (>= 2Hz) and
+    /// fractional high-refresh panels (e.g. 59.94 / 99.9 / 143.98 / 239.76Hz) up to 360Hz.
+    /// </summary>
+    public static double NormalizeDisplayRefreshHz(int reportedWin32Hz, double dwmComposeHz = 0)
+    {
+        if (double.IsFinite(dwmComposeHz) && dwmComposeHz >= 2.0 && dwmComposeHz <= 500.0)
+            return Math.Clamp(dwmComposeHz, 2.0, 360.0);
+        if (reportedWin32Hz >= 2 && reportedWin32Hz <= 500)
+            return Math.Clamp(reportedWin32Hz, 2.0, 360.0);
+        return 60.0;
+    }
+
+    /// <summary>
+    /// Computes an exact integer VSync divisor interval for any display from 1Hz to 360Hz so effects
+    /// never exhibit 3:2 / 5:4 beat-frequency pulldown judder (e.g. 60fps on 144Hz/165Hz/200Hz or
+    /// 45fps on 60Hz). When a lightweight 2D effect cap is within 20% of native Hz (e.g. 120 on 144Hz),
+    /// locks 1:1 to native VSync; otherwise picks the smallest integer divisor >= 1 respecting the cap.
+    /// </summary>
+    public static double ComputeVSyncLockedIntervalSeconds(double exactDisplayHz, int targetCapFps, bool isHeavySoftware3D)
+    {
+        double safeHz = double.IsFinite(exactDisplayHz) && exactDisplayHz >= 1.0
+            ? Math.Clamp(exactDisplayHz, 1.0, 360.0)
+            : 60.0;
+        double safeCap = Math.Clamp(targetCapFps, 1, 360);
+        if (safeHz <= safeCap) return 1.0 / safeHz;
+        if (!isHeavySoftware3D && safeHz <= safeCap * 1.22)
+            return 1.0 / safeHz;
+        int divisor = Math.Max(1, (int)Math.Ceiling(safeHz / safeCap - 1e-6));
+        return divisor / safeHz;
+    }
+
+    /// <summary>
+    /// Computes an early-VSync arrival tolerance proportional to the target interval so
+    /// 1-15Hz monitors never drop frames in half due to 2ms DWM jitter and 144-240Hz monitors
+    /// never skip VSync slots.
+    /// </summary>
+    public static double ComputePacingToleranceSeconds(double intervalSeconds)
+    {
+        if (!double.IsFinite(intervalSeconds) || intervalSeconds <= 0) return 0.0015;
+        return Math.Clamp(intervalSeconds * 0.22, 0.0008, 0.004);
+    }
+
+    /// <summary>
+    /// Clamps simulation delta time safely across 1Hz-360Hz displays: keeps 60-240Hz crisp (<=0.05s)
+    /// while preventing extreme 20x slow-motion on 1-15Hz low-refresh virtual/e-ink displays
+    /// and blocking NaN/Infinity physics explosions.
+    /// </summary>
+    public static double ComputeSafeDeltaTime(double rawDtSeconds, double exactDisplayHz, double normalMaxDt = 0.05)
+    {
+        if (!double.IsFinite(rawDtSeconds) || rawDtSeconds <= 0) return 1.0 / 60.0;
+        double maxDt = (double.IsFinite(exactDisplayHz) && exactDisplayHz >= 1.0 && exactDisplayHz < 20.0)
+            ? Math.Clamp(1.2 / exactDisplayHz, normalMaxDt, 0.25)
+            : normalMaxDt;
+        return Math.Min(rawDtSeconds, maxDt);
+    }
 }
 
 /// <summary>

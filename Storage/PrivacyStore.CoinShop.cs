@@ -15,6 +15,7 @@ namespace OffWorkWidget
         public int CoinCount => ReadMetaInt("coins_total");
         public int CoinBalance => Math.Clamp(ReadMetaInt("coins_balance"), 0, CoinBalanceLimit);
         internal const int CoinBalanceLimit = 9999;
+        internal const int FirstInstallStarterCoins = 500;
         // Maximum legitimate retired-effect refund (effects #4=200, #6=500, #18=300).
         internal const int MaxRetiredEffectRefund = 1000;
 

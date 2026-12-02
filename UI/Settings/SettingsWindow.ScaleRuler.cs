@@ -53,7 +53,7 @@ namespace OffWorkWidget.WinUI
             {
                 editingScaleReadout = false;
                 string raw = (scaleReadout.Text ?? "").Trim().Replace("×", "").Replace("x", "").Replace("X", "").Trim();
-                if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed))
+                if (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out double parsed) && double.IsFinite(parsed))
                 {
                     double clamped = Math.Clamp(parsed, .5, 1.5);
                     double snapped = Math.Round(clamped * 50.0) / 50.0;
@@ -169,7 +169,11 @@ namespace OffWorkWidget.WinUI
             if (Math.Max(ax, ay) >= 8) scaleGestureMoved = true;
             if (scaleGestureDirection == ScaleGestureDirection.Pending && scaleGestureMoved)
             {
-                if (ax >= 8 && ax > ay * 1.25) scaleGestureDirection = ScaleGestureDirection.Horizontal;
+                if (ax >= 8 && ax > ay * 1.25)
+                {
+                    scaleGestureDirection = ScaleGestureDirection.Horizontal;
+                    AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ScaleRuler, true, IntPtr.Zero);
+                }
                 else if (ay >= 8 && ay > ax * 1.25) scaleGestureDirection = ScaleGestureDirection.Vertical;
             }
             if (scaleGestureDirection == ScaleGestureDirection.Horizontal)
@@ -201,7 +205,9 @@ namespace OffWorkWidget.WinUI
             scalePointerId = null;
             pendingScaleX = null;
             scalePositionQueued = false;
+            scaleGestureDirection = ScaleGestureDirection.Pending;
             CompositionTarget.Rendering -= ApplyPendingScalePosition;
+            AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ScaleRuler, false, IntPtr.Zero);
             FinishScaleDrag();
         }
 
@@ -248,6 +254,8 @@ namespace OffWorkWidget.WinUI
             if (!scaleGestureMoved) SetScaleFromPosition(e.GetCurrentPoint(scaleInput).Position.X);
             FinishScaleDrag();
             scalePointerId = null;
+            scaleGestureDirection = ScaleGestureDirection.Pending;
+            AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ScaleRuler, false, IntPtr.Zero);
             scaleInput.ReleasePointerCapture(e.Pointer);
             e.Handled = true;
         }

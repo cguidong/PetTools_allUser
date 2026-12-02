@@ -28,6 +28,7 @@ internal sealed class TrayMenuWindow : Window
     readonly AccessibilitySettings accessibility = new();
     readonly UISettings systemColors = new();
     readonly bool rounded = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
+    WinUIEx.Messaging.WindowMessageMonitor? frameMonitor;
     bool closed, shuttingDown;
     int focusIndex;
 
@@ -61,6 +62,13 @@ internal sealed class TrayMenuWindow : Window
         DwmSetWindowAttribute(hwnd, 33, ref corner, 4);
         int noBorder = -2;
         DwmSetWindowAttribute(hwnd, 34, ref noBorder, 4);
+        var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+        try { DwmExtendFrameIntoClientArea(hwnd, ref margins); } catch { }
+        frameMonitor = new WinUIEx.Messaging.WindowMessageMonitor(hwnd);
+        frameMonitor.WindowMessageReceived += (_, e) =>
+        {
+            if (e.Message.MessageId == 0x0014 /* WM_ERASEBKGND */) { e.Result = (IntPtr)1; e.Handled = true; }
+        };
 
         var panel = new StackPanel { Spacing = 0, Margin = new Thickness(4) };
         surface = new Border
@@ -90,7 +98,7 @@ internal sealed class TrayMenuWindow : Window
             args.Cancel = true;
             Hide();
         };
-        Closed += (_, __) => { closed = true; IsOpen = false; };
+        Closed += (_, __) => { closed = true; IsOpen = false; frameMonitor?.Dispose(); frameMonitor = null; };
     }
 
     Button AddItem(StackPanel panel, uint command, string label, string glyph)
@@ -274,5 +282,7 @@ internal sealed class TrayMenuWindow : Window
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(Point point, uint flags);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    [StructLayout(LayoutKind.Sequential)] struct DwmMargins { internal int Left, Right, Top, Bottom; }
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr window, int attribute, ref int value, int size);
+    [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr window, ref DwmMargins margins);
 }

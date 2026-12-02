@@ -558,8 +558,15 @@ namespace OffWorkWidget.WinUI
             AnimateWishDetails(null, null!);
         }
 
+        readonly RectangleGeometry wishDetailsClip = new();
+
         void AnimateWishDetails(object? sender, object args)
         {
+            if (windowClosed)
+            {
+                CompositionTarget.Rendering -= AnimateWishDetails; wishDetailsClock.Stop(); animatingWishDetails = false;
+                return;
+            }
             bool enabled = animationSettings.AnimationsEnabled;
             double position = enabled ? Math.Clamp(wishDetailsClock.Elapsed.TotalMilliseconds / 260, 0, 1) : 1;
             double eased = position * position * (3 - 2 * position);
@@ -570,7 +577,8 @@ namespace OffWorkWidget.WinUI
             double height = Math.Max(0, wishDetails.DesiredSize.Height) * progress;
             wishDetailsHost.Height = height;
             wishDetailsHost.Opacity = progress;
-            wishDetailsHost.Clip = new RectangleGeometry { Rect = new Windows.Foundation.Rect(0, 0, width, height) };
+            wishDetailsClip.Rect = new Windows.Foundation.Rect(0, 0, width, height);
+            if (!ReferenceEquals(wishDetailsHost.Clip, wishDetailsClip)) wishDetailsHost.Clip = wishDetailsClip;
             if (position >= 1)
             {
                 wishDetailsHost.Height = double.NaN; wishDetailsHost.Clip = null;

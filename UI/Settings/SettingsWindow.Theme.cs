@@ -23,7 +23,7 @@ namespace OffWorkWidget.WinUI
         void CloseSettings(bool forceDestroy = false)
         {
             if (windowClosed) return;
-            if (forceDestroy || allowRealClose || formHasUnsavedChanges || salaryAuthorized || privacyPromptOpen || savingSettings)
+            if (forceDestroy || allowRealClose || formHasUnsavedChanges || salaryAuthorized || privacyPromptOpen || savingSettings || backupBusy)
             {
                 allowRealClose = true;
                 // Hide the composed frame before Closed disconnects its backdrop and rounded clip.
@@ -39,11 +39,10 @@ namespace OffWorkWidget.WinUI
             if (windowClosed) return;
             formDirtyReady = false;
             try { positionPreview?.Close(); } catch { }
+            try { amountDurationFlyout?.Hide(); } catch { }
             scrollRailTimer?.Stop();
             pendingAppearanceMode = null;
-            themeFadeStoryboard?.Stop(); themeFadeStoryboard = null;
-            themeFadeActive = false; themeFadeImage.Source = null;
-            themeFadeLayer.Opacity = 0; themeFadeLayer.Visibility = Visibility.Collapsed;
+            FinishThemeFade();
             CancelScaleGesture(); scaleInput?.ReleasePointerCaptures();
             recordingStealthHotkey = false;
             raisedForActivation = false;
@@ -149,12 +148,34 @@ namespace OffWorkWidget.WinUI
         {
             if (args.Message.MessageId == 0x0010 /* WM_CLOSE */ && args.Message.Hwnd == hwnd)
             {
-                if (!allowRealClose && !windowClosed && !formHasUnsavedChanges && !salaryAuthorized && !privacyPromptOpen && !savingSettings)
+                if (!allowRealClose && !windowClosed && !formHasUnsavedChanges && !salaryAuthorized && !privacyPromptOpen && !savingSettings && !backupBusy)
                 {
                     args.Result = IntPtr.Zero;
                     args.Handled = true;
                     DispatcherQueue.TryEnqueue(HideForReuse);
                 }
+                return;
+            }
+            if ((args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ || args.Message.MessageId == 0x031E /* WM_DWMCOMPOSITIONCHANGED */) &&
+                args.Message.Hwnd == hwnd)
+            {
+                DispatcherQueue.TryEnqueue(() =>
+                {
+                    if (windowClosed) return;
+                    try
+                    {
+                        int round = 1, noBorder = -2, ncDisabled = 1;
+                        DwmSetWindowAttribute(hwnd, 2, ref ncDisabled, 4);
+                        DwmSetWindowAttribute(hwnd, 33, ref round, 4);
+                        DwmSetWindowAttribute(hwnd, 34, ref noBorder, 4);
+                        var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+                        DwmExtendFrameIntoClientArea(hwnd, ref margins);
+                    }
+                    catch { }
+                    SyncSettingsBackdrop(recreateIfLost: true);
+                    ApplyThemeBrushes();
+                    UpdateWindowContour();
+                });
                 return;
             }
             // Keep the pixels outside the rounded clip fully transparent instead
@@ -234,7 +255,7 @@ namespace OffWorkWidget.WinUI
                 ApplyThemeBrushes();
                 return;
             }
-            if (!animationSettings.AnimationsEnabled || autoThemeCaptureActive || manualThemeCaptureActive)
+            if (!animationSettings.AnimationsEnabled || autoThemeCaptureActive || manualThemeCaptureActive || !IsWindowVisible(hwnd))
             {
                 ApplyThemeBrushes();
                 return;
@@ -278,19 +299,50 @@ namespace OffWorkWidget.WinUI
             }
         }
 
+        void SyncSettingsBackdrop(bool recreateIfLost = false)
+        {
+            if (windowClosed) return;
+            bool allowHardware = ActiveAcrylicBackdrop.CanUseHardwareAcrylic();
+            frostedBackground.RequestedTheme = root.ActualTheme;
+            if (!allowHardware)
+            {
+                if (settingsAcrylic != null || frostedBackground.SystemBackdrop != null)
+                {
+                    settingsAcrylic = null;
+                    try { frostedBackground.SystemBackdrop = null; } catch { }
+                }
+                return;
+            }
+            if (recreateIfLost && frostedBackground.SystemBackdrop == null)
+            {
+                settingsAcrylic = null;
+            }
+            if (settingsAcrylic == null)
+            {
+                try
+                {
+                    var acrylic = ActiveAcrylicBackdrop.CreateSafeAcrylic();
+                    settingsAcrylic = acrylic;
+                    frostedBackground.SystemBackdrop = acrylic;
+                }
+                catch
+                {
+                    settingsAcrylic = null;
+                    try { frostedBackground.SystemBackdrop = null; } catch { }
+                }
+            }
+        }
+
         void ApplyTheme()
         {
             var requested = automatic ? ElementTheme.Default : night ? ElementTheme.Dark : ElementTheme.Light;
             ignoreThemeEventUntil = Environment.TickCount64 + ThemeEventGuardMs;
             root.RequestedTheme = requested;
             windowSurface.RequestedTheme = requested;
-            if (frostedBackground.SystemBackdrop == null && Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController.IsSupported())
-            {
-                try { frostedBackground.SystemBackdrop = new DesktopAcrylicBackdrop(); }
-                catch { }
-            }
+            SyncSettingsBackdrop();
             // Keep the backdrop target alive while pointer input is being dispatched.
-            // Manual themes cover it with their opaque page brush.
+            // When hardware acrylic is disconnected (WARP/no-GPU/RDP/Win10 fallback),
+            // ApplyThemeBrushes paints an opaque surface so no black transparent box appears.
             ApplyThemeBrushes();
         }
 
@@ -298,9 +350,12 @@ namespace OffWorkWidget.WinUI
         {
             try
             {
-                if (!root.IsLoaded || root.ActualWidth <= 0 || root.ActualHeight <= 0) return null;
+                if (!IsWindowVisible(hwnd) || !root.IsLoaded || root.ActualWidth <= 0 || root.ActualHeight <= 0) return null;
                 var bitmap = new RenderTargetBitmap();
-                await bitmap.RenderAsync(root);
+                Task renderTask = bitmap.RenderAsync(root).AsTask();
+                Task completed = await Task.WhenAny(renderTask, Task.Delay(400));
+                if (completed != renderTask) return null;
+                await renderTask;
                 return bitmap.PixelWidth > 0 && bitmap.PixelHeight > 0 ? bitmap : null;
             }
             catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
@@ -350,6 +405,7 @@ namespace OffWorkWidget.WinUI
 
         void FinishThemeFade()
         {
+            try { themeFadeStoryboard?.Stop(); } catch { }
             themeFadeStoryboard = null;
             themeFadeActive = false;
             themeFadeImage.Source = null;
@@ -361,14 +417,16 @@ namespace OffWorkWidget.WinUI
         void ApplyThemeBrushes()
         {
             bool dark = root.ActualTheme == ElementTheme.Dark;
+            frostedBackground.RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light;
             UiTypography.Apply(root, dark);
             cornerMaterial.Color = dark ? Windows.UI.Color.FromArgb(233, 45, 45, 45) : Windows.UI.Color.FromArgb(226, 245, 245, 245);
-            // All appearance modes share the same glass surface; the mode only
-            // forces the light/dark palette, so manual day/night match automatic.
-            bool hasAcrylic = frostedBackground.SystemBackdrop != null;
+            // All appearance modes share the same glass surface; when hardware acrylic is
+            // absent or disconnected (no-GPU WARP / RDP / Win10 fallback / TDR), fall back
+            // to an opaque tint so the TransparentTintBackdrop host never renders black.
+            bool hasAcrylic = settingsAcrylic != null && frostedBackground.SystemBackdrop != null;
             pageBackgroundBrush.Color = hasAcrylic
                 ? (dark ? Windows.UI.Color.FromArgb(0, 40, 40, 44) : Windows.UI.Color.FromArgb(0, 255, 255, 255))
-                : (dark ? Windows.UI.Color.FromArgb(246, 32, 32, 36) : Windows.UI.Color.FromArgb(248, 244, 244, 248));
+                : (dark ? Windows.UI.Color.FromArgb(248, 30, 30, 34) : Windows.UI.Color.FromArgb(250, 246, 246, 249));
             root.Background = pageBackgroundBrush;
             footerActionBrush.Color = dark ? Windows.UI.Color.FromArgb(255, 58, 58, 60) : Windows.UI.Color.FromArgb(255, 229, 229, 234);
             footerSaveBgBrush.Color = dark ? Windows.UI.Color.FromArgb(255, 242, 242, 247) : Windows.UI.Color.FromArgb(255, 24, 24, 27);

@@ -174,6 +174,7 @@ public sealed partial class MainWindow
             {
                 Debug.WriteLine(ex.Message);
                 layoutTransitionActive = false; layoutTransitionClock.Stop(); CompositionTarget.Rendering -= AnimateLayoutTransition;
+                transitionCoordinator.Complete(WidgetHostTransitionKind.SalaryLayout);
                 if (!statsWishMode) salaryArea.Opacity = 1;
                 FinishLayoutHost(); Refresh();
             }

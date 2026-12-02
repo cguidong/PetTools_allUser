@@ -38,6 +38,46 @@ public static class GlassDragPrefetchPolicy
                (y + height <= atlasY + atlasHeight - guard || atlasY + atlasHeight >= screenBottom);
     }
 
+    /// <summary>
+    /// Computes continuous velocity-based prefetch lead (in physical pixels) along each axis
+    /// so ultra-fast flings and sharp direction reversals immediately shift the next drag atlas
+    /// ahead of the card without waiting for a 16px deadzone hysteresis flip.
+    /// </summary>
+    public static (int LeadX, int LeadY) ComputeVelocityLeadPx(
+        double vxPxPerSec, double vyPxPerSec, int fallbackDirX, int fallbackDirY, int atlasMarginPx)
+    {
+        int maxLead = Math.Max(0, (int)Math.Round(atlasMarginPx * 0.65));
+        if (maxLead == 0) return (0, 0);
+
+        int leadX = double.IsFinite(vxPxPerSec) && Math.Abs(vxPxPerSec) >= 120.0
+            ? Math.Clamp((int)Math.Round(vxPxPerSec * 0.08), -maxLead, maxLead)
+            : Math.Sign(fallbackDirX) * (atlasMarginPx / 2);
+
+        int leadY = double.IsFinite(vyPxPerSec) && Math.Abs(vyPxPerSec) >= 120.0
+            ? Math.Clamp((int)Math.Round(vyPxPerSec * 0.08), -maxLead, maxLead)
+            : Math.Sign(fallbackDirY) * (atlasMarginPx / 2);
+
+        return (leadX, leadY);
+    }
+
+    /// <summary>
+    /// Decides whether an existing screen-anchored drag atlas can keep its current origin instead
+    /// of recentering. Uses the same velocity-scaled edgeGuard as the reuse check so fast flings
+    /// never cancel their own early prefetch by reverting back to the old atlas bounds.
+    /// </summary>
+    public static bool CanKeepAnchoredDragAtlas(
+        int x, int y, int width, int height,
+        int atlasX, int atlasY, int atlasWidth, int atlasHeight,
+        int screenLeft, int screenTop, int screenRight, int screenBottom,
+        int edgeGuardPx)
+    {
+        if (width <= 0 || height <= 0 || atlasWidth < width || atlasHeight < height) return false;
+        if (x < atlasX || y < atlasY || x + width > atlasX + atlasWidth || y + height > atlasY + atlasHeight)
+            return false;
+        return IsComfortablyInside(x, y, width, height, atlasX, atlasY, atlasWidth, atlasHeight,
+            screenLeft, screenTop, screenRight, screenBottom, edgeGuardPx);
+    }
+
     // Exact analytical critically-damped spring integration (zero overshoot, frame-rate independent).
     public static (double Value, double Velocity) StepCriticallyDampedSpring(
         double value, double velocity, double target, double omega, double dt, double settleEpsilon = 0.01)

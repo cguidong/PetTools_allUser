@@ -252,72 +252,126 @@ public sealed partial class MainWindow
             hostSurface.RequestedTheme = latestTheme;
     }
 
+    double lastRenderedGlassTone = double.NaN, lastRenderedGlassTint = double.NaN;
+    double lastRenderedTextTone = double.NaN;
+    bool lastRenderedTextCelestial, lastRenderedTextRich3D;
+    double lastRenderedStatsTone = double.NaN, lastRenderedStatsLightness = double.NaN;
+    bool lastRenderedStatsShowCard, lastRenderedStatsCelestial, lastRenderedStatsRich3D;
+    byte lastRenderedEyeTone = 255;
+    int cachedCelestialEffectId = -1;
+    bool cachedCelestialEnabled;
+
+    internal void InvalidateCelestialHeadingCache() => cachedCelestialEffectId = -1;
+
     bool UsesCelestialLightHeading()
     {
         if (lightness >= 0.5 || koi3DRenderer != null) return false;
-        int activeEff = shopEffectPreview ?? privacy.SelectedEffect;
+        int activeEff = shopEffectPreview ?? ambientEffectKind;
         if (!EffectCatalog.UsesCelestialLightHeading(activeEff)) return false;
-        if (!shopEffectPreview.HasValue && !privacy.EffectUnlocked(activeEff)) return false;
-        return privacy.GetEffectParameters(activeEff).Opacity >= 40;
+        if (activeEff == cachedCelestialEffectId) return cachedCelestialEnabled;
+        bool ok = (shopEffectPreview.HasValue || privacy.EffectUnlocked(activeEff)) &&
+                  privacy.GetEffectParameters(activeEff).Opacity >= 40;
+        cachedCelestialEffectId = activeEff;
+        cachedCelestialEnabled = ok;
+        return ok;
     }
 
     void UpdateAnalysisRegions()
     {
-        if (!analysisRegionsDirty) return;
+        if (!analysisRegionsDirty || disposed || exiting) return;
         if (caption.ActualWidth <= 0 || countdown.ActualWidth <= 0) return;
-        var a = caption.TransformToVisual(surface).TransformPoint(new Point(0, 0));
-        var b = countdown.TransformToVisual(surface).TransformPoint(new Point(0, 0));
-        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
-        double left = Math.Min(a.X, b.X), top = Math.Min(a.Y, b.Y);
-        double right = Math.Max(a.X + caption.ActualWidth, b.X + countdown.ActualWidth);
-        double bottom = Math.Max(a.Y + caption.ActualHeight, b.Y + countdown.ActualHeight);
-        int textX = (int)Math.Floor(left * dpi), textY = (int)Math.Floor(top * dpi);
-        int textW = (int)Math.Ceiling((right - left) * dpi), textH = (int)Math.Ceiling((bottom - top) * dpi);
-        int statsX = 0, statsY = 0, statsW = 0, statsH = 0;
-        if (stats.ActualWidth > 0 && stats.ActualHeight > 0)
+        try
         {
-            var origin = stats.TransformToVisual(surface).TransformPoint(new Point(0, 0));
-            statsX = (int)Math.Round(origin.X * dpi); statsY = (int)Math.Round(origin.Y * dpi);
-            statsW = (int)Math.Round(stats.ActualWidth * dpi); statsH = (int)Math.Round(stats.ActualHeight * dpi);
+            var a = caption.TransformToVisual(surface).TransformPoint(new Point(0, 0));
+            var b = countdown.TransformToVisual(surface).TransformPoint(new Point(0, 0));
+            double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
+            double left = Math.Min(a.X, b.X), top = Math.Min(a.Y, b.Y);
+            double right = Math.Max(a.X + caption.ActualWidth, b.X + countdown.ActualWidth);
+            double bottom = Math.Max(a.Y + caption.ActualHeight, b.Y + countdown.ActualHeight);
+            int textX = (int)Math.Floor(left * dpi), textY = (int)Math.Floor(top * dpi);
+            int textW = (int)Math.Ceiling((right - left) * dpi), textH = (int)Math.Ceiling((bottom - top) * dpi);
+            int statsX = 0, statsY = 0, statsW = 0, statsH = 0;
+            if (stats.ActualWidth > 0 && stats.ActualHeight > 0)
+            {
+                var origin = stats.TransformToVisual(surface).TransformPoint(new Point(0, 0));
+                statsX = (int)Math.Round(origin.X * dpi); statsY = (int)Math.Round(origin.Y * dpi);
+                statsW = (int)Math.Round(stats.ActualWidth * dpi); statsH = (int)Math.Round(stats.ActualHeight * dpi);
+            }
+            desktopSource.SetAnalysisRegions(textX, textY, textW, textH, statsX, statsY, statsW, statsH);
+            analysisRegionsDirty = false;
         }
-        desktopSource.SetAnalysisRegions(textX, textY, textW, textH, statsX, statsY, statsW, statsH);
-        analysisRegionsDirty = false;
+        catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
     }
 
     void UpdateGlassTransition()
     {
         if (disposed || !glassAppearanceInitialized) return;
-        double progress = glassAppearanceClock.IsRunning && uiSettings.AnimationsEnabled ? Math.Clamp(glassAppearanceClock.Elapsed.TotalMilliseconds / 320, 0, 1) : 1;
-        double eased = progress * progress * (3 - 2 * progress);
-        glassTone = glassFromTone + (glassTargetTone - glassFromTone) * eased;
-        glassTint = glassFromTint + (glassTargetTint - glassFromTint) * eased;
-        if (progress >= 1) glassAppearanceClock.Stop();
-        const double darkGlassTint = 24;
-        double tintRGB = 255 + (darkGlassTint - 255) * glassTone;
-        if (Math.Abs(glass.Brush.TintR - tintRGB) > .5) glass.Brush.TintR = glass.Brush.TintG = glass.Brush.TintB = tintRGB;
-        if (Math.Abs(glass.Brush.TintA - glassTint) > .001) glass.Brush.TintA = glassTint;
-        var fallback = Windows.UI.Color.FromArgb(200, (byte)Math.Round(245 - 205 * glassTone), (byte)Math.Round(245 - 205 * glassTone), (byte)Math.Round(248 - 204 * glassTone));
-        if (glassFallback.Color != fallback) glassFallback.Color = fallback;
-        glass.UpdateInteraction(uiSettings.AnimationsEnabled);
-        if (Math.Abs(statsGlass.GlareAngle - glass.Brush.GlareAngle) > .01) statsGlass.GlareAngle = glass.Brush.GlareAngle;
-        double innerGlare = glass.Brush.GlareFactor * .5;
-        if (Math.Abs(statsGlass.GlareFactor - innerGlare) > .005) statsGlass.GlareFactor = innerGlare;
+        bool running = glassAppearanceClock.IsRunning && uiSettings.AnimationsEnabled;
+        if (running)
+        {
+            double progress = Math.Clamp(glassAppearanceClock.Elapsed.TotalMilliseconds / 320, 0, 1);
+            double eased = progress * progress * (3 - 2 * progress);
+            glassTone = glassFromTone + (glassTargetTone - glassFromTone) * eased;
+            glassTint = glassFromTint + (glassTargetTint - glassFromTint) * eased;
+            if (progress >= 1) glassAppearanceClock.Stop();
+        }
+        else
+        {
+            glassTone = glassTargetTone;
+            glassTint = glassTargetTint;
+            if (glassAppearanceClock.IsRunning) glassAppearanceClock.Stop();
+        }
+        if (glassTone != lastRenderedGlassTone || glassTint != lastRenderedGlassTint)
+        {
+            lastRenderedGlassTone = glassTone;
+            lastRenderedGlassTint = glassTint;
+            const double darkGlassTint = 24;
+            double tintRGB = 255 + (darkGlassTint - 255) * glassTone;
+            if (Math.Abs(glass.Brush.TintR - tintRGB) > .5) glass.Brush.TintR = glass.Brush.TintG = glass.Brush.TintB = tintRGB;
+            if (Math.Abs(glass.Brush.TintA - glassTint) > .001) glass.Brush.TintA = glassTint;
+            var fallback = Windows.UI.Color.FromArgb(200, (byte)Math.Round(245 - 205 * glassTone), (byte)Math.Round(245 - 205 * glassTone), (byte)Math.Round(248 - 204 * glassTone));
+            if (glassFallback.Color != fallback) glassFallback.Color = fallback;
+            if (glass.Brush.FallbackColor != fallback) glass.Brush.FallbackColor = fallback;
+        }
+        if (glass.IsAnimating)
+        {
+            glass.UpdateInteraction(uiSettings.AnimationsEnabled);
+            if (Math.Abs(statsGlass.GlareAngle - glass.Brush.GlareAngle) > .01) statsGlass.GlareAngle = glass.Brush.GlareAngle;
+            double innerGlare = glass.Brush.GlareFactor * .5;
+            if (Math.Abs(statsGlass.GlareFactor - innerGlare) > .005) statsGlass.GlareFactor = innerGlare;
+        }
     }
 
     void UpdateTextTransition()
     {
         if (disposed || !textAppearanceInitialized) return;
-        double progress = textAppearanceClock.IsRunning && uiSettings.AnimationsEnabled ? Math.Clamp(textAppearanceClock.Elapsed.TotalMilliseconds / 320, 0, 1) : 1;
-        double eased = progress * progress * (3 - 2 * progress);
-        lightness = textFromTone + (textTargetTone - textFromTone) * eased;
-        if (progress >= 1) textAppearanceClock.Stop();
+        bool running = textAppearanceClock.IsRunning && uiSettings.AnimationsEnabled;
+        if (running)
+        {
+            double durationMs = isDragging ? 150 : 320;
+            double progress = Math.Clamp(textAppearanceClock.Elapsed.TotalMilliseconds / durationMs, 0, 1);
+            double eased = progress * progress * (3 - 2 * progress);
+            lightness = textFromTone + (textTargetTone - textFromTone) * eased;
+            if (progress >= 1) textAppearanceClock.Stop();
+        }
+        else
+        {
+            lightness = textTargetTone;
+            if (textAppearanceClock.IsRunning) textAppearanceClock.Stop();
+        }
+        bool celestialWhite = UsesCelestialLightHeading();
+        bool rich3DEffect = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
+        if (lightness == lastRenderedTextTone && celestialWhite == lastRenderedTextCelestial && rich3DEffect == lastRenderedTextRich3D)
+            return;
+        lastRenderedTextTone = lightness;
+        lastRenderedTextCelestial = celestialWhite;
+        lastRenderedTextRich3D = rich3DEffect;
+
         byte channel = (byte)Math.Round(20 + 235 * lightness);
         var color = Windows.UI.Color.FromArgb(255, channel, channel, channel);
         if (foreground.Color != color) foreground.Color = color;
-        bool celestialWhite = UsesCelestialLightHeading();
         var headingColor = celestialWhite ? Colors.White : color;
         if (headingForeground.Color != headingColor) headingForeground.Color = headingColor;
-        bool rich3DEffect = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
         if (celestialWhite)
         {
             captionStream.SetSoftShadow(0.75f, 5.5f, 1.0f);
@@ -342,27 +396,51 @@ public sealed partial class MainWindow
     void UpdateStatsTransition()
     {
         if (disposed || !statsAppearanceInitialized) return;
-        double progress = statsAppearanceClock.IsRunning && uiSettings.AnimationsEnabled ? Math.Clamp(statsAppearanceClock.Elapsed.TotalMilliseconds / 320, 0, 1) : 1;
-        double eased = progress * progress * (3 - 2 * progress);
-        statsTone = statsFromTone + (statsTargetTone - statsFromTone) * eased;
-        if (progress >= 1) statsAppearanceClock.Stop();
-        byte Mix(double light, double dark) => (byte)Math.Round(light + (dark - light) * statsTone);
-        // Match top celestial white-text + soft-shadow style in light mode so top & bottom stay 100% unified.
+        bool running = statsAppearanceClock.IsRunning && uiSettings.AnimationsEnabled;
+        if (running)
+        {
+            double progress = Math.Clamp(statsAppearanceClock.Elapsed.TotalMilliseconds / 320, 0, 1);
+            double eased = progress * progress * (3 - 2 * progress);
+            statsTone = statsFromTone + (statsTargetTone - statsFromTone) * eased;
+            if (progress >= 1) statsAppearanceClock.Stop();
+        }
+        else
+        {
+            statsTone = statsTargetTone;
+            if (statsAppearanceClock.IsRunning) statsAppearanceClock.Stop();
+        }
         bool showStatsCard = EffectiveShowStatsCard;
         bool celestialWhite = UsesCelestialLightHeading();
+        bool rich3DStats = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
+        if (statsTone == lastRenderedStatsTone &&
+            lightness == lastRenderedStatsLightness &&
+            showStatsCard == lastRenderedStatsShowCard &&
+            celestialWhite == lastRenderedStatsCelestial &&
+            rich3DStats == lastRenderedStatsRich3D &&
+            eyeGlass.GradientStops.Count > 0)
+            return;
+        lastRenderedStatsTone = statsTone;
+        lastRenderedStatsLightness = lightness;
+        lastRenderedStatsShowCard = showStatsCard;
+        lastRenderedStatsCelestial = celestialWhite;
+        lastRenderedStatsRich3D = rich3DStats;
+
+        byte Mix(double light, double dark) => (byte)Math.Round(light + (dark - light) * statsTone);
+        // Match top celestial white-text + soft-shadow style in light mode so top & bottom stay 100% unified.
         double statsInkLevel = celestialWhite ? 1.0 : (showStatsCard && statsTone > 0.5 ? Math.Max(lightness, statsTone) : lightness);
         byte inkTone = (byte)Math.Round(20 + 235 * statsInkLevel);
         var ink = Windows.UI.Color.FromArgb(255, inkTone, inkTone, inkTone);
         if (statsForeground.Color != ink) statsForeground.Color = ink;
-        bool rich3DStats = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
         float stats3DAlpha = rich3DStats ? (lightness >= 0.45 ? 0.40f : 0.18f) : 0f;
         foreach (var (host, isValue) in statShadowHosts)
             host.SetSoftShadow(celestialWhite ? (isValue ? 0.80f : 0.72f) : (isValue ? stats3DAlpha : stats3DAlpha * 0.82f), isValue ? 6.5f : 5.0f, 1.0f);
         // The eye sits on the stats card, so derive its chip tone from the card
         // (light card -> dark chip, black card -> light chip), not the outer ink.
         byte eyeTone = (byte)Math.Round(20 + 235 * (showStatsCard ? statsTone : (celestialWhite ? 1.0 : lightness)));
+        bool createdStops = false;
         if (eyeGlass.GradientStops.Count == 0)
         {
+            createdStops = true;
             foreach (var brush in new[] { eyeGlass, eyeHoverGlass, eyePressedGlass })
             {
                 brush.Center = new Windows.Foundation.Point(.5, .5);
@@ -373,18 +451,22 @@ public sealed partial class MainWindow
                     brush.GradientStops.Add(new GradientStop { Offset = offset });
             }
         }
-        // Long feathered fade with no rim, matching the settings arrows.
-        void SetEyeChip(RadialGradientBrush brush, byte a0, byte a1, byte a2, byte a3)
+        if (createdStops || eyeTone != lastRenderedEyeTone)
         {
-            brush.GradientStops[0].Color = Windows.UI.Color.FromArgb(a0, eyeTone, eyeTone, eyeTone);
-            brush.GradientStops[1].Color = Windows.UI.Color.FromArgb(a1, eyeTone, eyeTone, eyeTone);
-            brush.GradientStops[2].Color = Windows.UI.Color.FromArgb(a2, eyeTone, eyeTone, eyeTone);
-            brush.GradientStops[3].Color = Windows.UI.Color.FromArgb(a3, eyeTone, eyeTone, eyeTone);
-            brush.GradientStops[4].Color = Windows.UI.Color.FromArgb(0, eyeTone, eyeTone, eyeTone);
+            lastRenderedEyeTone = eyeTone;
+            // Long feathered fade with no rim, matching the settings arrows.
+            void SetEyeChip(RadialGradientBrush brush, byte a0, byte a1, byte a2, byte a3)
+            {
+                brush.GradientStops[0].Color = Windows.UI.Color.FromArgb(a0, eyeTone, eyeTone, eyeTone);
+                brush.GradientStops[1].Color = Windows.UI.Color.FromArgb(a1, eyeTone, eyeTone, eyeTone);
+                brush.GradientStops[2].Color = Windows.UI.Color.FromArgb(a2, eyeTone, eyeTone, eyeTone);
+                brush.GradientStops[3].Color = Windows.UI.Color.FromArgb(a3, eyeTone, eyeTone, eyeTone);
+                brush.GradientStops[4].Color = Windows.UI.Color.FromArgb(0, eyeTone, eyeTone, eyeTone);
+            }
+            SetEyeChip(eyeGlass, 20, 18, 13, 6);
+            SetEyeChip(eyeHoverGlass, 34, 30, 21, 10);
+            SetEyeChip(eyePressedGlass, 46, 41, 29, 14);
         }
-        SetEyeChip(eyeGlass, 20, 18, 13, 6);
-        SetEyeChip(eyeHoverGlass, 34, 30, 21, 10);
-        SetEyeChip(eyePressedGlass, 46, 41, 29, 14);
         double tintStrength = 1 - .75 * (1 - statsTone) * lightness;
         var tint = celestialWhite
             ? Windows.UI.Color.FromArgb(148, 28, 34, 48)

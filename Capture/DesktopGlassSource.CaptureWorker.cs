@@ -8,6 +8,7 @@ internal sealed partial class DesktopGlassSource
     sealed class CapturePassRequest
     {
         internal int Pass;
+        internal int PreviousAtlasPassId;
         internal int Left, Top, Right, Bottom;
         internal int CardX, CardY, CardWidth, CardHeight;
         internal int PreviousAtlasX, PreviousAtlasY;
@@ -26,6 +27,7 @@ internal sealed partial class DesktopGlassSource
         internal bool PendingGraceExpired;
         internal bool AtlasMissingCard;
         internal bool SampleMetrics;
+        internal bool MetricsIntervalElapsed;
         internal bool PresenterSynced;
         internal bool StageFullAtlasOnWorker;
         internal WindowBackdropCapture.Frame? Previous;
@@ -53,6 +55,7 @@ internal sealed partial class DesktopGlassSource
         internal bool StagedOnWorker;
         internal ulong SceneLayout;
         internal long SceneContent;
+        internal bool BlackBoxCutout;
     }
 
     CapturePassResult ExecuteCaptureWorker(CapturePassRequest req)
@@ -77,8 +80,8 @@ internal sealed partial class DesktopGlassSource
 
         // Zero-readback VRAM-to-VRAM WGC fast path: when a single verified-opaque WGC window
         // 100% covers the target capture region, copy directly in VRAM with ZERO CPU pixel touching!
-        var gpuResult = TryRunDirectGpuPass(req, captureW, captureH, composeStarted, layoutMs, layoutProbed,
-            sceneLayout, sceneContent, ref metricsBuffer);
+        var gpuResult = TryRunDirectGpuPass(req, captureW, captureH, composeStarted, layoutMs, ref layoutProbed,
+            ref sceneLayout, ref precomputedOrder, sceneContent, ref metricsBuffer);
         if (gpuResult != null) return gpuResult;
 
         return RunCpuCapturePass(req, captureW, captureH, composeStarted, layoutMs, layoutProbed,
@@ -91,7 +94,7 @@ internal sealed partial class DesktopGlassSource
         layoutMs = 0;
         precomputedOrder = null;
         long probeNow = MotionClock;
-        int probeInterval = probeNow < Volatile.Read(ref layoutBurstUntil) ? 0 : MovingLayoutProbeInterval;
+        int probeInterval = probeNow < Volatile.Read(ref layoutBurstUntil) ? 0 : Math.Min(MovingLayoutProbeInterval, Math.Max(8, motionInterval));
         layoutProbed = req.MotionHint || probeNow - Volatile.Read(ref lastSceneProbeAt) >= probeInterval;
         if (layoutProbed)
         {
@@ -130,9 +133,9 @@ internal sealed partial class DesktopGlassSource
                 skippedMetrics = ComputeMetrics(previous.PixelsBGRA, previous.Width, previous.Height,
                     req.PreviousAtlasX, req.PreviousAtlasY, req.CardX, req.CardY, req.CardWidth, req.CardHeight, req.Regions);
             }
-            else if (req.ActivePresenter != null &&
+            else if (req.MetricsIntervalElapsed && req.ActivePresenter != null &&
                 req.ActivePresenter.TryReadStagedRegion(req.CardX - req.PreviousAtlasX, req.CardY - req.PreviousAtlasY,
-                    req.CardWidth, req.CardHeight, ref metricsBuffer, atlasPassId) &&
+                    req.CardWidth, req.CardHeight, ref metricsBuffer, req.PreviousAtlasPassId) &&
                 metricsBuffer != null)
             {
                 skippedMetrics = ComputeMetrics(metricsBuffer, req.CardWidth, req.CardHeight,
@@ -160,14 +163,28 @@ internal sealed partial class DesktopGlassSource
     }
 
     CapturePassResult? TryRunDirectGpuPass(CapturePassRequest req, int captureW, int captureH,
-        long composeStarted, double layoutMs, bool layoutProbed, ulong sceneLayout, long sceneContent,
-        ref byte[]? metricsBuffer)
+        long composeStarted, double layoutMs, ref bool layoutProbed, ref ulong sceneLayout,
+        ref ulong? precomputedOrder, long sceneContent, ref byte[]? metricsBuffer)
     {
         var activePresenter = req.ActivePresenter;
         if (activePresenter is not { CanStageOffUiThread: true }) return null;
         if (!WindowBackdropCapture.TryAcquireDirectGpuCandidate(handle, req.Left, req.Top, captureW, captureH,
-            layoutProbed ? sceneLayout : null, out var gpuCandidate))
+            layoutProbed ? sceneLayout : null, out var gpuCandidate, out ulong probedStamp, out ulong probedOrder))
+        {
+            if (!layoutProbed && probedStamp != 0)
+            {
+                sceneLayout = probedStamp;
+                precomputedOrder = probedOrder;
+                layoutProbed = true;
+            }
             return null;
+        }
+        if (!layoutProbed && probedStamp != 0)
+        {
+            sceneLayout = probedStamp;
+            precomputedOrder = probedOrder;
+            layoutProbed = true;
+        }
 
         using (gpuCandidate)
         {
@@ -215,12 +232,19 @@ internal sealed partial class DesktopGlassSource
             double gpuComposeMs = GlassProfile.Ms(composeStarted);
             long gpuMetricsStarted = GlassProfile.Timestamp();
             Metrics? gpuAnalysis = null;
-            bool verifyDirectGpuContent = req.SampleMetrics || (gpuStaged && req.Previous is not { IsDirectGpu: true });
+            bool directGpuLayoutChanged = previous == null || !previous.IsDirectGpu ||
+                previous.LayoutStamp != gpuCandidate.LayoutStamp ||
+                previous.SourceWindows.Length != 1 || previous.SourceWindows[0] != gpuCandidate.Window;
+            bool verifyDirectGpuContent = GlassDirectGpuPolicy.ShouldReadbackDirectGpuMetrics(
+                req.SampleMetrics,
+                gpuStaged && req.Previous is not { IsDirectGpu: true },
+                req.MetricsIntervalElapsed,
+                directGpuLayoutChanged);
             if (verifyDirectGpuContent)
             {
                 int readX = req.StageFullAtlasOnWorker ? req.CardX - req.Left : 0;
                 int readY = req.StageFullAtlasOnWorker ? req.CardY - req.Top : 0;
-                int readExpectedPass = gpuStaged ? req.Pass : atlasPassId;
+                int readExpectedPass = gpuStaged ? req.Pass : req.PreviousAtlasPassId;
                 if (activePresenter.TryReadStagedRegion(readX, readY, req.CardWidth, req.CardHeight, ref metricsBuffer, readExpectedPass) &&
                     metricsBuffer != null)
                 {
@@ -285,8 +309,11 @@ internal sealed partial class DesktopGlassSource
         long sceneContent, byte[]? metricsBuffer)
     {
         int byteCount = checked(captureW * captureH * 4);
-        var reusableOut = req.OutputBuffer?.Length == byteCount ? req.OutputBuffer : new byte[byteCount];
-        var scratch = req.ScratchBuffer?.Length != byteCount ? new byte[byteCount] : req.ScratchBuffer;
+        // Reuse oversized pooled buffers (when <= 2x needed) to eliminate edge-drag LOH churn.
+        var reusableOut = (req.OutputBuffer != null && req.OutputBuffer.Length >= byteCount && req.OutputBuffer.Length <= byteCount * 2)
+            ? req.OutputBuffer : new byte[byteCount];
+        var scratch = (req.ScratchBuffer != null && req.ScratchBuffer.Length >= byteCount && req.ScratchBuffer.Length <= byteCount * 2)
+            ? req.ScratchBuffer : new byte[byteCount];
         // A look-ahead crop can change while the displayed card is still covered by the
         // previous complete texture. Hold it during GPU warm-up instead of flashing lower layers.
         var fresh = WindowBackdropCapture.CaptureAt(handle, req.Left, req.Top, captureW, captureH,
@@ -308,12 +335,34 @@ internal sealed partial class DesktopGlassSource
             : null;
         double metricsMs = GlassProfile.Ms(metricsStarted);
 
+        bool blackBoxCutout = false;
+        if (ScreenCaptureExperiment.Enabled && fresh.Success && !fresh.IsDirectGpu && fresh.PixelsBGRA.Length >= byteCount)
+        {
+            int cardOffX = req.CardX - req.Left;
+            int cardOffY = req.CardY - req.Top;
+            if (BlackBoxCutoutDetector.IsInteriorPureBlack(
+                    fresh.PixelsBGRA, fresh.Width, fresh.Height,
+                    cardOffX, cardOffY, req.CardWidth, req.CardHeight, out double interiorBlackRatio))
+            {
+                double outerNonBlackRatio = BlackBoxCutoutDetector.MeasureOuterRingNonBlackRatio(
+                    fresh.PixelsBGRA, fresh.Width, fresh.Height,
+                    cardOffX, cardOffY, req.CardWidth, req.CardHeight);
+                if (outerNonBlackRatio < 0)
+                {
+                    outerNonBlackRatio = ScreenCaptureExperiment.ProbeOuterRingNonBlackRatio(
+                        req.CardX, req.CardY, req.CardWidth, req.CardHeight);
+                }
+                blackBoxCutout = BlackBoxCutoutDetector.IsBlackBoxCutout(interiorBlackRatio, outerNonBlackRatio);
+            }
+        }
+
         var previous = req.Previous;
-        bool unchanged = req.CompareScene && fresh.Success && previous != null && !previous.IsDirectGpu &&
+        bool unchanged = !blackBoxCutout && req.CompareScene && fresh.Success && previous != null && !previous.IsDirectGpu &&
             fresh.Width == previous.Width && fresh.Height == previous.Height &&
-            PixelsEqualFast(fresh.PixelsBGRA, previous.PixelsBGRA);
+            fresh.PixelsBGRA.Length >= byteCount && previous.PixelsBGRA.Length >= byteCount &&
+            PixelsEqualFast(fresh.PixelsBGRA.AsSpan(0, byteCount), previous.PixelsBGRA.AsSpan(0, byteCount));
         bool stagedOnWorker = false;
-        if (fresh.Success && !unchanged && req.ActivePresenter is { CanStageOffUiThread: true } &&
+        if (!blackBoxCutout && fresh.Success && !unchanged && req.ActivePresenter is { CanStageOffUiThread: true } &&
             req.Pass == Volatile.Read(ref captureGeneration))
         {
             // Upload directly to the D3D11 backing texture OFF the UI thread.
@@ -348,7 +397,8 @@ internal sealed partial class DesktopGlassSource
             MetricsMs = metricsMs,
             StagedOnWorker = stagedOnWorker,
             SceneLayout = sceneLayout,
-            SceneContent = sceneContent
+            SceneContent = sceneContent,
+            BlackBoxCutout = blackBoxCutout
         };
     }
 }

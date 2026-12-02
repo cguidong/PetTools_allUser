@@ -821,6 +821,7 @@ namespace OffWorkWidget.WinUI
                 dragVelocity = 0;
                 lastDragTick = Stopwatch.GetTimestamp();
                 host.CapturePointer(args.Pointer);
+                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.TimeWheel, true, IntPtr.Zero);
             };
             host.PointerMoved += (_, args) =>
             {
@@ -846,6 +847,7 @@ namespace OffWorkWidget.WinUI
             {
                 if (!dragging || args.Pointer.PointerId != dragPointerId) return;
                 dragging = false;
+                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.TimeWheel, false, IntPtr.Zero);
                 host.ReleasePointerCapture(args.Pointer);
                 if (movedDuringDrag)
                 {
@@ -859,7 +861,21 @@ namespace OffWorkWidget.WinUI
             }
             host.PointerReleased += (_, args) => EndDrag(args);
             host.PointerCanceled += (_, args) => EndDrag(args);
-            host.Unloaded += (_, __) => StopSpring();
+            host.PointerCaptureLost += (_, __) =>
+            {
+                if (!dragging) return;
+                dragging = false;
+                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.TimeWheel, false, IntPtr.Zero);
+            };
+            host.Unloaded += (_, __) =>
+            {
+                if (dragging)
+                {
+                    dragging = false;
+                    AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.TimeWheel, false, IntPtr.Zero);
+                }
+                StopSpring();
+            };
 
             RenderPosition(false);
             int ReadCurrent() => (((int)Math.Round(springing ? goal : position)) % count + count) % count;

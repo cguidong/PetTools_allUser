@@ -1,15 +1,17 @@
 #nullable enable
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
 using Microsoft.UI.Xaml.Media.Imaging;
 using OffWorkWidget;
 using Windows.Foundation;
 
 namespace OffWorkWidget.WinUI;
 
-// Zero-hitch single-WriteableBitmap 3D Magma Asteroid Ring renderer (#13 炽岩陨环)
-// Architecture matches #23 Koi3DShopEffect: 1 Image in XAML tree, zero per-frame XAML DP churn or vector tessellation.
+// Zero-hitch triple-buffered off-UI-thread single-WriteableBitmap 3D Magma Asteroid Ring renderer (#13 炽岩陨环)
+// Architecture matches #23 Koi3DShopEffect: 1 Image in XAML tree, background ThreadPool rasterizer, <0.1ms UI upload.
 internal sealed class MagmaRingRenderer : IDisposable
 {
     internal const int RenderWidth = 480;
@@ -17,7 +19,24 @@ internal sealed class MagmaRingRenderer : IDisposable
 
     readonly WriteableBitmap bitmap;
     readonly Stream pixelStream;
-    readonly byte[] buffer; // Premultiplied BGRA8
+    byte[] buffer;     // Active worker render buffer (owned exclusively by worker while renderInFlight == 1)
+    byte[] readyBuf;   // Latest completed frame awaiting UI swap
+    byte[] uiBuf;      // Owned exclusively by UI thread during WriteableBitmap upload
+    readonly object swapGate = new();
+    bool hasReadyFrame;
+    int renderInFlight;
+
+    readonly object configGate = new();
+    EffectParameters pendingConfigParams;
+    bool pendingConfigLight;
+    bool hasPendingConfig;
+    double accumulatedDt;
+
+    sealed class ProjRockComparer : IComparer<ProjRock>
+    {
+        internal static readonly ProjRockComparer Instance = new();
+        public int Compare(ProjRock a, ProjRock b) => a.Z.CompareTo(b.Z);
+    }
 
     struct Rock
     {
@@ -48,7 +67,7 @@ internal sealed class MagmaRingRenderer : IDisposable
     bool lightTheme;
     int configuredCount;
     double configuredSize;
-    bool disposed;
+    volatile bool disposed;
 
     internal WriteableBitmap Bitmap => bitmap;
 
@@ -56,16 +75,41 @@ internal sealed class MagmaRingRenderer : IDisposable
     {
         bitmap = new WriteableBitmap(RenderWidth, RenderHeight);
         pixelStream = bitmap.PixelBuffer.AsStream();
-        buffer = new byte[RenderWidth * RenderHeight * 4];
+        int byteLen = RenderWidth * RenderHeight * 4;
+        buffer = new byte[byteLen];
+        readyBuf = new byte[byteLen];
+        uiBuf = new byte[byteLen];
         lightTheme = light;
         RebuildRocks(parameters);
     }
 
     internal void UpdateConfig(EffectParameters parameters, bool light)
     {
-        lightTheme = light;
-        if (parameters.Count != configuredCount || Math.Abs(parameters.Size - configuredSize) > 0.001)
-            RebuildRocks(parameters);
+        lock (configGate)
+        {
+            pendingConfigParams = parameters;
+            pendingConfigLight = light;
+            hasPendingConfig = true;
+        }
+    }
+
+    internal void TryPresentOnUiThread()
+    {
+        if (disposed) return;
+        bool present = false;
+        lock (swapGate)
+        {
+            if (hasReadyFrame)
+            {
+                (uiBuf, readyBuf) = (readyBuf, uiBuf);
+                hasReadyFrame = false;
+                present = true;
+            }
+        }
+        if (!present) return;
+        pixelStream.Position = 0;
+        pixelStream.Write(uiBuf, 0, uiBuf.Length);
+        bitmap.Invalidate();
     }
 
     void RebuildRocks(EffectParameters parameters)
@@ -149,9 +193,54 @@ internal sealed class MagmaRingRenderer : IDisposable
         persp = (float)p;
     }
 
-    internal void StepAndPresent(double now, double dt, double widgetW, double widgetH, double speed, double opacity, Point pointer, bool inside)
+    internal void StepAndPresent(double now, double dt, double widgetW, double widgetH, double speed, double opacity, Point pointer, bool inside, bool allowPresent = true)
     {
         if (disposed) return;
+        if (allowPresent) TryPresentOnUiThread();
+
+        accumulatedDt = Math.Min(0.05, accumulatedDt + dt);
+        if (Interlocked.CompareExchange(ref renderInFlight, 1, 0) != 0)
+            return;
+
+        double stepDt = accumulatedDt;
+        accumulatedDt = 0;
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                if (disposed) return;
+                StepAndRasterizeWorker(now, stepDt, widgetW, widgetH, speed, opacity, pointer, inside);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref renderInFlight, 0);
+            }
+        });
+    }
+
+    void StepAndRasterizeWorker(double now, double dt, double widgetW, double widgetH, double speed, double opacity, Point pointer, bool inside)
+    {
+        if (disposed) return;
+        bool applyCfg = false;
+        EffectParameters cfgParams = default;
+        bool cfgLight = false;
+        lock (configGate)
+        {
+            if (hasPendingConfig)
+            {
+                hasPendingConfig = false;
+                applyCfg = true;
+                cfgParams = pendingConfigParams;
+                cfgLight = pendingConfigLight;
+            }
+        }
+        if (applyCfg)
+        {
+            lightTheme = cfgLight;
+            if (cfgParams.Count != configuredCount || Math.Abs(cfgParams.Size - configuredSize) > 0.001)
+                RebuildRocks(cfgParams);
+        }
 
         const int W = RenderWidth;
         const int H = RenderHeight;
@@ -224,7 +313,7 @@ internal sealed class MagmaRingRenderer : IDisposable
             globalBoost = Math.Min(3.5, globalBoost + Math.Min(1.5, touchedSum) * 2.8 * dt);
 
         // True back-to-front 3D Z-depth sort (zero allocations)
-        Array.Sort(proj, (a, b) => a.Z.CompareTo(b.Z));
+        Array.Sort(proj, ProjRockComparer.Instance);
 
         // Clear transparent BGRA framebuffer (~0.03ms)
         Array.Clear(buffer, 0, buffer.Length);
@@ -334,10 +423,13 @@ internal sealed class MagmaRingRenderer : IDisposable
             DrawDisc(sp.X, sp.Y, sr, cr, cg, cb, sa);
         }
 
-        // Single fast upload to WriteableBitmap (~0.1ms)
-        pixelStream.Position = 0;
-        pixelStream.Write(buffer, 0, buffer.Length);
-        bitmap.Invalidate();
+        // Publish completed framebuffer to UI thread via lock-free-style triple-buffer swap
+        if (disposed) return;
+        lock (swapGate)
+        {
+            (buffer, readyBuf) = (readyBuf, buffer);
+            hasReadyFrame = true;
+        }
     }
 
     void SpawnSpark(float x, float y)

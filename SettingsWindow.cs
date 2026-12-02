@@ -51,6 +51,7 @@ namespace OffWorkWidget.WinUI
         readonly Grid windowContent = new Grid();
         readonly SolidColorBrush cornerMaterial = new SolidColorBrush();
         readonly SystemBackdropElement frostedBackground = new SystemBackdropElement { CornerRadius = new CornerRadius(WindowCornerRadius + 4), IsHitTestVisible = false };
+        DesktopAcrylicBackdrop? settingsAcrylic;
         readonly LinearGradientBrush glassRimBrush = new LinearGradientBrush { StartPoint = new Windows.Foundation.Point(0, 0), EndPoint = new Windows.Foundation.Point(0, 1) };
         readonly Border glassTint = new Border { IsHitTestVisible = false };
         readonly SolidColorBrush glassTintBrush = new SolidColorBrush();
@@ -229,8 +230,9 @@ namespace OffWorkWidget.WinUI
         Border toolbar = null!;
         Button autoAppearanceButton = null!, dayAppearanceButton = null!, nightAppearanceButton = null!, backToTop = null!, footerCancel = null!;
         Button? footerSave;
-        bool formDirtyReady, formHasUnsavedChanges, allowRealClose, suppressDirtyTracking;
+        bool formDirtyReady, formHasUnsavedChanges, allowRealClose, suppressDirtyTracking, backupBusy;
         internal event Action? HiddenForReuse;
+        internal event Action<AuxiliaryDragSource, bool, IntPtr>? AuxiliaryDragStateChanged;
         void MarkFormDirty() { if (!formDirtyReady || suppressDirtyTracking || formHasUnsavedChanges) return; formHasUnsavedChanges = true; if (footerSave != null) footerSave.Opacity = 1.0; }
         void RunWithoutDirtyTracking(Action action)
         {
@@ -399,6 +401,8 @@ namespace OffWorkWidget.WinUI
             DwmSetWindowAttribute(hwnd, 2, ref ncDisabled, 4);
             DwmSetWindowAttribute(hwnd, 33, ref round, 4);
             DwmSetWindowAttribute(hwnd, 34, ref noBorder, 4);
+            var margins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            try { DwmExtendFrameIntoClientArea(hwnd, ref margins); } catch { }
             frameMonitor = new WinUIEx.Messaging.WindowMessageMonitor(hwnd);
             frameMonitor.WindowMessageReceived += SuppressFrameBackground;
             root.Loaded += (_, __) => UpdateWindowContour();
@@ -409,7 +413,7 @@ namespace OffWorkWidget.WinUI
             native.Changed += onNativeChanged;
             Windows.Foundation.TypedEventHandler<AppWindow, AppWindowClosingEventArgs> onNativeClosing = (_, args) =>
             {
-                if (allowRealClose || windowClosed || formHasUnsavedChanges || salaryAuthorized || privacyPromptOpen || savingSettings)
+                if (allowRealClose || windowClosed || formHasUnsavedChanges || salaryAuthorized || privacyPromptOpen || savingSettings || backupBusy)
                     return;
                 args.Cancel = true;
                 HideForReuse();
@@ -483,7 +487,9 @@ namespace OffWorkWidget.WinUI
                 }
                 frameMonitor.WindowMessageReceived -= SuppressFrameBackground;
                 frameMonitor.Dispose();
-                frostedBackground.SystemBackdrop = null; SystemBackdrop = null;
+                settingsAcrylic = null;
+                try { frostedBackground.SystemBackdrop = null; } catch { }
+                try { SystemBackdrop = null; } catch { }
                 try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(windowContent).Clip = null; } catch { }
                 var geo = windowGeometry;
                 windowGeometry = null;

@@ -14,6 +14,8 @@ internal interface IGlassPresenter : IDisposable
     bool IsHardwareSwapChain { get; }
     bool HasPublishedSurface { get; }
     bool CanStageOffUiThread { get; }
+    bool IgnoresAlpha { get; }
+    bool LastCommitPresentedStaged { get; }
 
     void Attach(FrameworkElement host);
     void UpdateHostSize(double widthDip, double heightDip);

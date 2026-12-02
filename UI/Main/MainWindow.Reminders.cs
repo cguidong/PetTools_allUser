@@ -69,10 +69,11 @@ public sealed partial class MainWindow
             bool dark = SystemTheme.IsDark();
             var reminderText = ReminderText(due);
             popup = new Window { Title = reminderText.Title };
-            bool acrylicSupported = Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController.IsSupported();
-            var background = new SolidColorBrush(acrylicSupported
-                ? (dark ? Windows.UI.Color.FromArgb(84, 4, 8, 14) : Windows.UI.Color.FromArgb(34, 92, 104, 120))
-                : (dark ? Windows.UI.Color.FromArgb(255, 38, 38, 41) : Windows.UI.Color.FromArgb(255, 248, 248, 250)));
+            DesktopAcrylicBackdrop? activeAcrylic = ActiveAcrylicBackdrop.CreateSafeAcrylic();
+            static Windows.UI.Color ReminderBgColor(bool isDark, bool connected) => connected
+                ? (isDark ? Windows.UI.Color.FromArgb(84, 4, 8, 14) : Windows.UI.Color.FromArgb(34, 92, 104, 120))
+                : (isDark ? Windows.UI.Color.FromArgb(250, 34, 34, 38) : Windows.UI.Color.FromArgb(250, 248, 248, 250));
+            var background = new SolidColorBrush(ReminderBgColor(dark, activeAcrylic != null));
             var textBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(255, 245, 245, 247) : Windows.UI.Color.FromArgb(255, 28, 28, 30));
             var secondaryBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(255, 172, 172, 180) : Windows.UI.Color.FromArgb(255, 105, 105, 114));
             var panel = new Grid { Padding = new Thickness(22, 16, 22, 18) };
@@ -100,7 +101,13 @@ public sealed partial class MainWindow
             messageGroup.Children.Add(close);
             // Use the same antialiased composition contour as the settings window.
             var popupSurface = new Grid { RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light };
-            var frostedBackground = new SystemBackdropElement { CornerRadius = new CornerRadius(24), IsHitTestVisible = false, SystemBackdrop = acrylicSupported ? new ActiveAcrylicBackdrop() : null };
+            var frostedBackground = new SystemBackdropElement
+            {
+                CornerRadius = new CornerRadius(24), IsHitTestVisible = false,
+                RequestedTheme = dark ? ElementTheme.Dark : ElementTheme.Light,
+                SystemBackdrop = activeAcrylic
+            };
+            bool popupClosed = false;
             popupSurface.Children.Add(frostedBackground);
             popupSurface.Children.Add(new Border { Background = background, Child = panel });
             popup.Content = popupSurface;
@@ -108,7 +115,6 @@ public sealed partial class MainWindow
             WinUIEx.Messaging.WindowMessageMonitor? popupFrameMonitor = null, popupRenderMonitor = null;
             Microsoft.UI.Composition.CompositionRoundedRectangleGeometry? popupGeometry = null;
             IntPtr popupRenderHandle = IntPtr.Zero;
-            bool popupClosed = false;
             void PaintPopupFrame(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
             {
                 if (args.Message.MessageId != 0x0014 ||
@@ -121,11 +127,13 @@ public sealed partial class MainWindow
             popup.Closed += (_, __) =>
             {
                 popupClosed = true;
-                popupRenderMonitor?.Dispose(); popupFrameMonitor?.Dispose();
-                frostedBackground.SystemBackdrop = null;
-                popup.SystemBackdrop = null;
+                if (popupRenderMonitor != null) { popupRenderMonitor.WindowMessageReceived -= PaintPopupFrame; popupRenderMonitor.Dispose(); }
+                if (popupFrameMonitor != null) { popupFrameMonitor.WindowMessageReceived -= PaintPopupFrame; popupFrameMonitor.Dispose(); }
+                try { frostedBackground.SystemBackdrop = null; } catch { }
+                try { popup.SystemBackdrop = null; } catch { }
                 try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(popupSurface).Clip = null; } catch { }
                 try { popupGeometry?.Dispose(); } catch { }
+                try { popup.Content = null; } catch { }
                 if (ReferenceEquals(reminderPopup, owned)) { reminderPopup = null; refreshReminderPopup = null; }
             };
             reminderPopup = popup;
@@ -143,6 +151,8 @@ public sealed partial class MainWindow
             DwmSetWindowAttribute(popupHandle, 2, ref ncDisabled, 4);
             DwmSetWindowAttribute(popupHandle, 33, ref round, 4);
             DwmSetWindowAttribute(popupHandle, 34, ref noBorder, 4);
+            var margins = new GlassMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            DwmExtendFrameIntoClientArea(popupHandle, ref margins);
             popup.ExtendsContentIntoTitleBar = true;
             popup.SetTitleBar(null);
             popupFrameMonitor = new WinUIEx.Messaging.WindowMessageMonitor(popupHandle);
@@ -190,9 +200,9 @@ public sealed partial class MainWindow
                 messageTitle.Text = text.Message;
                 messageBody.Text = text.Body;
                 popupSurface.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
+                frostedBackground.RequestedTheme = isDark ? ElementTheme.Dark : ElementTheme.Light;
                 UiTypography.Apply(popupSurface, isDark);
-                if (frostedBackground.SystemBackdrop is ActiveAcrylicBackdrop acrylic) acrylic.UpdateTheme(isDark);
-                background.Color = acrylicSupported ? (isDark ? Windows.UI.Color.FromArgb(84, 4, 8, 14) : Windows.UI.Color.FromArgb(34, 92, 104, 120)) : (isDark ? Windows.UI.Color.FromArgb(255, 38, 38, 41) : Windows.UI.Color.FromArgb(255, 248, 248, 250));
+                background.Color = ReminderBgColor(isDark, activeAcrylic != null && frostedBackground.SystemBackdrop != null);
                 messageBackground.Color = isDark ? Windows.UI.Color.FromArgb(255, 65, 65, 68) : Windows.UI.Color.FromArgb(255, 250, 250, 251);
                 textBrush.Color = isDark ? Windows.UI.Color.FromArgb(255, 245, 245, 247) : Windows.UI.Color.FromArgb(255, 28, 28, 30);
                 secondaryBrush.Color = isDark ? Windows.UI.Color.FromArgb(255, 172, 172, 180) : Windows.UI.Color.FromArgb(255, 105, 105, 114);
@@ -206,7 +216,12 @@ public sealed partial class MainWindow
         {
             Debug.WriteLine("提醒弹窗无法显示：" + ex.Message);
             GlassProfile.Event("reminder-popup-error " + ex.GetType().Name);
-            CloseReminderPopup();
+            if (ReferenceEquals(reminderPopup, popup))
+            {
+                reminderPopup = null;
+                refreshReminderPopup = null;
+            }
+            try { popup?.Close(); } catch { }
         }
     }
 

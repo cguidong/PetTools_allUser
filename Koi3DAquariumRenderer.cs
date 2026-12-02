@@ -58,6 +58,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     byte[] bgLightClassic = Array.Empty<byte>();
     byte[] bgDarkClassic = Array.Empty<byte>();
     volatile bool texturesReady;
+    internal bool TexturesReady => texturesReady;
     volatile int waterStyle;
     internal void SetWaterStyle(int style) => waterStyle = style == 1 ? 1 : 0;
 
@@ -326,7 +327,14 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             bigKois.Add(newborn);
         }
         if (bigKois.Count > targetCount)
+        {
             bigKois.RemoveRange(targetCount, bigKois.Count - targetCount);
+            if (HungryFishIndex >= targetCount)
+            {
+                hungryFishAway = false;
+                breachApproachActive = false;
+            }
+        }
         for (int i = 0; i < targetCount; i++)
         {
             float targetScale = (float)Math.Clamp(colony[i].Scale, 0.40, 1.6);

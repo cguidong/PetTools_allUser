@@ -15,25 +15,47 @@ internal sealed partial class Koi3DHungryFishWindow
     float returnNormX;
     Vector2? returnCursorTarget;
 
-    internal bool IsReturningToTank => state.IsReturning;
+    internal bool IsReturningToTank => isReturningToTank;
 
     internal bool BeginReturnToTank()
     {
-        if (IsReturningToTank) return true;
-        if (!state.TryBeginReturn(followInitialized)) return false;
+        if (shutdown) return false;
+        lock (stateLock)
+        {
+            if (shutdown) return false;
+            if (isReturningToTank) return true;
+            if (!isFollowActive) return false;
+            returnRequested = true;
+            isReturningToTank = true;
+            isFollowActive = false;
+        }
+        SignalWake();
+        return true;
+    }
+
+    bool BeginReturnToTankOnWorker()
+    {
+        if (state.IsReturning) return true;
+        if (!state.TryBeginReturn(followInitialized))
+        {
+            isReturningToTank = false;
+            return false;
+        }
         returnInitialized = returnLanded = false;
         returnCursorTarget = null;
         approachRequested = false;
         jumpStartSec = -1;
+        isReturningToTank = true;
+        isFollowActive = false;
         return true;
     }
 
     void StepReturnToTank(double now, float dt, int variant, float scale, RectInt32 rect, bool light, IKoi3DInteractionTank? tank)
     {
-        if (tank == null) { Suspend(); return; }
+        if (tank == null) { SuspendOnWorker(); return; }
         if (returnLanded)
         {
-            HideOverlay();
+            HideOverlayOnWorker();
             // Keep this state until the worker applies the queued landing, with a 1.5s
             // safety timeout so sleep/effect-switch cannot wedge the return state machine.
             if (!tank.HungryFishAway || (returnLandedAtSec >= 0 && now - returnLandedAtSec >= 1.5))
@@ -41,6 +63,7 @@ internal sealed partial class Koi3DHungryFishWindow
                 if (tank.HungryFishAway) tank.SetHungryFishAway(false);
                 returnLandedAtSec = -1;
                 state.Reset();
+                isReturningToTank = false;
             }
             return;
         }

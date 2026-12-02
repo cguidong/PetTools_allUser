@@ -17,8 +17,8 @@ public sealed partial class MainWindow
     static readonly double[] GroundAccumWeights = { .25, .60, 1.0, .60, .25 };
     readonly List<ReferenceParticle> referenceParticles = new();
     readonly List<ReferenceParticle> settledParticles = new();
-    readonly List<(Ellipse Shape, double X, double Y, double At)> referenceRipples = new();
-    readonly Stack<Ellipse> referenceRipplePool = new();
+    readonly List<(Ellipse Shape, CompositeTransform Transform, double X, double Y, double At)> referenceRipples = new();
+    readonly Stack<(Ellipse Shape, CompositeTransform Transform)> referenceRipplePool = new();
     SolidColorBrush? referenceRippleLightBrush, referenceRippleDarkBrush;
     readonly double[] groundHeight = new double[GroundBinCount];
     readonly double[] waterFlux = new double[GroundBinCount - 1];
@@ -148,18 +148,18 @@ public sealed partial class MainWindow
             return;
         }
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now + 0.0015 < referenceNextFrame) return;
-        double dt = Math.Clamp(now - referenceFrame, 0.001, .045);
-        referenceFrame = now;
         bool activeDrag = isDragging && dragMoved;
         double interval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
+        if (now + GetAdaptiveEffectPacingTolerance(interval) < referenceNextFrame) return;
+        double dt = EffectFrameRatePolicy.ComputeSafeDeltaTime(now - referenceFrame, desktopSource?.ExactDisplayRefreshHz ?? 60.0, .045);
+        referenceFrame = now;
         referenceNextFrame = Math.Max(referenceNextFrame + interval, now + interval * 0.5);
         long frameWorkStart = StartAdaptiveEffectFrameSample();
 
         double width = surface.Width / PhysicalScale, height = surface.Height / PhysicalScale;
         if (width < 32 || height < 32) return;
         Point pointer = default;
-        bool inside = !isDragging && TryGetHoverPoint(out pointer);
+        bool inside = !isDragging && !settingsWindowDragging && TryGetHoverPoint(out pointer);
         pointer = new Point(pointer.X / PhysicalScale, pointer.Y / PhysicalScale);
         inside &= pointer.X >= 0 && pointer.Y >= 0 && pointer.X <= width && pointer.Y <= height;
         double wind = inside && referencePointerInside ? Math.Clamp((pointer.X - previousReferencePointer.X) / dt, -650, 650) : 0;
@@ -295,8 +295,8 @@ public sealed partial class MainWindow
                 else referenceParticles[i] = NewReferenceParticle(width, height, initial: false);
             }
         }
-        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
         UpdateReferenceRipples(now, opacity);
+        RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
     }
 
     void MoveAirborne(ReferenceParticle p, Point pointer, bool inside, double wind, double dragVx, double dragVy, double dragStrength, double gatherX, double gatherY, double now, double dt, double width, double height)
@@ -558,9 +558,10 @@ public sealed partial class MainWindow
             : (referenceRippleDarkBrush ??= new SolidColorBrush(Color.FromArgb(255, 161, 218, 247)));
         double strokeW = referenceLight ? 1.15 : .8;
         Ellipse ring;
+        CompositeTransform tx;
         if (referenceRipplePool.Count > 0)
         {
-            ring = referenceRipplePool.Pop();
+            (ring, tx) = referenceRipplePool.Pop();
             ring.Opacity = 0;
             ring.Stroke = brush;
             ring.StrokeThickness = strokeW;
@@ -568,30 +569,42 @@ public sealed partial class MainWindow
         }
         else
         {
-            ring = new Ellipse { Stroke = brush, StrokeThickness = strokeW, IsHitTestVisible = false };
+            tx = new CompositeTransform();
+            ring = new Ellipse
+            {
+                Width = 26, Height = 6.5,
+                Stroke = brush, StrokeThickness = strokeW,
+                RenderTransformOrigin = new Point(.5, .5),
+                RenderTransform = tx,
+                IsHitTestVisible = false
+            };
             ambientEffects.Children.Add(ring);
         }
-        referenceRipples.Add((ring, x, y, now));
+        tx.TranslateX = x - 13.0;
+        tx.TranslateY = y - 3.25;
+        tx.ScaleX = tx.ScaleY = 3.0 / 26.0;
+        referenceRipples.Add((ring, tx, x, y, now));
     }
 
     void UpdateReferenceRipples(double now, double opacity)
     {
         for (int i = referenceRipples.Count - 1; i >= 0; i--)
         {
-            var (shape, x, y, at) = referenceRipples[i];
+            var (shape, tx, x, y, at) = referenceRipples[i];
             double t = (now - at) / .64;
             if (t >= 1)
             {
                 shape.Visibility = Visibility.Collapsed;
-                referenceRipplePool.Push(shape);
+                referenceRipplePool.Push((shape, tx));
                 referenceRipples.RemoveAt(i);
                 continue;
             }
-            shape.Width = 3 + 23 * t;
-            shape.Height = shape.Width * .25;
+            double scale = (3.0 + 23.0 * t) / 26.0;
+            tx.ScaleX = scale;
+            tx.ScaleY = scale;
+            tx.TranslateX = x - 13.0;
+            tx.TranslateY = y - 3.25;
             shape.Opacity = opacity * (1 - t) * (referenceLight ? .88 : .64);
-            Canvas.SetLeft(shape, x - shape.Width / 2);
-            Canvas.SetTop(shape, y - shape.Height / 2);
         }
     }
 }

@@ -14,9 +14,11 @@ internal static partial class WindowBackdropCapture
 {
     private static string? cachedWallpaperPath;
     private static byte[]? wallpaperPixels;
+    private static byte[]? wallpaperWpeSpare;
     private static int wallpaperWidth, wallpaperHeight;
     private static DateTime wallpaperLastModified;
     private static DateTime staticWallpaperCheckedAt;
+    private static int wallpaperDecodeInFlight;
     private static readonly object wallpaperLock = new object();
 
     private static string? GetActiveWallpaperPath()
@@ -159,84 +161,113 @@ internal static partial class WindowBackdropCapture
 
     private static void EnsureWallpaperLoaded()
     {
+        int screenW = GetSystemMetrics(0 /* SM_CXSCREEN */);
+        int screenH = GetSystemMetrics(1 /* SM_CYSCREEN */);
+        if (screenW <= 0) screenW = 1920;
+        if (screenH <= 0) screenH = 1080;
+
+        // 1. Check if Wallpaper Engine / live wallpaper window is active (capture OUTSIDE wallpaperLock using reusable spare buffer).
+        IntPtr wpe = GetLiveWallpaperHandle();
+        if (wpe != IntPtr.Zero)
+        {
+            byte[]? spareToUse = null;
+            bool needRefresh;
+            lock (wallpaperLock)
+            {
+                needRefresh = wallpaperPixels == null || cachedWallpaperPath != "WallpaperEngine" ||
+                    (DateTime.UtcNow - wallpaperLastModified).TotalMilliseconds > 150;
+                if (needRefresh)
+                {
+                    spareToUse = wallpaperWpeSpare;
+                    wallpaperWpeSpare = null;
+                }
+            }
+            if (!needRefresh) return;
+            var rect = new Rect(0, 0, screenW, screenH);
+            byte[]? wpeBits = CaptureWindow(wpe, rect, spareToUse);
+            if (wpeBits != null && wpeBits.Length >= checked(screenW * screenH * 4) &&
+                !IsBlackCapture(wpeBits, screenW, new Rect(0, 0, screenW, screenH), requireOpaque: false))
+            {
+                lock (wallpaperLock)
+                {
+                    if (wallpaperPixels != null && !ReferenceEquals(wallpaperPixels, wpeBits))
+                        wallpaperWpeSpare = wallpaperPixels;
+                    wallpaperPixels = wpeBits;
+                    wallpaperWidth = screenW;
+                    wallpaperHeight = screenH;
+                    cachedWallpaperPath = "WallpaperEngine";
+                    wallpaperLastModified = DateTime.UtcNow;
+                }
+                return;
+            }
+            if (spareToUse != null) lock (wallpaperLock) { wallpaperWpeSpare ??= spareToUse; }
+        }
+
+        // 2. Static system wallpaper: fast TTL check under lock; NEVER call .GetAwaiter().GetResult() inside wallpaperLock.
         lock (wallpaperLock)
         {
-            try
+            if (wallpaperPixels != null && cachedWallpaperPath != null && cachedWallpaperPath != "WallpaperEngine" &&
+                wallpaperWidth == screenW && wallpaperHeight == screenH &&
+                (DateTime.UtcNow - staticWallpaperCheckedAt).TotalMilliseconds < 2500)
+                return;
+        }
+        if (Interlocked.Exchange(ref wallpaperDecodeInFlight, 1) != 0) return;
+        try
+        {
+            lock (wallpaperLock) { staticWallpaperCheckedAt = DateTime.UtcNow; }
+            string? path = GetActiveWallpaperPath();
+            if (string.IsNullOrEmpty(path) || !File.Exists(path))
             {
-                int screenW = GetSystemMetrics(0 /* SM_CXSCREEN */);
-                int screenH = GetSystemMetrics(1 /* SM_CYSCREEN */);
-                if (screenW <= 0) screenW = 1920;
-                if (screenH <= 0) screenH = 1080;
-
-                // 1. Check if Wallpaper Engine / live wallpaper window is active
-                IntPtr wpe = GetLiveWallpaperHandle();
-                if (wpe != IntPtr.Zero)
-                {
-                    if (wallpaperPixels == null || cachedWallpaperPath != "WallpaperEngine" || (DateTime.UtcNow - wallpaperLastModified).TotalMilliseconds > 150)
-                    {
-                        var rect = new Rect(0, 0, screenW, screenH);
-                        byte[]? wpeBits = CaptureWindow(wpe, rect);
-                        if (wpeBits != null && wpeBits.Length == screenW * screenH * 4 &&
-                            !IsBlackCapture(wpeBits, screenW, new Rect(0, 0, screenW, screenH), requireOpaque: false))
-                        {
-                            wallpaperPixels = wpeBits;
-                            wallpaperWidth = screenW;
-                            wallpaperHeight = screenH;
-                            cachedWallpaperPath = "WallpaperEngine";
-                            wallpaperLastModified = DateTime.UtcNow;
-                            return;
-                        }
-                    }
-                    else
-                    {
-                        return; // Live frame still fresh
-                    }
-                }
-
-                // 2. Fall back to static system wallpaper (TTL-cached to avoid per-frame registry & disk stat I/O)
-                if (wallpaperPixels != null && cachedWallpaperPath != null && cachedWallpaperPath != "WallpaperEngine" &&
-                    wallpaperWidth == screenW && wallpaperHeight == screenH &&
-                    (DateTime.UtcNow - staticWallpaperCheckedAt).TotalMilliseconds < 2500)
-                    return;
-                staticWallpaperCheckedAt = DateTime.UtcNow;
-                string? path = GetActiveWallpaperPath();
-                if (string.IsNullOrEmpty(path) || !File.Exists(path))
+                lock (wallpaperLock)
                 {
                     cachedWallpaperPath = null;
                     wallpaperPixels = null;
                     wallpaperWidth = wallpaperHeight = 0;
                     wallpaperLastModified = default;
-                    return;
                 }
+                return;
+            }
 
-                DateTime lastWrite = File.GetLastWriteTimeUtc(path);
-                if (wallpaperPixels != null && path == cachedWallpaperPath && lastWrite == wallpaperLastModified && wallpaperWidth == screenW && wallpaperHeight == screenH)
+            DateTime lastWrite = File.GetLastWriteTimeUtc(path);
+            lock (wallpaperLock)
+            {
+                if (wallpaperPixels != null && path == cachedWallpaperPath && lastWrite == wallpaperLastModified &&
+                    wallpaperWidth == screenW && wallpaperHeight == screenH)
                     return;
+            }
 
-                byte[] pixels;
-                try { pixels = DecodeWallpaperAsync(path, screenW, screenH).GetAwaiter().GetResult(); }
-                catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is System.Runtime.InteropServices.COMException || ex is NotSupportedException)
-                {
-                    string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
-                    if (string.Equals(path, fallback, StringComparison.OrdinalIgnoreCase) || !File.Exists(fallback)) throw;
-                    pixels = DecodeWallpaperAsync(fallback, screenW, screenH).GetAwaiter().GetResult();
-                    path = fallback;
-                    lastWrite = File.GetLastWriteTimeUtc(path);
-                }
+            byte[] pixels;
+            try { pixels = DecodeWallpaperAsync(path, screenW, screenH).GetAwaiter().GetResult(); }
+            catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is System.Security.SecurityException || ex is System.Runtime.InteropServices.COMException || ex is NotSupportedException)
+            {
+                string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Windows\Themes\TranscodedWallpaper");
+                if (string.Equals(path, fallback, StringComparison.OrdinalIgnoreCase) || !File.Exists(fallback)) throw;
+                pixels = DecodeWallpaperAsync(fallback, screenW, screenH).GetAwaiter().GetResult();
+                path = fallback;
+                lastWrite = File.GetLastWriteTimeUtc(path);
+            }
+            lock (wallpaperLock)
+            {
                 wallpaperPixels = pixels;
                 wallpaperWidth = screenW;
                 wallpaperHeight = screenH;
                 cachedWallpaperPath = path;
                 wallpaperLastModified = lastWrite;
             }
-            catch
+        }
+        catch
+        {
+            lock (wallpaperLock)
             {
-                // A failed wallpaper load must not preserve a previous image.
                 cachedWallpaperPath = null;
                 wallpaperPixels = null;
                 wallpaperWidth = wallpaperHeight = 0;
                 wallpaperLastModified = default;
             }
+        }
+        finally
+        {
+            Volatile.Write(ref wallpaperDecodeInFlight, 0);
         }
     }
 
@@ -308,16 +339,23 @@ internal static partial class WindowBackdropCapture
             return;
         }
 
-        // Fallback path: EnsureWallpaperLoaded + overlay deskSlice icons
+        // Fallback path: EnsureWallpaperLoaded + overlay deskSlice icons (atomic snapshot read under lock)
         EnsureWallpaperLoaded();
-        byte[]? wall = wallpaperPixels;
-        int wallW = wallpaperWidth, wallH = wallpaperHeight;
+        byte[]? wall;
+        int wallW, wallH;
+        lock (wallpaperLock)
+        {
+            wall = wallpaperPixels;
+            wallW = wallpaperWidth;
+            wallH = wallpaperHeight;
+        }
         Rect monRect = default;
         bool hasMon = wall != null && TryGetMonitorRectAt(ctx.Target.Left + ctx.Width / 2, ctx.Target.Top + ctx.Height / 2, out monRect);
         int monLeft = hasMon ? monRect.Left : 0, monTop = hasMon ? monRect.Top : 0;
         int monW = hasMon ? monRect.Right - monRect.Left : 0, monH = hasMon ? monRect.Bottom - monRect.Top : 0;
         uint sysColor = GetSysColor(1 /* COLOR_DESKTOP */);
         byte fbB = (byte)((sysColor >> 16) & 0xFF), fbG = (byte)((sysColor >> 8) & 0xFF), fbR = (byte)(sysColor & 0xFF);
+        bool hasValidWall = wall != null && wallW > 0 && wallH > 0 && wall.Length >= (long)wallW * wallH * 4;
 
         foreach (Rect piece in ctx.Uncovered)
         {
@@ -325,16 +363,29 @@ internal static partial class WindowBackdropCapture
             int pRight = Math.Min(piece.Right, ctx.Target.Right);
             int pTop = Math.Max(piece.Top, ctx.Target.Top);
             int pBottom = Math.Min(piece.Bottom, ctx.Target.Bottom);
-            if (pRight <= pLeft || pBottom <= pTop) continue;
+            int pWidth = pRight - pLeft;
+            if (pWidth <= 0 || pBottom <= pTop) continue;
+
+            // Precompute X mapping LUT once per piece instead of performing 2x 64-bit divisions per pixel.
+            int[]? mapX = null;
+            if (hasValidWall)
+            {
+                mapX = new int[pWidth];
+                for (int i = 0; i < pWidth; i++)
+                    mapX[i] = Win32WindowGeometry.MapMonitorWallpaperPixel(pLeft + i, pTop, monLeft, monTop, monW, monH, wallW, wallH).SrcX;
+            }
 
             for (int y = pTop; y < pBottom; y++)
             {
                 int dstY = y - ctx.Target.Top;
                 if (dstY < 0 || dstY >= ctx.Height) continue;
+                int srcRowBase = hasValidWall
+                    ? Win32WindowGeometry.MapMonitorWallpaperPixel(pLeft, y, monLeft, monTop, monW, monH, wallW, wallH).SrcY * wallW
+                    : 0;
 
-                for (int x = pLeft; x < pRight; x++)
+                for (int xi = 0; xi < pWidth; xi++)
                 {
-                    int dstX = x - ctx.Target.Left;
+                    int dstX = (pLeft + xi) - ctx.Target.Left;
                     if (dstX < 0 || dstX >= ctx.Width) continue;
 
                     int dstOffset = (dstY * ctx.Width + dstX) * 4;
@@ -354,11 +405,10 @@ internal static partial class WindowBackdropCapture
                     }
 
                     // 2. Fill background with wallpaper
-                    if (wall != null && wallW > 0 && wallH > 0)
+                    if (hasValidWall && mapX != null)
                     {
-                        var (srcX, srcY) = Win32WindowGeometry.MapMonitorWallpaperPixel(x, y, monLeft, monTop, monW, monH, wallW, wallH);
-                        int srcOffset = (srcY * wallW + srcX) * 4;
-                        if (srcOffset >= 0 && srcOffset + 3 < wall.Length)
+                        int srcOffset = (srcRowBase + mapX[xi]) * 4;
+                        if (srcOffset >= 0 && srcOffset + 3 < wall!.Length)
                         {
                             WriteOpaque(ctx.Output, dstOffset, wall[srcOffset], wall[srcOffset + 1], wall[srcOffset + 2], ctx.HasTransparency);
                             continue;

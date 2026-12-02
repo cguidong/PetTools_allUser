@@ -34,6 +34,7 @@ internal static partial class WindowBackdropCapture
     [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr window, uint command);
     [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] private static extern bool IsZoomed(IntPtr window);
     [DllImport("user32.dll")] private static extern bool IsHungAppWindow(IntPtr window);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
     [DllImport("user32.dll", CharSet = CharSet.Auto)] private static extern int GetClassName(IntPtr hWnd, StringBuilder lpClassName, int nMaxCount);
@@ -48,8 +49,22 @@ internal static partial class WindowBackdropCapture
             printBreaker.RecordFailure(window, now);
             return false;
         }
-        bool ok = PrintWindow(window, dc, 2) || PrintWindow(window, dc, 0);
-        if (ok) printBreaker.RecordSuccess(window);
+        long t0 = Stopwatch.GetTimestamp();
+        bool ok = PrintWindow(window, dc, 2);
+        double firstMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+        if (!ok && firstMs < 80.0)
+            ok = PrintWindow(window, dc, 0);
+        double totalMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+        if (ok && totalMs <= 120.0)
+        {
+            printBreaker.RecordSuccess(window);
+        }
+        else if (!ok || totalMs > 120.0)
+        {
+            // Trip breaker on persistent PrintWindow failure or >120ms stall so slow Chromium/Qt/DRM windows
+            // never cause repeated worker freezes or ThreadPool pileups.
+            printBreaker.RecordFailure(window, Environment.TickCount64);
+        }
         return ok;
     }
 

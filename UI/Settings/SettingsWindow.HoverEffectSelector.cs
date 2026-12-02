@@ -352,6 +352,16 @@ namespace OffWorkWidget.WinUI
                 effectMenu.Placement = Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.Left;
                 effectMenu.ShowAt(selector);
             }
+            HiddenForReuse += () =>
+            {
+                wheelOpen = false;
+                if (wheelSpringing)
+                {
+                    wheelSpringing = false;
+                    CompositionTarget.Rendering -= AnimateWheelSpring;
+                }
+                try { if (effectMenu.IsOpen) effectMenu.Hide(); } catch { }
+            };
             Closed += (_, __) =>
             {
                 wheelOpen = false;

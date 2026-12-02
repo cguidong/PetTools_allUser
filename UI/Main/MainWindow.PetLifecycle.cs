@@ -84,7 +84,11 @@ public sealed partial class MainWindow
                 animation.RestorePosterAfterHover = petId == "cow-cat";
                 if (!reminderPetActive && !napActive) { animation.ShowPoster(); UpdatePetHoverMonitor(); }
                 else if (!napActive && (petId == "panda" || petId == "cow-cat") && DateTime.Now < reminderUntil) animation.PlayOnce();
-                if (IsRichPet(petId) && elapsed.ElapsedMilliseconds - coinPetRequestedAt < PetAnimationPlayer.TriggerQuietMilliseconds) PlayPolarCoinAction();
+                if (IsRichPet(petId) && elapsed.ElapsedMilliseconds - coinPetRequestedAt < PetAnimationPlayer.TriggerQuietMilliseconds)
+                {
+                    try { PlayPolarCoinAction(); }
+                    catch (Exception ex) { App.RecordEvent("pet-coin-action-error " + ex.GetType().Name); }
+                }
             })) animation.Dispose();
         }
         catch (OperationCanceledException) { }
@@ -104,7 +108,11 @@ public sealed partial class MainWindow
                 { animation.Dispose(); return; }
                 coinPetAnimation = animation;
                 GlassProfile.Event("pet-coin-animation-ready");
-                if (elapsed.ElapsedMilliseconds - coinPetRequestedAt < PetAnimationPlayer.TriggerQuietMilliseconds) PlayPolarCoinAction();
+                if (elapsed.ElapsedMilliseconds - coinPetRequestedAt < PetAnimationPlayer.TriggerQuietMilliseconds)
+                {
+                    try { PlayPolarCoinAction(); }
+                    catch (Exception ex) { App.RecordEvent("pet-coin-action-error " + ex.GetType().Name); }
+                }
             })) animation.Dispose();
         }
         catch (OperationCanceledException) { }
@@ -165,13 +173,17 @@ public sealed partial class MainWindow
         bool inside = false, overPetPixels = false;
         if (uiSettings.AnimationsEnabled && !isDragging && TryGetHoverPoint(out Point point))
         {
-            var inverse = pet.TransformToVisual(hostSurface).Inverse;
-            if (inverse != null)
+            try
             {
-                Point local = inverse.TransformPoint(point);
-                overPetPixels = petAnimation.HitTest(local.X, local.Y);
-                inside = overPetPixels && IsCursorOverWidget();
+                var inverse = pet.TransformToVisual(hostSurface).Inverse;
+                if (inverse != null)
+                {
+                    Point local = inverse.TransformPoint(point);
+                    overPetPixels = petAnimation.HitTest(local.X, local.Y);
+                    inside = overPetPixels && IsCursorOverWidget();
+                }
             }
+            catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
         }
         petAnimation.SetHover(inside, overPetPixels);
     }

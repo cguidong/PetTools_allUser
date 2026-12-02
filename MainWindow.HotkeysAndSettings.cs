@@ -303,6 +303,7 @@ public sealed partial class MainWindow
         catch (Exception ex)
         {
             Debug.WriteLine("保存设置失败：" + ex.Message);
+            try { App.RecordEvent("save-settings-error " + ex.GetType().Name + ": " + ex.Message + (ex.InnerException != null ? " -> " + ex.InnerException.GetType().Name + ": " + ex.InnerException.Message : "")); } catch { }
             if (throwOnFailure) throw;
         }
     }
@@ -321,7 +322,8 @@ public sealed partial class MainWindow
     {
         if (exiting || disposed) throw new InvalidOperationException("应用正在退出。");
         long rev = Interlocked.Increment(ref saveRevision);
-        WriteSettingsSnapshot(CloneSettings(settings), dataFolder, rev);
+        var snapshot = CloneSettings(settings);
+        await Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, rev));
         await FlushActivityCoinsForExitAsync();
         string tempPortableDb = Path.Combine(Path.GetTempPath(), "YouPan-PortableBackup-" + Guid.NewGuid().ToString("N") + ".db");
         try
@@ -342,7 +344,8 @@ public sealed partial class MainWindow
     {
         if (exiting || disposed) return new BackupValidationResult(false, false, false, "应用正在退出。");
         long rev = Interlocked.Increment(ref saveRevision);
-        WriteSettingsSnapshot(CloneSettings(settings), dataFolder, rev);
+        var snapshot = CloneSettings(settings);
+        await Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, rev));
         await FlushActivityCoinsForExitAsync();
         await privacy.CheckpointForBackupAsync();
         string ver = updateService?.CurrentVersionDisplay ?? "v1.1.85";
@@ -360,24 +363,25 @@ public sealed partial class MainWindow
     {
         if (exiting) return; exiting = true;
         Diag("exit reason=" + exitReason);
-        timer?.Stop(); walkTimer?.Stop(); settingsBuildTimer?.Stop();
-        try
-        {
-            // Closing Settings flushes its debounced parameter writes. Drain
-            // those and activity coins asynchronously before teardown starts.
-            settingsWindow?.ForceClose();
-            await FlushActivityCoinsForExitAsync();
-            await privacy.DrainWritesAsync();
-        }
-        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error)) { App.RecordFailure(error); }
-        // XAML/capture teardown must never leave a ghost process behind.
+        // Start watchdog at the very top of Exit so even a hung DB drain or COM teardown
+        // can never strand a ghost process holding the single-instance mutex.
         var watchdog = new Thread(() =>
         {
-            Thread.Sleep(3000);
+            Thread.Sleep(5000);
             Diag("watchdog force-exit");
             Environment.Exit(0);
         }) { IsBackground = true, Name = "ExitWatchdog" };
         watchdog.Start();
+        timer?.Stop(); walkTimer?.Stop(); settingsBuildTimer?.Stop();
+        try
+        {
+            // Closing Settings flushes its debounced parameter writes. Drain
+            // those and activity coins asynchronously with a bounded timeout before teardown starts.
+            settingsWindow?.ForceClose();
+            await Task.WhenAny(FlushActivityCoinsForExitAsync(), Task.Delay(1500));
+            await Task.WhenAny(privacy.DrainWritesAsync(), Task.Delay(2500));
+        }
+        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error)) { App.RecordFailure(error); }
         try
         {
             EndDrag(null);

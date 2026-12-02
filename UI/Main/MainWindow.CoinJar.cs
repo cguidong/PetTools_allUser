@@ -63,7 +63,11 @@ public sealed partial class MainWindow
         });
         jarHost.Children.Add(jarFloat);
 
-        coinJarVisualHost = new Viewbox { Width = 19, Height = 21, Stretch = Stretch.Uniform, Child = jarHost, OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) } };
+        coinJarVisualHost = new Viewbox
+        {
+            Width = 19, Height = 21, Stretch = Stretch.Uniform, Child = jarHost,
+            OpacityTransition = uiSettings.AnimationsEnabled ? new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) } : null
+        };
         coinBankButton.Content = coinJarVisualHost;
         coinBankButton.Padding = new Thickness(0); coinBankButton.MinWidth = coinBankButton.MinHeight = 0;
         coinBankButton.BorderThickness = new Thickness(0); coinBankButton.Background = new SolidColorBrush(Colors.Transparent);
@@ -76,7 +80,7 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(coinBankButton, "查看可用金币");
         coinBankButton.DoubleTapped += (_, e) => e.Handled = true;
         coinBankButton.RenderTransform = coinJarPosition;
-        coinBankBalance.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) };
+        coinBankBalance.OpacityTransition = uiSettings.AnimationsEnabled ? new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) } : null;
         coinBankBalance.Opacity = 0;
         coinBankButton.PointerEntered += (_, __) => { coinJarHovered = true; ShowCoinBankBalance(fromHover: true); };
         coinBankButton.PointerExited += (_, __) => { coinJarHovered = false; if (!coinJarClickPinned) HideCoinBankBalance(); };

@@ -45,6 +45,7 @@ internal static class SettingsSwitchStyle
         double dragStartX = isOn ? KnobOnOffset : 0;
         double dragX = isOn ? KnobOnOffset : 0;
 
+        var uiAnim = new Windows.UI.ViewManagement.UISettings();
         var trackFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(130) };
         var knobSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(150) };
         var pressFade = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(120) };
@@ -52,21 +53,26 @@ internal static class SettingsSwitchStyle
 
         void ApplyVisuals(bool animate, double? overrideX = null)
         {
+            bool allowAnim = animate && uiAnim.AnimationsEnabled;
             double x = Math.Clamp(overrideX ?? (toggle.IsOn ? KnobOnOffset : 0), 0, KnobOnOffset);
             if (track != null)
             {
-                track.OpacityTransition = animate ? trackFade : null;
+                track.OpacityTransition = allowAnim ? trackFade : null;
                 track.Opacity = x / KnobOnOffset;
             }
             if (knob != null)
             {
-                knob.TranslationTransition = animate ? knobSlide : null;
+                knob.TranslationTransition = allowAnim ? knobSlide : null;
                 knob.Translation = new Vector3((float)x, 0f, 0f);
             }
         }
 
+        static bool CanUseGlassKnob() =>
+            HardwareCapabilityProbe.Current.HasHardwareGpu && string.IsNullOrEmpty(LiquidGlassBrush.LastError);
+
         void EnsureGlassBrush()
         {
+            if (!CanUseGlassKnob()) return;
             if (glassKnob is Border glass && glass.Background is not LiquidGlassBrush)
                 glass.Background = new LiquidGlassBrush
                 {
@@ -78,26 +84,28 @@ internal static class SettingsSwitchStyle
 
         void ApplyPressedVisual(bool pressed, bool animate)
         {
-            if (pressed) EnsureGlassBrush();
+            bool allowAnim = animate && uiAnim.AnimationsEnabled;
+            bool useGlass = pressed && CanUseGlassKnob();
+            if (useGlass) EnsureGlassBrush();
             if (whiteKnob != null)
             {
-                whiteKnob.OpacityTransition = animate ? pressFade : null;
-                whiteKnob.Opacity = pressed ? 0.0 : 1.0;
+                whiteKnob.OpacityTransition = allowAnim ? pressFade : null;
+                whiteKnob.Opacity = useGlass ? 0.0 : 1.0;
             }
             if (glassKnob != null)
             {
-                glassKnob.OpacityTransition = animate ? pressFade : null;
-                glassKnob.Opacity = pressed ? 1.0 : 0.0;
+                glassKnob.OpacityTransition = allowAnim ? pressFade : null;
+                glassKnob.Opacity = useGlass ? 1.0 : 0.0;
             }
             if (knobShadow != null)
             {
-                knobShadow.OpacityTransition = animate ? pressFade : null;
+                knobShadow.OpacityTransition = allowAnim ? pressFade : null;
                 knobShadow.Opacity = pressed ? 0.3 : 1.0;
             }
             if (knobVisual != null)
             {
                 knobVisual.CenterPoint = new Vector3(15f, 10f, 0f);
-                knobVisual.ScaleTransition = animate ? pressScale : null;
+                knobVisual.ScaleTransition = allowAnim ? pressScale : null;
                 knobVisual.Scale = pressed ? new Vector3(1.5f, 1.6f, 1f) : Vector3.One;
             }
         }

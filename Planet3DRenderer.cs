@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Numerics;
 using System.Runtime.InteropServices.WindowsRuntime;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml.Media.Imaging;
 using OffWorkWidget;
@@ -20,6 +21,8 @@ internal sealed class Planet3DRenderer : IDisposable
 {
     internal const int RenderWidth = 384;
     internal const int RenderHeight = 216;
+    internal const int UltraRenderWidth = 768;
+    internal const int UltraRenderHeight = 432;
 
     static readonly float[] SrgbToLinear = BuildSrgbToLinear();
     static readonly float[] AcesToSrgb = BuildAcesToSrgb();
@@ -48,9 +51,32 @@ internal sealed class Planet3DRenderer : IDisposable
     }
 
     readonly bool isMoon;
-    readonly WriteableBitmap bitmap;
-    readonly Stream pixelStream;
-    readonly byte[] buffer; // Premultiplied BGRA8
+    int renderWidth;
+    int renderHeight;
+    int uiBitmapWidth;
+    int uiBitmapHeight;
+    WriteableBitmap bitmap = null!;
+    Stream pixelStream = null!;
+    byte[] buffer = null!;   // Active worker render buffer (Premultiplied BGRA8)
+    byte[] readyBuf = null!; // Latest completed frame awaiting UI upload
+    byte[] uiBuf = null!;    // UI-owned upload buffer
+    readonly object swapGate = new();
+    int readyWidth, readyHeight;
+    bool hasReadyFrame;
+    int renderInFlight;
+    bool clearAllBuffersAfterGeometry;
+    int starClearCountdown;
+
+    readonly object configGate = new();
+    bool hasPendingConfig;
+    EffectParameters pendingCfgParams;
+    bool pendingCfgLight;
+    int pendingCfgQuality;
+    bool pendingCfgRealSolar;
+    double pendingCfgLogicalW, pendingCfgLogicalH;
+    long lastTextureRetryMs;
+    static long cachedRestYawTickMs;
+    static float cachedRestYaw;
 
     sealed class RgbTexture
     {
@@ -160,7 +186,7 @@ internal sealed class Planet3DRenderer : IDisposable
     float velPitch;
     bool userSpinning;
     double cloudDrift;
-    bool disposed;
+    volatile bool disposed;
 
     internal WriteableBitmap Bitmap => bitmap;
 
@@ -172,9 +198,10 @@ internal sealed class Planet3DRenderer : IDisposable
         realSolarSync = !moon && earthRealSolar;
         configuredLogicalW = Math.Max(64, logicalW);
         configuredLogicalH = Math.Max(64, logicalH);
-        bitmap = new WriteableBitmap(RenderWidth, RenderHeight);
-        pixelStream = bitmap.PixelBuffer.AsStream();
-        buffer = new byte[RenderWidth * RenderHeight * 4];
+        int initW = !moon && textureQuality == 1 ? UltraRenderWidth : RenderWidth;
+        int initH = !moon && textureQuality == 1 ? UltraRenderHeight : RenderHeight;
+        AllocateUiSurface(initW, initH);
+        AllocateWorkerBuffers(initW, initH);
 
         // Match 地球2.html / nasa_webgl.html orientation; Real Solar Sync centers directly on local timezone longitude
         yaw = moon ? -1.55f : (realSolarSync ? GetLocalRestYaw() : -2.65f);
@@ -204,8 +231,13 @@ internal sealed class Planet3DRenderer : IDisposable
 
     static float GetLocalRestYaw()
     {
+        long nowMs = Environment.TickCount64;
+        if (cachedRestYawTickMs != 0 && nowMs - cachedRestYawTickMs < 15_000)
+            return cachedRestYaw;
         double offsetHours = TimeZoneInfo.Local.GetUtcOffset(DateTime.Now).TotalHours;
-        return -(float)(offsetHours * (Math.PI / 12.0));
+        cachedRestYaw = -(float)(offsetHours * (Math.PI / 12.0));
+        cachedRestYawTickMs = nowMs;
+        return cachedRestYaw;
     }
 
     static float WrapAnglePi(float a)
@@ -247,21 +279,95 @@ internal sealed class Planet3DRenderer : IDisposable
         lx /= lLen; ly /= lLen; lz /= lLen;
     }
 
+    void AllocateUiSurface(int width, int height)
+    {
+        uiBitmapWidth = width;
+        uiBitmapHeight = height;
+        pixelStream?.Dispose();
+        bitmap = new WriteableBitmap(width, height);
+        pixelStream = bitmap.PixelBuffer.AsStream();
+        uiBuf = new byte[width * height * 4];
+    }
+
+    void AllocateWorkerBuffers(int width, int height)
+    {
+        renderWidth = width;
+        renderHeight = height;
+        int len = width * height * 4;
+        buffer = new byte[len];
+        lock (swapGate)
+        {
+            readyBuf = new byte[len];
+            readyWidth = width;
+            readyHeight = height;
+            hasReadyFrame = false;
+        }
+        clearAllBuffersAfterGeometry = true;
+    }
+
     internal void UpdateConfig(EffectParameters parameters, bool light, int earthQuality, bool earthRealSolar, double logicalW, double logicalH)
     {
-        lightTheme = light;
         int nextQuality = Math.Clamp(earthQuality, 0, 1);
+        int targetW = !isMoon && nextQuality == 1 ? UltraRenderWidth : RenderWidth;
+        int targetH = !isMoon && nextQuality == 1 ? UltraRenderHeight : RenderHeight;
+        if (targetW != uiBitmapWidth || targetH != uiBitmapHeight)
+        {
+            AllocateUiSurface(targetW, targetH);
+            lock (swapGate) hasReadyFrame = false;
+        }
+        lock (configGate)
+        {
+            pendingCfgParams = parameters;
+            pendingCfgLight = light;
+            pendingCfgQuality = nextQuality;
+            pendingCfgRealSolar = !isMoon && earthRealSolar;
+            pendingCfgLogicalW = Math.Max(64, logicalW);
+            pendingCfgLogicalH = Math.Max(64, logicalH);
+            hasPendingConfig = true;
+        }
+    }
+
+    void ApplyPendingConfigOnWorker()
+    {
+        EffectParameters parameters;
+        bool light;
+        int nextQuality;
+        bool nextSolar;
+        double lw, lh;
+        lock (configGate)
+        {
+            if (!hasPendingConfig) return;
+            hasPendingConfig = false;
+            parameters = pendingCfgParams;
+            light = pendingCfgLight;
+            nextQuality = pendingCfgQuality;
+            nextSolar = pendingCfgRealSolar;
+            lw = pendingCfgLogicalW;
+            lh = pendingCfgLogicalH;
+        }
+        lightTheme = light;
+        bool surfaceResized = false;
         if (nextQuality != textureQuality)
         {
             textureQuality = nextQuality;
             if (!isMoon && textureQuality == 0)
             {
-                cachedEarthDay4K = null;
-                cachedEarthClouds2K = null;
+                lock (CacheLock)
+                {
+                    cacheGeneration++;
+                    cachedEarthDay4K = null;
+                    cachedEarthClouds2K = null;
+                }
+            }
+            int targetW = !isMoon && textureQuality == 1 ? UltraRenderWidth : RenderWidth;
+            int targetH = !isMoon && textureQuality == 1 ? UltraRenderHeight : RenderHeight;
+            if (targetW != renderWidth || targetH != renderHeight)
+            {
+                AllocateWorkerBuffers(targetW, targetH);
+                surfaceResized = true;
             }
             EnsureTexturesRequested();
         }
-        bool nextSolar = !isMoon && earthRealSolar;
         if (nextSolar != realSolarSync)
         {
             realSolarSync = nextSolar;
@@ -275,9 +381,7 @@ internal sealed class Planet3DRenderer : IDisposable
                 solarLightingDirty = false;
             }
         }
-        double lw = Math.Max(64, logicalW);
-        double lh = Math.Max(64, logicalH);
-        bool geomChanged = parameters.Count != configuredCount ||
+        bool geomChanged = surfaceResized || parameters.Count != configuredCount ||
             Math.Abs(parameters.Size - configuredSize) > 0.001 ||
             Math.Abs(lw - configuredLogicalW) > 1.0 ||
             Math.Abs(lh - configuredLogicalH) > 1.0;
@@ -286,15 +390,40 @@ internal sealed class Planet3DRenderer : IDisposable
             configuredLogicalW = lw;
             configuredLogicalH = lh;
             RebuildGeometry(parameters);
+            clearAllBuffersAfterGeometry = true;
             if (realSolarSync) solarLightingDirty = true;
         }
         else if (light != configuredLight)
         {
             configuredLight = light;
-            // Clear leftover star pixels when switching Dark -> Light without rebuilding sphere geometry
-            if (light && stars.Length > 0) ClearStars();
+            // Clear leftover star pixels across all triple-buffer slots when switching Dark -> Light
+            if (light && stars.Length > 0) starClearCountdown = 3;
             UpdateSunLighting(curLx, curLy, curLz);
         }
+    }
+
+    internal void TryPresentOnUiThread()
+    {
+        if (disposed) return;
+        bool present = false;
+        lock (swapGate)
+        {
+            if (hasReadyFrame && readyWidth == uiBitmapWidth && readyHeight == uiBitmapHeight && readyBuf.Length == uiBuf.Length)
+            {
+                (uiBuf, readyBuf) = (readyBuf, uiBuf);
+                hasReadyFrame = false;
+                present = true;
+            }
+            else if (hasReadyFrame)
+            {
+                // Stale resolution frame from before 2K<->4K switch; discard safely.
+                hasReadyFrame = false;
+            }
+        }
+        if (!present) return;
+        pixelStream.Position = 0;
+        pixelStream.Write(uiBuf, 0, uiBuf.Length);
+        bitmap.Invalidate();
     }
 
     long lastSpinSampleTick;
@@ -433,7 +562,8 @@ internal sealed class Planet3DRenderer : IDisposable
 
                     if (gen == cacheGeneration && cachedEarthDay4K == null && cachedEarthDay2K == null)
                     {
-                        var fbDay = await LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_4096.jpg"), 1024, 512).ConfigureAwait(false);
+                        var fbDay = await LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_2048.jpg"), 1024, 512).ConfigureAwait(false)
+                            ?? await LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_4096.jpg"), 1024, 512).ConfigureAwait(false);
                         lock (CacheLock) { if (gen == cacheGeneration) cachedEarthDay2K = fbDay; }
                     }
                     if (gen == cacheGeneration && cachedEarthClouds2K == null && cachedEarthClouds1K == null)
@@ -462,7 +592,10 @@ internal sealed class Planet3DRenderer : IDisposable
                 try
                 {
                     var tDay = cachedEarthDay2K == null
-                        ? LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_atmos_4096.jpg"), 1024, 512)
+                        ? LoadRgbTextureWithFallbackAsync(
+                            Path.Combine(planetsDir, "earth_atmos_2048.jpg"),
+                            Path.Combine(planetsDir, "earth_atmos_4096.jpg"),
+                            1024, 512)
                         : Task.FromResult<RgbTexture?>(cachedEarthDay2K);
                     var tLights = cachedEarthLights == null
                         ? LoadRgbTextureAsync(Path.Combine(planetsDir, "earth_lights_2048.png"), 1024, 512)
@@ -489,6 +622,10 @@ internal sealed class Planet3DRenderer : IDisposable
             });
         }
     }
+
+    static async Task<RgbTexture?> LoadRgbTextureWithFallbackAsync(string primaryPath, string fallbackPath, uint targetW, uint targetH)
+        => await LoadRgbTextureAsync(primaryPath, targetW, targetH).ConfigureAwait(false)
+           ?? await LoadRgbTextureAsync(fallbackPath, targetW, targetH).ConfigureAwait(false);
 
     static async Task<RgbTexture?> LoadRgbTextureAsync(string path, uint targetW, uint targetH)
     {
@@ -586,8 +723,8 @@ internal sealed class Planet3DRenderer : IDisposable
         if (wideMode)
         {
             // Wide (pet) mode: stay anchored behind left countdown and strictly inside safe bounds so it never crowds the pet
-            cx = RenderWidth * 0.325f;
-            cy = RenderHeight * 0.5f;
+            cx = renderWidth * 0.325f;
+            cy = renderHeight * 0.5f;
             rDip = sz <= 1.0
                 ? (38.0 + (sz - 0.5) * 60.0)   // 0.5x -> 38 DIP, 1.0x -> 68 DIP
                 : (68.0 + (sz - 1.0) * 20.0);  // 1.8x -> 84 DIP (never invades right pet column)
@@ -595,8 +732,8 @@ internal sealed class Planet3DRenderer : IDisposable
         else if (sz <= 1.0)
         {
             // Compact (no-pet) mode <= 1.0x: centered full globe with clean breathing margin
-            cx = RenderWidth * 0.5f;
-            cy = RenderHeight * 0.5f;
+            cx = renderWidth * 0.5f;
+            cy = renderHeight * 0.5f;
             rDip = 38.0 + (sz - 0.5) * 60.0;   // 1.0x -> 68 DIP (100% visible)
         }
         else
@@ -606,11 +743,11 @@ internal sealed class Planet3DRenderer : IDisposable
             rDip = 68.0 + t * 48.0;              // 1.0x -> 68 DIP, 1.8x -> 116 DIP
             double haloPad = isMoon ? 1.055 : 1.095;
             double cyDip = Math.Max(configuredLogicalH * 0.5, rDip * haloPad + 10.0);
-            cx = RenderWidth * (0.50f + t * 0.14f);
-            cy = (float)(cyDip * (RenderHeight / configuredLogicalH));
+            cx = renderWidth * (0.50f + t * 0.14f);
+            cy = (float)(cyDip * (renderHeight / configuredLogicalH));
         }
-        float radiusX = (float)(rDip * (RenderWidth / configuredLogicalW));
-        float radiusY = (float)(rDip * (RenderHeight / configuredLogicalH));
+        float radiusX = (float)(rDip * (renderWidth / configuredLogicalW));
+        float radiusY = (float)(rDip * (renderHeight / configuredLogicalH));
         float haloRatio = isMoon ? 1.055f : 1.095f;
         float outerRX = radiusX * haloRatio;
         float outerRY = radiusY * haloRatio;
@@ -618,9 +755,9 @@ internal sealed class Planet3DRenderer : IDisposable
         float radiusMin = MathF.Min(radiusX, radiusY);
 
         int minX = Math.Max(0, (int)MathF.Floor(cx - outerRX - 1));
-        int maxX = Math.Min(RenderWidth - 1, (int)MathF.Ceiling(cx + outerRX + 1));
+        int maxX = Math.Min(renderWidth - 1, (int)MathF.Ceiling(cx + outerRX + 1));
         int minY = Math.Max(0, (int)MathF.Floor(cy - outerRY - 1));
-        int maxY = Math.Min(RenderHeight - 1, (int)MathF.Ceiling(cy + outerRY + 1));
+        int maxY = Math.Min(renderHeight - 1, (int)MathF.Ceiling(cy + outerRY + 1));
 
         int maxPixels = (maxX - minX + 1) * (maxY - minY + 1);
         if (lut.Length < maxPixels) lut = new SpherePixel[maxPixels];
@@ -634,7 +771,7 @@ internal sealed class Planet3DRenderer : IDisposable
         {
             float dy = (y + 0.5f - cy) * invRY;
             float dy2 = dy * dy;
-            int rowOff = y * RenderWidth * 4;
+            int rowOff = y * renderWidth * 4;
             for (int x = minX; x <= maxX; x++)
             {
                 float dx = (x + 0.5f - cx) * invRX;
@@ -687,8 +824,8 @@ internal sealed class Planet3DRenderer : IDisposable
         float minStarDistSq = (outerR + 5f) * (outerR + 5f);
         for (int i = 0; i < stars.Length; i++)
         {
-            int sx = 6 + rng.Next(RenderWidth - 12);
-            int sy = 6 + rng.Next(RenderHeight - 12);
+            int sx = 6 + rng.Next(renderWidth - 12);
+            int sy = 6 + rng.Next(renderHeight - 12);
             float ddx = sx - cx, ddy = sy - cy;
             if (ddx * ddx + ddy * ddy < minStarDistSq) continue;
             stars[i] = new StarDot
@@ -783,10 +920,15 @@ internal sealed class Planet3DRenderer : IDisposable
         }
     }
 
-    internal void StepAndRender(double now, double dt, double speed, double opacity, bool isDragging = false)
+    internal void StepAndRender(double now, double dt, double speed, double opacity, bool isDragging = false, bool allowPresent = true)
     {
         if (disposed) return;
 
+        // 1. Present latest completed background frame onto WriteableBitmap (<0.1ms on UI thread)
+        if (allowPresent) TryPresentOnUiThread();
+
+        // 2. Advance rotation & cloud drift cleanly on UI thread so drag-spin & inertia remain 0-latency
+        bool solarActive = !isMoon && (hasPendingConfig ? pendingCfgRealSolar : realSolarSync);
         if (!userSpinning)
         {
             // Silky exponential inertia damping (exact 地球2.html: pow(0.06, dt))
@@ -797,7 +939,7 @@ internal sealed class Planet3DRenderer : IDisposable
             if (MathF.Abs(velYaw) < 0.001f) velYaw = 0f;
             if (MathF.Abs(velPitch) < 0.001f) velPitch = 0f;
 
-            if (!isMoon && realSolarSync)
+            if (solarActive)
             {
                 ApplyGlobeRotation(velYaw * fdt, velPitch * fdt);
                 if (MathF.Abs(velYaw) < 0.18f && MathF.Abs(velPitch) < 0.18f)
@@ -832,16 +974,70 @@ internal sealed class Planet3DRenderer : IDisposable
                 pitch += (restPitch - pitch) * (1f - MathF.Exp(-1.6f * fdt));
         }
 
-        cloudDrift += dt * (realSolarSync ? 0.0075 : 0.0045) * speed;
+        cloudDrift += dt * (solarActive ? 0.0075 : 0.0045) * speed;
         if (cloudDrift >= 1.0) cloudDrift -= 1.0;
 
-        // Build globe orientation (axialRoll -> pitch -> yaw) and invert to map view-space normal -> planet local space
+        // Retry texture load if a prior load was invalidated by rapid effect switching (ReleaseUnusedCache race)
+        bool needsTextures = isMoon
+            ? (cachedMoon == null && !moonLoading)
+            : (textureQuality == 1
+                ? (cachedEarthDay4K == null && !earth4KLoading)
+                : (cachedEarthDay2K == null && !earth2KLoading));
+        if (needsTextures)
+        {
+            long tickNow = Environment.TickCount64;
+            if (tickNow - lastTextureRetryMs >= 1000)
+            {
+                lastTextureRetryMs = tickNow;
+                EnsureTexturesRequested();
+            }
+        }
+
+        // 3. Kick off asynchronous background rasterization if worker is idle (zero UI-thread stalls!)
+        if (Interlocked.CompareExchange(ref renderInFlight, 1, 0) != 0)
+            return;
+
         Quaternion orientation = Quaternion.Normalize(
             Quaternion.CreateFromAxisAngle(Vector3.UnitZ, axialRoll) *
             Quaternion.CreateFromAxisAngle(Vector3.UnitX, pitch) *
             Quaternion.CreateFromAxisAngle(Vector3.UnitY, yaw));
-        Quaternion inv = Quaternion.Conjugate(orientation);
-        Matrix4x4 mat = Matrix4x4.CreateFromQuaternion(inv);
+        Matrix4x4 mat = Matrix4x4.CreateFromQuaternion(Quaternion.Conjugate(orientation));
+        double snapCloudDrift = cloudDrift;
+        double snapNow = now;
+        double snapOpacity = opacity;
+        bool snapDragging = isDragging;
+
+        ThreadPool.QueueUserWorkItem(_ =>
+        {
+            try
+            {
+                if (disposed) return;
+                RenderFrameWorker(snapNow, mat, snapCloudDrift, snapOpacity, snapDragging);
+            }
+            catch { }
+            finally
+            {
+                Interlocked.Exchange(ref renderInFlight, 0);
+            }
+        });
+    }
+
+    void RenderFrameWorker(double now, Matrix4x4 mat, double snapCloudDrift, double opacity, bool isDragging)
+    {
+        if (disposed) return;
+        ApplyPendingConfigOnWorker();
+
+        if (clearAllBuffersAfterGeometry)
+        {
+            clearAllBuffersAfterGeometry = false;
+            Array.Clear(buffer, 0, buffer.Length);
+            starClearCountdown = 3;
+        }
+        else if (starClearCountdown > 0)
+        {
+            Array.Clear(buffer, 0, buffer.Length);
+            starClearCountdown--;
+        }
 
         // Real Solar Day/Night Sync: transform UTC subsolar direction from planet-local -> view-space via mat^T
         if (!isMoon && realSolarSync)
@@ -851,7 +1047,6 @@ internal sealed class Planet3DRenderer : IDisposable
             float ly = sLoc.X * mat.M21 + sLoc.Y * mat.M22 + sLoc.Z * mat.M23;
             float lz = sLoc.X * mat.M31 + sLoc.Y * mat.M32 + sLoc.Z * mat.M33;
             float diff = MathF.Abs(lx - curLx) + MathF.Abs(ly - curLy) + MathF.Abs(lz - curLz);
-            // Avoid running 45k MathF.Pow sun-lighting recomputations on the UI thread every 33ms during active drag.
             bool shouldUpdateLighting = solarLightingDirty ||
                 (!isDragging && diff > 0.0025f) ||
                 (isDragging && diff > 0.14f && now - lastDragLightingAt >= 0.12);
@@ -869,11 +1064,19 @@ internal sealed class Planet3DRenderer : IDisposable
         if (isMoon)
             RenderMoonFast(op, mat.M11, mat.M12, mat.M13, mat.M21, mat.M22, mat.M23, mat.M31, mat.M32, mat.M33);
         else
-            RenderEarthFast(op, mat.M11, mat.M12, mat.M13, mat.M21, mat.M22, mat.M23, mat.M31, mat.M32, mat.M33);
+            RenderEarthFast(op, snapCloudDrift, mat.M11, mat.M12, mat.M13, mat.M21, mat.M22, mat.M23, mat.M31, mat.M32, mat.M33);
 
-        pixelStream.Position = 0;
-        pixelStream.Write(buffer, 0, buffer.Length);
-        bitmap.Invalidate();
+        if (disposed) return;
+        lock (swapGate)
+        {
+            if (readyBuf.Length == buffer.Length)
+            {
+                (buffer, readyBuf) = (readyBuf, buffer);
+                readyWidth = renderWidth;
+                readyHeight = renderHeight;
+                hasReadyFrame = true;
+            }
+        }
     }
 
     void ClearStars()
@@ -882,14 +1085,14 @@ internal sealed class Planet3DRenderer : IDisposable
         {
             ref readonly var s = ref stars[i];
             if (s.X == 0 && s.Y == 0) continue;
-            int off = (s.Y * RenderWidth + s.X) * 4;
+            int off = (s.Y * renderWidth + s.X) * 4;
             WritePremul(off, 0, 0, 0, 0);
             if (s.Big)
             {
                 WritePremul(off - 4, 0, 0, 0, 0);
                 WritePremul(off + 4, 0, 0, 0, 0);
-                WritePremul(off - RenderWidth * 4, 0, 0, 0, 0);
-                WritePremul(off + RenderWidth * 4, 0, 0, 0, 0);
+                WritePremul(off - renderWidth * 4, 0, 0, 0, 0);
+                WritePremul(off + renderWidth * 4, 0, 0, 0, 0);
             }
         }
     }
@@ -902,15 +1105,15 @@ internal sealed class Planet3DRenderer : IDisposable
             if (s.X == 0 && s.Y == 0) continue;
             float tw = 0.48f + 0.52f * MathF.Sin(now * s.TwinkleSpd + s.Phase);
             float a = tw * 0.72f * op;
-            int off = (s.Y * RenderWidth + s.X) * 4;
+            int off = (s.Y * renderWidth + s.X) * 4;
             WritePremul(off, 0.90f * a, 0.96f * a, a, a);
             if (s.Big)
             {
                 float arm = a * 0.45f;
                 WritePremul(off - 4, 0.88f * arm, 0.94f * arm, arm, arm);
                 WritePremul(off + 4, 0.88f * arm, 0.94f * arm, arm, arm);
-                WritePremul(off - RenderWidth * 4, 0.88f * arm, 0.94f * arm, arm, arm);
-                WritePremul(off + RenderWidth * 4, 0.88f * arm, 0.94f * arm, arm, arm);
+                WritePremul(off - renderWidth * 4, 0.88f * arm, 0.94f * arm, arm, arm);
+                WritePremul(off + renderWidth * 4, 0.88f * arm, 0.94f * arm, arm, arm);
             }
         }
     }
@@ -954,7 +1157,7 @@ internal sealed class Planet3DRenderer : IDisposable
         return AcesToSrgb[idx];
     }
 
-    unsafe void RenderEarthFast(float op, float m11, float m12, float m13, float m21, float m22, float m23, float m31, float m32, float m33)
+    unsafe void RenderEarthFast(float op, double snapCloudDrift, float m11, float m12, float m13, float m21, float m22, float m23, float m31, float m32, float m33)
     {
         bool hiRes = textureQuality == 1;
         RgbTexture? dayTex = hiRes ? (cachedEarthDay4K ?? cachedEarthDay2K) : (cachedEarthDay2K ?? cachedEarthDay4K);
@@ -962,7 +1165,7 @@ internal sealed class Planet3DRenderer : IDisposable
         RgbTexture? lightsTex = cachedEarthLights;
         GrayTexture? specTex = cachedEarthSpec;
 
-        int cloudOff16 = (int)(cloudDrift * 65536.0) & 65535;
+        int cloudOff16 = (int)(snapCloudDrift * 65536.0) & 65535;
         const float inv255 = 1f / 255f;
         float[] s2l = SrgbToLinear;
 
@@ -980,20 +1183,26 @@ internal sealed class Planet3DRenderer : IDisposable
             int cldW = cloudsTex?.Width ?? 0, cldH = cloudsTex?.Height ?? 0, cldWMask = cloudsTex?.WidthMask ?? 0, cldShift = cloudsTex?.ShiftX ?? 0;
 
             int count = lutCount;
-            for (int i = 0; i < count; i++)
+            IntPtr dstAddr = (IntPtr)dst;
+            IntPtr lutAddr = (IntPtr)lutPtr;
+            void RenderRange(int start, int end)
             {
-                SpherePixel* p = lutPtr + i;
-                int off = p->BufferOffset;
-
-                if (!p->Inside)
+                byte* dstP = (byte*)dstAddr;
+                SpherePixel* lutP = (SpherePixel*)lutAddr;
+                for (int i = start; i < end; i++)
                 {
-                    float a = p->EdgeAlpha * op;
-                    dst[off] = (byte)(p->RimB * a * 255f + 0.5f);
-                    dst[off + 1] = (byte)(p->RimG * a * 255f + 0.5f);
-                    dst[off + 2] = (byte)(p->RimR * a * 255f + 0.5f);
-                    dst[off + 3] = (byte)(a * 255f + 0.5f);
-                    continue;
-                }
+                    SpherePixel* p = lutP + i;
+                    int off = p->BufferOffset;
+
+                    if (!p->Inside)
+                    {
+                        float a = p->EdgeAlpha * op;
+                        dstP[off] = (byte)(p->RimB * a * 255f + 0.5f);
+                        dstP[off + 1] = (byte)(p->RimG * a * 255f + 0.5f);
+                        dstP[off + 2] = (byte)(p->RimR * a * 255f + 0.5f);
+                        dstP[off + 3] = (byte)(a * 255f + 0.5f);
+                        continue;
+                    }
 
                 // Transform view-space normal into planet local space via 3x3 matrix
                 float nx = p->Nx, ny = p->Ny, nz = p->Nz;
@@ -1070,7 +1279,7 @@ internal sealed class Planet3DRenderer : IDisposable
                 }
                 else
                 {
-                    ProceduralEarthSample(u16 * (1f / 65536f), v16 * (1f / 65536f), (float)cloudDrift,
+                    ProceduralEarthSample(u16 * (1f / 65536f), v16 * (1f / 65536f), (float)snapCloudDrift,
                         out dr, out dg, out db, out specVal, out nightR, out cloudVal);
                     nightG = nightR * 0.72f;
                     nightB = nightR * 0.35f;
@@ -1165,10 +1374,27 @@ internal sealed class Planet3DRenderer : IDisposable
                 int rr = (int)(outR * 255f + 0.5f); if (rr > 255) rr = 255;
                 int aa = (int)(outA * 255f + 0.5f); if (aa > 255) aa = 255;
 
-                dst[off] = (byte)bb;
-                dst[off + 1] = (byte)gg;
-                dst[off + 2] = (byte)rr;
-                dst[off + 3] = (byte)aa;
+                dstP[off] = (byte)bb;
+                dstP[off + 1] = (byte)gg;
+                dstP[off + 2] = (byte)rr;
+                dstP[off + 3] = (byte)aa;
+                }
+            }
+
+            if (count >= 32000 && Environment.ProcessorCount >= 4)
+            {
+                int chunks = Math.Min(8, Environment.ProcessorCount);
+                int chunkSize = (count + chunks - 1) / chunks;
+                Parallel.For(0, chunks, c =>
+                {
+                    int s = c * chunkSize;
+                    int e = Math.Min(count, s + chunkSize);
+                    if (s < e) RenderRange(s, e);
+                });
+            }
+            else
+            {
+                RenderRange(0, count);
             }
         }
     }

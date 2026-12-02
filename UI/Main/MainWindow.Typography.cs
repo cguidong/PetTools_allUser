@@ -25,6 +25,9 @@ namespace OffWorkWidget.WinUI;
 
 public sealed partial class MainWindow
 {
+    double lastRestStatFont = double.NaN;
+    bool lastRestUnset, lastRestDark;
+
     void UpdateRestTypography()
     {
         bool unset = rest.Text == "未设置";
@@ -33,9 +36,15 @@ public sealed partial class MainWindow
         double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96d;
         double statFont = Math.Round(logicalSize * PhysicalScale * dpi) / dpi;
         bool dark = surface.RequestedTheme == ElementTheme.Dark;
-        rest.FontSize = statFont;
-        pay.FontSize = statFont;
-        earned.FontSize = statFont;
+        if (statFont == lastRestStatFont && unset == lastRestUnset && dark == lastRestDark &&
+            rest.FontSize == statFont && pay.FontSize == statFont && earned.FontSize == statFont)
+            return;
+        lastRestStatFont = statFont;
+        lastRestUnset = unset;
+        lastRestDark = dark;
+        if (rest.FontSize != statFont) rest.FontSize = statFont;
+        if (pay.FontSize != statFont) pay.FontSize = statFont;
+        if (earned.FontSize != statFont) earned.FontSize = statFont;
         UiTypography.SetWeight(rest, unset ? Microsoft.UI.Text.FontWeights.Normal : Microsoft.UI.Text.FontWeights.SemiBold, dark);
         UiTypography.SetWeight(pay, Microsoft.UI.Text.FontWeights.SemiBold, dark);
         UiTypography.SetWeight(earned, Microsoft.UI.Text.FontWeights.SemiBold, dark);
@@ -201,18 +210,45 @@ public sealed partial class MainWindow
         countdownStream?.SyncSlimMetrics(surface.RequestedTheme == ElementTheme.Dark);
     }
 
+    string? lastSalaryLayoutRestText, lastSalaryLayoutPayText, lastSalaryLayoutEarnedText;
+    double lastSalaryLayoutScale = double.NaN, lastSalaryLayoutDpi = double.NaN, lastSalaryLayoutEffScale = double.NaN;
+    bool lastSalaryLayoutShow, lastSalaryLayoutStealth, lastSalaryLayoutPetHidden, lastSalaryLayoutCompact;
+    int lastSalaryLayoutWinW, lastSalaryLayoutWinH;
+
     void UpdateSalaryLayout()
     {
         if (isDragging || disposed || petTransitionActive || stealthTransitionActive) return;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
+        double layoutScale = PhysicalScale;
+        bool showSalary = settings.ShowSalaryLayout && !EffectiveStealthMode;
+        bool petHidden = PetHidden;
+        bool compactPetless = UseCompactPetlessCard;
+        double effScale = EffectiveScale;
+        string restTxt = rest.Text ?? "", payTxt = pay.Text ?? "", earnedTxt = earned.Text ?? "";
+        var curWinSize = native.Size;
+        if (!layoutTransitionActive && !scalePreviewHostActive &&
+            lastSalaryLayoutShow == showSalary &&
+            lastSalaryLayoutStealth == EffectiveStealthMode &&
+            lastSalaryLayoutPetHidden == petHidden &&
+            lastSalaryLayoutCompact == compactPetless &&
+            lastSalaryLayoutScale == layoutScale &&
+            lastSalaryLayoutEffScale == effScale &&
+            lastSalaryLayoutDpi == dpi &&
+            lastSalaryLayoutWinW == curWinSize.Width &&
+            lastSalaryLayoutWinH == curWinSize.Height &&
+            (!showSalary || (lastSalaryLayoutRestText == restTxt && lastSalaryLayoutPayText == payTxt && lastSalaryLayoutEarnedText == earnedTxt)))
+            return;
+
         if (card.Child is Grid body)
         {
-            double layoutScale = PhysicalScale;
-            var margin = PetHidden ? new Thickness(20 * layoutScale, 18 * layoutScale, 20 * layoutScale, 18 * layoutScale) : new Thickness(20 * layoutScale, 18 * layoutScale, 6 * layoutScale, 18 * layoutScale);
+            double bodyVMargin = WidgetTypographyMetrics.Compute(effScale, layoutScale, dpi).BodyVerticalMargin;
+            double sidePadL = Math.Round(20 * layoutScale * dpi) / dpi;
+            double sidePadR = Math.Round((petHidden ? 20 : 6) * layoutScale * dpi) / dpi;
+            var margin = new Thickness(sidePadL, bodyVMargin, sidePadR, bodyVMargin);
             if (!body.Margin.Equals(margin)) body.Margin = margin;
-            double gap = 0;
-            if (body.ColumnSpacing != gap) body.ColumnSpacing = gap;
+            if (body.ColumnSpacing != 0) body.ColumnSpacing = 0;
         }
-        if (settings.ShowSalaryLayout && !EffectiveStealthMode)
+        if (showSalary)
         {
             // Measure the complete row, not the space left by the current window.
             // Extra-long amounts can expand the card without clipping the last glyph,
@@ -223,14 +259,14 @@ public sealed partial class MainWindow
                 page.Measure(new Windows.Foundation.Size(double.PositiveInfinity, double.PositiveInfinity));
                 widest = Math.Max(widest, page.DesiredSize.Width);
             }
-            double needed = Math.Ceiling((widest + 2 / (Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0)) * 3 / PhysicalScale + 144);
+            double needed = Math.Ceiling((widest + 2 / dpi) * 3 / layoutScale + 144);
             shownWidgetWidth = Math.Clamp(Math.Max(368, needed), 368, 396);
         }
         else
         {
             shownWidgetWidth = 368;
         }
-        double scale = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0 * PhysicalScale;
+        double scale = dpi * layoutScale;
         var size = new SizeInt32((int)Math.Ceiling(WidgetLogicalWidth * scale), (int)Math.Ceiling(WidgetLogicalHeight * scale));
         if (layoutTransitionActive)
         {
@@ -244,16 +280,28 @@ public sealed partial class MainWindow
         }
         if (native.Size.Width != size.Width || native.Size.Height != size.Height)
         {
-            double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
             int insetW = 0, insetH = 0;
             if (desktopSource.TryGetHostRenderBounds(out _, out _, out int previousW, out int previousH))
             {
                 insetW = Math.Max(0, native.Size.Width - previousW); insetH = Math.Max(0, native.Size.Height - previousH);
             }
-            SetRenderGeometry(Math.Max(1, size.Width - insetW), Math.Max(1, size.Height - insetH), dpi, PhysicalScale);
+            SetRenderGeometry(Math.Max(1, size.Width - insetW), Math.Max(1, size.Height - insetH), dpi, layoutScale);
             native.Resize(size);
             ClearTransparentHostBackground(); UpdateRenderViewport();
         }
+        lastSalaryLayoutShow = showSalary;
+        lastSalaryLayoutStealth = EffectiveStealthMode;
+        lastSalaryLayoutPetHidden = petHidden;
+        lastSalaryLayoutCompact = compactPetless;
+        lastSalaryLayoutScale = layoutScale;
+        lastSalaryLayoutEffScale = effScale;
+        lastSalaryLayoutDpi = dpi;
+        lastSalaryLayoutRestText = restTxt;
+        lastSalaryLayoutPayText = payTxt;
+        lastSalaryLayoutEarnedText = earnedTxt;
+        var updatedSize = native.Size;
+        lastSalaryLayoutWinW = updatedSize.Width;
+        lastSalaryLayoutWinH = updatedSize.Height;
     }
 
     void UpdateRenderViewport()

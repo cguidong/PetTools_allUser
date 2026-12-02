@@ -83,4 +83,82 @@ public sealed class GlassDirectGpuPolicyTests
             candidateSrcX: 200, candidateSrcY: 115,
             previousLayoutStamp: 1001UL, candidateLayoutStamp: 1001UL));
     }
+
+    [Fact]
+    public void ShouldReadbackDirectGpuMetrics_ThrottlesStationaryVideoWhileVerifyingFirstAndLayoutChanges()
+    {
+        // First DirectGPU frame always verifies once even if SampleMetrics is false
+        Assert.True(GlassDirectGpuPolicy.ShouldReadbackDirectGpuMetrics(
+            sampleMetricsRequested: false, isFirstDirectGpuFrame: true,
+            metricsIntervalElapsed: false, layoutChanged: false));
+
+        // Stationary video/scroll frame within 200ms metrics interval -> skip D3D11_MAP_READ stall
+        Assert.False(GlassDirectGpuPolicy.ShouldReadbackDirectGpuMetrics(
+            sampleMetricsRequested: true, isFirstDirectGpuFrame: false,
+            metricsIntervalElapsed: false, layoutChanged: false));
+
+        // Interval elapsed -> allow throttled metrics readback
+        Assert.True(GlassDirectGpuPolicy.ShouldReadbackDirectGpuMetrics(
+            sampleMetricsRequested: true, isFirstDirectGpuFrame: false,
+            metricsIntervalElapsed: true, layoutChanged: false));
+
+        // Layout changed (window switch) -> sample immediately when requested
+        Assert.True(GlassDirectGpuPolicy.ShouldReadbackDirectGpuMetrics(
+            sampleMetricsRequested: true, isFirstDirectGpuFrame: false,
+            metricsIntervalElapsed: false, layoutChanged: true));
+
+        // Fast drag (SampleMetrics=false) on subsequent frame -> never read back
+        Assert.False(GlassDirectGpuPolicy.ShouldReadbackDirectGpuMetrics(
+            sampleMetricsRequested: false, isFirstDirectGpuFrame: false,
+            metricsIntervalElapsed: true, layoutChanged: true));
+    }
+
+    [Fact]
+    public void IsInsideOpaqueCornerSafeBounds_AllowsMaximizedAndEdges_RejectsOnlyFourCorners()
+    {
+        // Maximized window has square corners -> right up to top-left (0,0) is safe
+        Assert.True(GlassDirectGpuPolicy.IsInsideOpaqueCornerSafeBounds(
+            0, 0, 1920, 1080, 0, 0, 400, 220, isMaximized: true, cornerInset: 12));
+
+        // Non-maximized window: flush along top edge (away from corners) is safe!
+        Assert.True(GlassDirectGpuPolicy.IsInsideOpaqueCornerSafeBounds(
+            100, 100, 1500, 900, 400, 100, 800, 320, isMaximized: false, cornerInset: 12));
+
+        // Non-maximized window: flush along right edge (middle Y) is safe!
+        Assert.True(GlassDirectGpuPolicy.IsInsideOpaqueCornerSafeBounds(
+            100, 100, 1500, 900, 1100, 300, 1500, 520, isMaximized: false, cornerInset: 12));
+
+        // Non-maximized window: intersecting top-left rounded corner square MUST be rejected
+        Assert.False(GlassDirectGpuPolicy.IsInsideOpaqueCornerSafeBounds(
+            100, 100, 1500, 900, 104, 104, 504, 324, isMaximized: false, cornerInset: 12));
+
+        // Non-maximized window: intersecting bottom-right rounded corner square MUST be rejected
+        Assert.False(GlassDirectGpuPolicy.IsInsideOpaqueCornerSafeBounds(
+            100, 100, 1500, 900, 1100, 684, 1496, 896, isMaximized: false, cornerInset: 12));
+    }
+
+    [Fact]
+    public void CanVerifyOpaqueForDirectGpu_AllowsForceOpaqueWgcOnlyWhenPresenterIgnoresAlpha()
+    {
+        // Win32/Electron/Chromium solid window writing RGB with A=0 (forceOpaqueWgc=true):
+        // Safe for VRAM DirectGPU ONLY when CompositionDrawingSurface uses DirectXAlphaMode.Ignore
+        Assert.True(GlassDirectGpuPolicy.CanVerifyOpaqueForDirectGpu(
+            requiresAlpha: false, cornerOnlyTransparent: false, forceOpaqueWgc: true,
+            presenterIgnoresAlpha: true, blackOverlay: false, isFloatingToolOverlay: false, isKnownOverlay: false));
+
+        // Premultiplied fallback surface MUST reject forceOpaqueWgc from DirectGPU to prevent black/white flash
+        Assert.False(GlassDirectGpuPolicy.CanVerifyOpaqueForDirectGpu(
+            requiresAlpha: false, cornerOnlyTransparent: false, forceOpaqueWgc: true,
+            presenterIgnoresAlpha: false, blackOverlay: false, isFloatingToolOverlay: false, isKnownOverlay: false));
+
+        // Rounded corner-only transparency qualifies when not an overlay
+        Assert.True(GlassDirectGpuPolicy.CanVerifyOpaqueForDirectGpu(
+            requiresAlpha: true, cornerOnlyTransparent: true, forceOpaqueWgc: false,
+            presenterIgnoresAlpha: true, blackOverlay: false, isFloatingToolOverlay: false, isKnownOverlay: false));
+
+        // Overlays never qualify
+        Assert.False(GlassDirectGpuPolicy.CanVerifyOpaqueForDirectGpu(
+            requiresAlpha: false, cornerOnlyTransparent: false, forceOpaqueWgc: false,
+            presenterIgnoresAlpha: true, blackOverlay: true, isFloatingToolOverlay: false, isKnownOverlay: false));
+    }
 }

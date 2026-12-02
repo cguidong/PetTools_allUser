@@ -29,9 +29,16 @@ public sealed partial class MainWindow
     readonly List<Line> constLines = new();
 
     // #2 Orbital Light Rings
-    sealed class OrbitSat { public int Ring; public double Ang, Speed, R; public required Ellipse Halo, Core; }
+    sealed class OrbitSat { public int Ring; public double Ang, Speed, R; public required Ellipse Halo, Core; public required TranslateTransform HaloMove, CoreMove; }
     readonly List<Ellipse> orbitRings = new();
+    readonly List<CompositeTransform> orbitRingTransforms = new();
+    double orbitLastW = -1, orbitLastH = -1;
     readonly List<OrbitSat> orbitSats = new();
+    static readonly double[] OrbitTiltsRad = { -15.0 * Math.PI / 180.0, 17.5 * Math.PI / 180.0 };
+    static readonly double[] AuroraBaseRatios = { 0.26, 0.40, 0.33 };
+    static readonly double[] AuroraSpeeds = { 0.72, 0.54, 0.88 };
+    static readonly double[] AuroraAmps = { 13, 17, 11 };
+    static readonly double[] FwHues = { 36, 332, 195, 278 };
 
     // #9 Aurora Curtains
     readonly List<Polygon> auroraRibbons = new();
@@ -41,7 +48,7 @@ public sealed partial class MainWindow
     readonly List<MeteorItem> meteorItems = new();
 
     // #12 Flowing Stardust River
-    sealed class SandDot { public double U, Off, R, Speed, Phase; public int Band; public required Ellipse Dot; }
+    sealed class SandDot { public double U, Off, R, Speed, Phase; public int Band; public required Ellipse Dot; public required TranslateTransform Move; }
     readonly List<Polyline> sandCurves = new();
     readonly List<SandDot> sandDots = new();
 
@@ -54,10 +61,11 @@ public sealed partial class MainWindow
     Image? planetImage;
 
     // #17 Silk-Trail Fireworks
-    sealed class FwRocket { public double X, Y, TargetY, Vy, Hue; public required Line Trail; }
-    sealed class FwSpark { public double X, Y, Px, Py, Vx, Vy, Alpha, Hue; public required Line Trail; }
+    sealed class FwRocket { public double X, Y, TargetY, Vy, Hue; public required Line Trail; public required SolidColorBrush Brush; }
+    sealed class FwSpark { public double X, Y, Px, Py, Vx, Vy, Alpha, Hue; public required Line Trail; public required SolidColorBrush Brush; }
     readonly List<FwRocket> fwRockets = new();
     readonly List<FwSpark> fwSparks = new();
+    readonly Stack<(Line Line, SolidColorBrush Brush)> fwLinePool = new();
     double fwCooldown;
 
     // #20 Butterfly Dance (translucent Morpho blue & golden amber 3D flapping butterflies + pollen)
@@ -68,13 +76,16 @@ public sealed partial class MainWindow
         public required CompositeTransform BodyTransform;
         public required ScaleTransform WingFlap;
         public required Ellipse Pollen;
+        public required TranslateTransform PollenMove;
         public double PollenX, PollenY, PollenAlpha;
     }
     readonly List<ButterflyItem> butterflyItems = new();
 
     // #22 Prismatic Sunbeams
-    sealed class PrismMote { public double X, Y, Vx, Vy, R, Phase, Hue; public required Ellipse Dot; }
+    sealed class PrismMote { public double X, Y, Vx, Vy, R, Phase, Hue; public required Ellipse Dot; public required TranslateTransform Move; }
     readonly List<Polygon> prismRays = new();
+    readonly List<TranslateTransform> prismRayMoves = new();
+    double prismLastW = -1, prismLastH = -1;
     readonly List<PrismMote> prismMotes = new();
 
     void StartRedesignedEffect(int effect, EffectParameters parameters, double width, double height)
@@ -99,6 +110,8 @@ public sealed partial class MainWindow
                 planetImage.Width = lw;
                 planetImage.Height = lh;
                 planetRenderer.UpdateConfig(parameters, light, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
+                if (!ReferenceEquals(planetImage.Source, planetRenderer.Bitmap))
+                    planetImage.Source = planetRenderer.Bitmap;
                 UpdateTextTransition();
                 UpdateStatsTransition();
                 return;
@@ -142,7 +155,8 @@ public sealed partial class MainWindow
         foreach (var el in redesignedElements) ambientEffects.Children.Remove(el);
         redesignedElements.Clear();
         constNodes.Clear(); constLines.Clear();
-        orbitRings.Clear(); orbitSats.Clear();
+        orbitRings.Clear(); orbitRingTransforms.Clear(); orbitSats.Clear();
+        orbitLastW = orbitLastH = -1;
         auroraRibbons.Clear();
         meteorItems.Clear();
         sandCurves.Clear(); sandDots.Clear();
@@ -160,9 +174,10 @@ public sealed partial class MainWindow
         planetImage = null;
         UpdateTextTransition();
         UpdateStatsTransition();
-        fwRockets.Clear(); fwSparks.Clear();
+        fwRockets.Clear(); fwSparks.Clear(); fwLinePool.Clear();
         butterflyItems.Clear();
-        prismRays.Clear(); prismMotes.Clear();
+        prismRays.Clear(); prismRayMoves.Clear(); prismMotes.Clear();
+        prismLastW = prismLastH = -1;
     }
 
     void AddRedesigned(UIElement el)
@@ -235,20 +250,23 @@ public sealed partial class MainWindow
 
     void InitOrbitRings(double w, double h, bool light)
     {
+        orbitLastW = orbitLastH = -1;
         Color[] ringCols = light
             ? new[] { Color.FromArgb(62, 68, 118, 226), Color.FromArgb(56, 126, 86, 218) }
             : new[] { Color.FromArgb(72, 135, 210, 255), Color.FromArgb(64, 196, 155, 255) };
         double[] tilts = { -15.0, 17.5 };
         for (int i = 0; i < 2; i++)
         {
+            var tx = new CompositeTransform { Rotation = tilts[i] };
             var ell = new Ellipse
             {
                 Stroke = new SolidColorBrush(ringCols[i]),
                 StrokeThickness = 1.0,
                 RenderTransformOrigin = new Point(0.5, 0.5),
-                RenderTransform = new RotateTransform { Angle = tilts[i] }
+                RenderTransform = tx
             };
             orbitRings.Add(ell);
+            orbitRingTransforms.Add(tx);
             AddRedesigned(ell);
         }
         int satCount = Math.Clamp(redesignedParams.Count / 5, 3, 6);
@@ -262,8 +280,10 @@ public sealed partial class MainWindow
                 ? (ring == 0 ? Color.FromArgb(70, 68, 118, 226) : Color.FromArgb(65, 126, 86, 218))
                 : (ring == 0 ? Color.FromArgb(85, 120, 205, 255) : Color.FromArgb(80, 190, 145, 255));
             double r = (2.2 + (i % 2) * 0.9) * redesignedParams.Size;
-            var halo = new Ellipse { Width = r * 5.2, Height = r * 5.2, Fill = new SolidColorBrush(haloCol) };
-            var core = new Ellipse { Width = r * 2.0, Height = r * 2.0, Fill = new SolidColorBrush(col) };
+            var haloMove = new TranslateTransform();
+            var coreMove = new TranslateTransform();
+            var halo = new Ellipse { Width = r * 5.2, Height = r * 5.2, Fill = new SolidColorBrush(haloCol), RenderTransform = haloMove };
+            var core = new Ellipse { Width = r * 2.0, Height = r * 2.0, Fill = new SolidColorBrush(col), RenderTransform = coreMove };
             AddRedesigned(halo);
             AddRedesigned(core);
             orbitSats.Add(new OrbitSat
@@ -271,7 +291,7 @@ public sealed partial class MainWindow
                 Ring = ring,
                 Ang = i * (Math.PI * 2.0 / satCount),
                 Speed = (ring == 0 ? 0.85 : -0.68),
-                R = r, Halo = halo, Core = core
+                R = r, Halo = halo, Core = core, HaloMove = haloMove, CoreMove = coreMove
             });
         }
     }
@@ -343,12 +363,14 @@ public sealed partial class MainWindow
         {
             int band = i % 2;
             double r = (1.1 + Random.Shared.NextDouble() * 1.7) * redesignedParams.Size;
+            var move = new TranslateTransform();
             var dot = new Ellipse
             {
                 Width = r * 2, Height = r * 2,
                 Fill = new SolidColorBrush(band == 0
                     ? (light ? Color.FromArgb(220, 38, 122, 218) : Color.FromArgb(240, 175, 232, 255))
-                    : (light ? Color.FromArgb(215, 122, 82, 214) : Color.FromArgb(235, 225, 192, 255)))
+                    : (light ? Color.FromArgb(215, 122, 82, 214) : Color.FromArgb(235, 225, 192, 255))),
+                RenderTransform = move
             };
             AddRedesigned(dot);
             sandDots.Add(new SandDot
@@ -359,13 +381,14 @@ public sealed partial class MainWindow
                 R = r,
                 Speed = 0.08 + Random.Shared.NextDouble() * 0.07,
                 Phase = Random.Shared.NextDouble() * 6.28,
-                Dot = dot
+                Dot = dot, Move = move
             });
         }
     }
 
     void InitPrismSunbeams(double w, double h, bool light)
     {
+        prismLastW = prismLastH = -1;
         Color[] midCols = light
             ? new[] { Color.FromArgb(48, 90, 195, 255), Color.FromArgb(48, 255, 150, 210), Color.FromArgb(46, 255, 196, 88) }
             : new[] { Color.FromArgb(38, 145, 225, 255), Color.FromArgb(36, 255, 195, 240), Color.FromArgb(34, 255, 232, 165) };
@@ -375,8 +398,10 @@ public sealed partial class MainWindow
             grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, midCols[i].R, midCols[i].G, midCols[i].B), Offset = 0 });
             grad.GradientStops.Add(new GradientStop { Color = midCols[i], Offset = 0.5 });
             grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, midCols[i].R, midCols[i].G, midCols[i].B), Offset = 1 });
-            var ray = new Polygon { Fill = grad };
+            var move = new TranslateTransform();
+            var ray = new Polygon { Fill = grad, RenderTransform = move };
             prismRays.Add(ray);
+            prismRayMoves.Add(move);
             AddRedesigned(ray);
         }
         int moteCount = Math.Clamp(redesignedParams.Count + 6, 12, 24);
@@ -384,17 +409,19 @@ public sealed partial class MainWindow
         {
             double hue = (i * 47) % 360;
             double r = (1.6 + Random.Shared.NextDouble() * 2.2) * redesignedParams.Size;
+            var move = new TranslateTransform();
             var dot = new Ellipse
             {
                 Width = r * 2.4, Height = r * 2.4,
-                Fill = new SolidColorBrush(HslToColor(hue, 0.92, light ? 0.56 : 0.80, 220))
+                Fill = new SolidColorBrush(HslToColor(hue, 0.92, light ? 0.56 : 0.80, 220)),
+                RenderTransform = move
             };
             AddRedesigned(dot);
             prismMotes.Add(new PrismMote
             {
                 X = Random.Shared.NextDouble() * w, Y = Random.Shared.NextDouble() * h,
                 Vx = 6 + Random.Shared.NextDouble() * 9, Vy = -5 - Random.Shared.NextDouble() * 8,
-                R = r, Phase = Random.Shared.NextDouble() * 6.28, Hue = hue, Dot = dot
+                R = r, Phase = Random.Shared.NextDouble() * 6.28, Hue = hue, Dot = dot, Move = move
             });
         }
     }
@@ -413,12 +440,19 @@ public sealed partial class MainWindow
             return;
         }
 
+        // Present ready background frames immediately on VSync (zero-latency upload, <0.1ms)
+        if ((!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging)
+        {
+            if (redesignedEffect == 13) magmaRenderer?.TryPresentOnUiThread();
+            else if (redesignedEffect is 25 or 26) planetRenderer?.TryPresentOnUiThread();
+        }
+
         double now = elapsed.Elapsed.TotalSeconds;
         bool isHeavy3D = redesignedEffect is 13 or 25 or 26;
         bool activeDrag = isDragging && dragMoved;
         double targetInterval = GetAdaptiveEffectFrameInterval(isHeavy3D, activeDrag, out int targetFps);
-        if (now + 0.0015 < redesignedNextFrame) return;
-        double dt = Math.Clamp(now - redesignedLastFrame, 0.001, 0.05);
+        if (now + GetAdaptiveEffectPacingTolerance(targetInterval) < redesignedNextFrame) return;
+        double dt = EffectFrameRatePolicy.ComputeSafeDeltaTime(now - redesignedLastFrame, desktopSource?.ExactDisplayRefreshHz ?? 60.0, 0.05);
         redesignedLastFrame = now;
         redesignedNextFrame = Math.Max(redesignedNextFrame + targetInterval, now + targetInterval * 0.5);
         long frameWorkStart = StartAdaptiveEffectFrameSample();
@@ -531,38 +565,41 @@ public sealed partial class MainWindow
     {
         double cx = w * 0.5 + redesignedFocusX * 16.0, cy = h * 0.48 + redesignedFocusY * 10.0;
         if (inside) speed *= 1.35;
-        double[] rxs = { w * 0.39, w * 0.34 };
-        double[] rys = { h * 0.26, h * 0.22 };
-        double[] tiltsRad = { -15.0 * Math.PI / 180.0, 17.5 * Math.PI / 180.0 };
+        double rx0 = w * 0.39, rx1 = w * 0.34;
+        double ry0 = h * 0.26, ry1 = h * 0.22;
+        bool resized = Math.Abs(w - orbitLastW) > 0.5 || Math.Abs(h - orbitLastH) > 0.5;
+        if (resized) { orbitLastW = w; orbitLastH = h; }
 
         for (int i = 0; i < orbitRings.Count; i++)
         {
+            double rx = i == 0 ? rx0 : rx1;
+            double ry = i == 0 ? ry0 : ry1;
             var ell = orbitRings[i];
-            ell.Width = rxs[i] * 2; ell.Height = rys[i] * 2;
+            if (resized) { ell.Width = rx * 2; ell.Height = ry * 2; }
             ell.Opacity = op;
-            Canvas.SetLeft(ell, cx - rxs[i]);
-            Canvas.SetTop(ell, cy - rys[i]);
+            var tx = orbitRingTransforms[i];
+            tx.TranslateX = cx - rx;
+            tx.TranslateY = cy - ry;
         }
         foreach (var sat in orbitSats)
         {
             sat.Ang += sat.Speed * speed * dt;
-            double rx = rxs[sat.Ring], ry = rys[sat.Ring], tilt = tiltsRad[sat.Ring];
+            double rx = sat.Ring == 0 ? rx0 : rx1;
+            double ry = sat.Ring == 0 ? ry0 : ry1;
+            double tilt = OrbitTiltsRad[sat.Ring];
             double lx = Math.Cos(sat.Ang) * rx, ly = Math.Sin(sat.Ang) * ry;
             double x = cx + lx * Math.Cos(tilt) - ly * Math.Sin(tilt);
             double y = cy + lx * Math.Sin(tilt) + ly * Math.Cos(tilt);
             sat.Halo.Opacity = op; sat.Core.Opacity = op;
-            Canvas.SetLeft(sat.Halo, x - sat.Halo.Width * 0.5);
-            Canvas.SetTop(sat.Halo, y - sat.Halo.Height * 0.5);
-            Canvas.SetLeft(sat.Core, x - sat.Core.Width * 0.5);
-            Canvas.SetTop(sat.Core, y - sat.Core.Height * 0.5);
+            sat.HaloMove.X = x - sat.Halo.Width * 0.5;
+            sat.HaloMove.Y = y - sat.Halo.Height * 0.5;
+            sat.CoreMove.X = x - sat.Core.Width * 0.5;
+            sat.CoreMove.Y = y - sat.Core.Height * 0.5;
         }
     }
 
     void StepAuroraCurtains(double now, double w, double h, double speed, double op)
     {
-        double[] baseYs = { h * 0.26, h * 0.40, h * 0.33 };
-        double[] speeds = { 0.72, 0.54, 0.88 };
-        double[] amps = { 13, 17, 11 };
         for (int i = 0; i < auroraRibbons.Count; i++)
         {
             const int steps = 16;
@@ -574,10 +611,13 @@ public sealed partial class MainWindow
                 for (int k = 0; k < total; k++) pts.Add(default);
                 auroraRibbons[i].Points = pts;
             }
+            double baseY = h * AuroraBaseRatios[i];
+            double spd = AuroraSpeeds[i];
+            double amp = AuroraAmps[i];
             for (int s = 0; s <= steps; s++)
             {
                 double x = w * s / steps;
-                double y = baseYs[i] + redesignedFocusY * 10.0 + Math.Sin(x * 0.022 + now * speeds[i] * speed + i * 1.7 + redesignedFocusX * 1.4) * (amps[i] + Math.Abs(redesignedFocusX) * 5.0);
+                double y = baseY + redesignedFocusY * 10.0 + Math.Sin(x * 0.022 + now * spd * speed + i * 1.7 + redesignedFocusX * 1.4) * (amp + Math.Abs(redesignedFocusX) * 5.0);
                 pts[s] = new Point(x, y);
             }
             pts[steps + 1] = new Point(w, 0);
@@ -657,31 +697,70 @@ public sealed partial class MainWindow
             double edge = Math.Sin(d.U * Math.PI);
             double tw = 0.45 + 0.55 * Math.Sin(now * 3.0 + d.Phase);
             d.Dot.Opacity = Math.Clamp(edge * tw * op, 0, 1);
-            Canvas.SetLeft(d.Dot, x - d.R);
-            Canvas.SetTop(d.Dot, y - d.R);
+            d.Move.X = x - d.R;
+            d.Move.Y = y - d.R;
+        }
+    }
+
+    (Line Line, SolidColorBrush Brush) RentFwLine(double thickness, Color color)
+    {
+        if (fwLinePool.Count > 0)
+        {
+            var item = fwLinePool.Pop();
+            item.Line.StrokeThickness = thickness;
+            item.Brush.Color = color;
+            item.Line.Visibility = Visibility.Visible;
+            return item;
+        }
+        var brush = new SolidColorBrush(color);
+        var line = new Line
+        {
+            StrokeThickness = thickness,
+            StrokeStartLineCap = PenLineCap.Round,
+            StrokeEndLineCap = PenLineCap.Round,
+            Stroke = brush
+        };
+        AddRedesigned(line);
+        return (line, brush);
+    }
+
+    void ReturnFwLine(Line line, SolidColorBrush brush)
+    {
+        if (fwLinePool.Count < 72)
+        {
+            line.Visibility = Visibility.Collapsed;
+            line.Opacity = 0;
+            fwLinePool.Push((line, brush));
+        }
+        else
+        {
+            ambientEffects.Children.Remove(line);
+            redesignedElements.Remove(line);
         }
     }
 
     void StepFireworks(double now, double dt, double w, double h, double speed, double op, bool light, Point pointer, bool inside)
     {
         fwCooldown -= dt * speed;
-        if (fwCooldown <= 0 && fwRockets.Count < 2 && fwSparks.Count < 48)
+        Point? clickPt = ambientClick;
+        bool clickedBurst = clickPt.HasValue;
+        if (clickedBurst) ambientClick = null;
+        if ((clickedBurst || fwCooldown <= 0) && fwRockets.Count < 3 && fwSparks.Count < 64)
         {
-            fwCooldown = 0.92;
-            double x = inside
-                ? Math.Clamp(pointer.X + (Random.Shared.NextDouble() - 0.5) * 44.0, 22, Math.Max(22, w - 22))
-                : (Random.Shared.NextDouble() < 0.5
-                    ? (w * 0.14 + Random.Shared.NextDouble() * w * 0.22)
-                    : (w * 0.64 + Random.Shared.NextDouble() * w * 0.22));
-            double[] hues = { 36, 332, 195, 278 };
-            double hue = hues[Random.Shared.Next(hues.Length)];
-            var trail = new Line
-            {
-                StrokeThickness = 1.6, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
-                Stroke = new SolidColorBrush(HslToColor(hue, 0.92, light ? 0.46 : 0.78, 210))
-            };
-            AddRedesigned(trail);
-            fwRockets.Add(new FwRocket { X = x, Y = h + 4, TargetY = h * (0.16 + Random.Shared.NextDouble() * 0.30), Vy = 165, Hue = hue, Trail = trail });
+            if (!clickedBurst) fwCooldown = 0.92;
+            double x = clickedBurst
+                ? Math.Clamp(clickPt!.Value.X, 18, Math.Max(18, w - 18))
+                : (inside
+                    ? Math.Clamp(pointer.X + (Random.Shared.NextDouble() - 0.5) * 44.0, 22, Math.Max(22, w - 22))
+                    : (Random.Shared.NextDouble() < 0.5
+                        ? (w * 0.14 + Random.Shared.NextDouble() * w * 0.22)
+                        : (w * 0.64 + Random.Shared.NextDouble() * w * 0.22)));
+            double targetY = clickedBurst
+                ? Math.Clamp(clickPt!.Value.Y, 18, Math.Max(24, h * 0.72))
+                : h * (0.16 + Random.Shared.NextDouble() * 0.30);
+            double hue = FwHues[Random.Shared.Next(FwHues.Length)];
+            var (trail, brush) = RentFwLine(1.6, HslToColor(hue, 0.92, light ? 0.46 : 0.78, 210));
+            fwRockets.Add(new FwRocket { X = x, Y = clickedBurst ? targetY + 2 : h + 4, TargetY = targetY, Vy = 165, Hue = hue, Trail = trail, Brush = brush });
         }
         for (int i = fwRockets.Count - 1; i >= 0; i--)
         {
@@ -692,21 +771,15 @@ public sealed partial class MainWindow
             rk.Trail.Opacity = op;
             if (rk.Y <= rk.TargetY)
             {
-                ambientEffects.Children.Remove(rk.Trail);
-                redesignedElements.Remove(rk.Trail);
+                ReturnFwLine(rk.Trail, rk.Brush);
                 int count = Math.Clamp(redesignedParams.Count, 12, 20);
                 for (int k = 0; k < count; k++)
                 {
                     double a = (k / (double)count) * Math.PI * 2.0 + (Random.Shared.NextDouble() - 0.5) * 0.15;
                     double sp = (52 + Random.Shared.NextDouble() * 68) * redesignedParams.Size;
                     double shue = rk.Hue + (k % 2 == 0 ? 0 : 28);
-                    var sl = new Line
-                    {
-                        StrokeThickness = 1.7, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round,
-                        Stroke = new SolidColorBrush(HslToColor(shue, 0.95, light ? 0.46 : 0.74, 240))
-                    };
-                    AddRedesigned(sl);
-                    fwSparks.Add(new FwSpark { X = rk.X, Y = rk.Y, Px = rk.X, Py = rk.Y, Vx = Math.Cos(a) * sp, Vy = Math.Sin(a) * sp, Alpha = 1.0, Hue = shue, Trail = sl });
+                    var (sl, sb) = RentFwLine(1.7, HslToColor(shue, 0.95, light ? 0.46 : 0.74, 240));
+                    fwSparks.Add(new FwSpark { X = rk.X, Y = rk.Y, Px = rk.X, Py = rk.Y, Vx = Math.Cos(a) * sp, Vy = Math.Sin(a) * sp, Alpha = 1.0, Hue = shue, Trail = sl, Brush = sb });
                 }
                 fwRockets.RemoveAt(i);
             }
@@ -721,8 +794,7 @@ public sealed partial class MainWindow
             sp.Alpha -= 0.92 * speed * dt;
             if (sp.Alpha <= 0.03)
             {
-                ambientEffects.Children.Remove(sp.Trail);
-                redesignedElements.Remove(sp.Trail);
+                ReturnFwLine(sp.Trail, sp.Brush);
                 fwSparks.RemoveAt(i);
                 continue;
             }
@@ -735,20 +807,26 @@ public sealed partial class MainWindow
 
     void StepPrismSunbeams(double now, double dt, double w, double h, double speed, double op, Point pointer, bool inside)
     {
+        bool resized = Math.Abs(w - prismLastW) > 0.5 || Math.Abs(h - prismLastH) > 0.5;
+        if (resized) { prismLastW = w; prismLastH = h; }
         for (int i = 0; i < prismRays.Count; i++)
         {
             double shift = Math.Sin(now * 0.55 * speed + i * 2.1) * 26.0 + redesignedFocusX * 28.0;
-            double bx = w * (0.20 + i * 0.28) + shift;
-            var pts = prismRays[i].Points;
-            if (pts == null || pts.Count != 4)
+            if (resized || prismRays[i].Points == null || prismRays[i].Points.Count != 4)
             {
-                pts = new PointCollection { default, default, default, default };
-                prismRays[i].Points = pts;
+                double bx = w * (0.20 + i * 0.28);
+                var pts = prismRays[i].Points;
+                if (pts == null || pts.Count != 4)
+                {
+                    pts = new PointCollection { default, default, default, default };
+                    prismRays[i].Points = pts;
+                }
+                pts[0] = new Point(bx - 18, 0);
+                pts[1] = new Point(bx + 22, 0);
+                pts[2] = new Point(bx + 82, h);
+                pts[3] = new Point(bx + 32, h);
             }
-            pts[0] = new Point(bx - 18, 0);
-            pts[1] = new Point(bx + 22, 0);
-            pts[2] = new Point(bx + 82, h);
-            pts[3] = new Point(bx + 32, h);
+            prismRayMoves[i].X = shift;
             prismRays[i].Opacity = op;
         }
         foreach (var m in prismMotes)
@@ -769,8 +847,8 @@ public sealed partial class MainWindow
             if (m.Y < -8) { m.Y = h + 8; m.X = Random.Shared.NextDouble() * w; }
             double tw = 0.25 + 0.75 * Math.Pow(0.5 + 0.5 * Math.Sin(now * 2.2 + m.Phase), 2);
             m.Dot.Opacity = Math.Clamp(tw * 0.8 * op, 0, 1);
-            Canvas.SetLeft(m.Dot, m.X - m.R);
-            Canvas.SetTop(m.Dot, m.Y - m.R);
+            m.Move.X = m.X - m.R;
+            m.Move.Y = m.Y - m.R;
         }
     }
 
@@ -833,13 +911,15 @@ public sealed partial class MainWindow
             var bodyTx = new CompositeTransform { CenterX = 13, CenterY = 10, ScaleX = scale, ScaleY = scale };
             root.RenderTransform = bodyTx;
 
+            var pollenMove = new TranslateTransform();
             var pollen = new Ellipse
             {
                 Width = 3.2,
                 Height = 3.2,
                 Fill = new SolidColorBrush(innerColor),
                 Opacity = 0,
-                IsHitTestVisible = false
+                IsHitTestVisible = false,
+                RenderTransform = pollenMove
             };
             AddRedesigned(pollen);
             AddRedesigned(root);
@@ -858,6 +938,7 @@ public sealed partial class MainWindow
                 BodyTransform = bodyTx,
                 WingFlap = wingFlap,
                 Pollen = pollen,
+                PollenMove = pollenMove,
                 PollenX = bx,
                 PollenY = by,
                 PollenAlpha = 0
@@ -902,8 +983,8 @@ public sealed partial class MainWindow
             b.WingFlap.ScaleX = flap;
 
             b.BodyTransform.Rotation = (b.Ang + Math.PI * 0.5) * (180.0 / Math.PI);
-            Canvas.SetLeft(b.Root, b.X - 13);
-            Canvas.SetTop(b.Root, b.Y - 10);
+            b.BodyTransform.TranslateX = b.X - 13;
+            b.BodyTransform.TranslateY = b.Y - 10;
             b.Root.Opacity = op * 0.92;
 
             // Soft trailing pollen sparkle
@@ -918,8 +999,8 @@ public sealed partial class MainWindow
             {
                 b.PollenY += dt * 8.0;
             }
-            Canvas.SetLeft(b.Pollen, b.PollenX - 1.6);
-            Canvas.SetTop(b.Pollen, b.PollenY - 1.6);
+            b.PollenMove.X = b.PollenX - 1.6;
+            b.PollenMove.Y = b.PollenY - 1.6;
             b.Pollen.Opacity = Math.Max(0, b.PollenAlpha) * op * 0.65;
         }
     }
@@ -938,23 +1019,17 @@ public sealed partial class MainWindow
         AddRedesigned(magmaImage);
     }
 
-    double lastDragHeavyEffectSec = -1;
-
     void StepMagmaAsteroidRing(double now, double dt, double w, double h, double speed, double op, bool light, Point pointer, bool inside)
     {
         if (magmaRenderer == null || magmaImage == null) return;
         if (minimalIdleActive || windowSleepPaused) return;
-        if (isDragging)
-        {
-            if (desktopSource.UploadedAtlasThisFrame || now - lastDragHeavyEffectSec < 0.033) return;
-            lastDragHeavyEffectSec = now;
-        }
         if (Math.Abs(magmaImage.Width - w) > 0.5 || Math.Abs(magmaImage.Height - h) > 0.5)
         {
             magmaImage.Width = w;
             magmaImage.Height = h;
         }
-        magmaRenderer.StepAndPresent(now, dt, w, h, speed, op, pointer, inside);
+        bool allowPresent = (!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging;
+        magmaRenderer.StepAndPresent(now, dt, w, h, speed, op, pointer, inside, allowPresent);
     }
 
     void InitPlanet3D(bool moon, double w, double h, bool light)
@@ -979,12 +1054,8 @@ public sealed partial class MainWindow
     {
         if (planetRenderer == null || planetImage == null) return;
         if (minimalIdleActive || windowSleepPaused) return;
-        if (isDragging)
-        {
-            if (dragMoved) planetRenderer.ApplyWindowDragVelocity(dragVelX, dragVelY, dt);
-            if (desktopSource.UploadedAtlasThisFrame || now - lastDragHeavyEffectSec < 0.033) return;
-            lastDragHeavyEffectSec = now;
-        }
+        if (isDragging && dragMoved)
+            planetRenderer.ApplyWindowDragVelocity(dragVelX, dragVelY, dt);
         double lw = Math.Max(32, (petTransitionActive || stealthTransitionActive) && card.Width > 32
             ? card.Width / PhysicalScale
             : WidgetLogicalWidth);
@@ -993,8 +1064,14 @@ public sealed partial class MainWindow
         {
             planetImage.Width = lw;
             planetImage.Height = lh;
-            planetRenderer.UpdateConfig(redesignedParams, redesignedLightTheme, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
+            if (!petTransitionActive && !stealthTransitionActive)
+            {
+                planetRenderer.UpdateConfig(redesignedParams, redesignedLightTheme, privacy.EarthTextureQuality, privacy.EarthRealSolarSync, lw, lh);
+                if (!ReferenceEquals(planetImage.Source, planetRenderer.Bitmap))
+                    planetImage.Source = planetRenderer.Bitmap;
+            }
         }
-        planetRenderer.StepAndRender(now, dt, speed, op, isDragging && dragMoved);
+        bool allowPresent = (!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging;
+        planetRenderer.StepAndRender(now, dt, speed, op, isDragging && dragMoved, allowPresent);
     }
 }

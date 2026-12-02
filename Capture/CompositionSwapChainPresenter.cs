@@ -2,6 +2,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Hosting;
@@ -19,6 +20,7 @@ namespace OffWorkWidget.WinUI;
 internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPresenter
 {
     readonly object gpuGate = new();
+    readonly object metricsReadGate = new();
     FrameworkElement? hostElement;
     Compositor? compositor;
     CompositionGraphicsDevice? graphicsDevice;
@@ -42,12 +44,14 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     int surfaceH;
     bool hasStagedFrame;
     bool hasPresentedFrame;
+    bool lastCommitPresentedStaged;
     int stagedPassId;
     int latestAcceptedPassId;
     int consecutiveBeginDrawFailures;
     int recoveryFailureCount;
     long nextRecoveryAllowedAt;
     bool presentDirtyParity;
+    volatile bool surfaceIgnoresAlpha;
     volatile bool deviceLost;
     volatile bool disposed;
     float lastHostW = -1f, lastHostH = -1f;
@@ -57,19 +61,31 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     public bool IsHardwareSwapChain => !disposed && !deviceLost && d3dDevice != IntPtr.Zero && drawingSurface != null;
     public bool HasPublishedSurface => hasPresentedFrame && !disposed && !deviceLost;
     public bool CanStageOffUiThread => !disposed && !deviceLost && d3dDevice != IntPtr.Zero;
+    public bool IgnoresAlpha => surfaceIgnoresAlpha && IsHardwareSwapChain;
+    public bool LastCommitPresentedStaged => lastCommitPresentedStaged;
     internal bool IsPermanentlyFailed => disposed || (deviceLost && recoveryFailureCount >= 8);
     internal event Action? DeviceLostDetected;
 
     internal void MarkDeviceLostForDisplayReset()
     {
         if (disposed) return;
-        lock (gpuGate)
+        // Set volatile deviceLost immediately so a stalled GPU worker can never freeze the UI thread.
+        deviceLost = true;
+        bool lockTaken = false;
+        try
         {
-            deviceLost = true;
-            hasStagedFrame = false;
-            hasPresentedFrame = false;
-            recoveryFailureCount = 0;
-            nextRecoveryAllowedAt = 0;
+            Monitor.TryEnter(gpuGate, 50, ref lockTaken);
+            if (lockTaken)
+            {
+                hasStagedFrame = false;
+                hasPresentedFrame = false;
+                recoveryFailureCount = 0;
+                nextRecoveryAllowedAt = 0;
+            }
+        }
+        finally
+        {
+            if (lockTaken) Monitor.Exit(gpuGate);
         }
     }
 
@@ -122,20 +138,16 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     public bool StageGpuSurface(IDirect3DSurface gpuSurface, int srcX, int srcY,
         int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0)
     {
-        if (disposed || deviceLost || gpuSurface == null || copyWidth <= 0 || copyHeight <= 0 || srcX < 0 || srcY < 0)
+        // Refuse DirectGPU raw VRAM copies when drawingSurface fell back to Premultiplied alpha,
+        // otherwise A=0 Chromium/Electron/GDI backbuffers produce additive white flashes or black holes.
+        if (disposed || deviceLost || !surfaceIgnoresAlpha || gpuSurface == null || copyWidth <= 0 || copyHeight <= 0 || srcX < 0 || srcY < 0)
             return false;
 
         IntPtr srcTex = IntPtr.Zero;
         try
         {
-            var access = gpuSurface.As<IDirect3DDxgiInterfaceAccess>();
-            try
-            {
-                Guid texIid = IidId3d11Texture2D;
-                if (access.GetInterface(ref texIid, out srcTex) < 0 || srcTex == IntPtr.Zero)
-                    return false;
-            }
-            finally { if (Marshal.IsComObject(access)) Marshal.ReleaseComObject(access); }
+            if (D3D11Interop.TryGetDxgiInterface(gpuSurface, IidId3d11Texture2D, out srcTex) < 0 || srcTex == IntPtr.Zero)
+                return false;
 
             lock (gpuGate)
             {
@@ -202,48 +214,74 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     public bool TryReadStagedRegion(int srcX, int srcY, int width, int height, ref byte[]? destination, int expectedPassId = 0)
     {
         if (disposed || deviceLost || width <= 0 || height <= 0 || srcX < 0 || srcY < 0) return false;
+        long totalBytesLong = (long)width * height * 4;
+        if (totalBytesLong <= 0 || totalBytesLong > int.MaxValue) return false;
         int rowBytes = checked(width * 4);
-        int totalBytes = checked(rowBytes * height);
+        int totalBytes = (int)totalBytesLong;
 
-        lock (gpuGate)
+        lock (metricsReadGate)
         {
-            if (disposed || deviceLost || stagedTexture == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
-            if (expectedPassId > 0 && stagedPassId != expectedPassId) return false;
-            if (srcX + width > stagedCopyW || srcY + height > stagedCopyH) return false;
-            if (!EnsureMetricsStagingTextureLocked(width, height)) return false;
-
-            var srcBox = new D3d11Box
-            {
-                Left = (uint)srcX,
-                Top = (uint)srcY,
-                Front = 0,
-                Right = checked((uint)(srcX + width)),
-                Bottom = checked((uint)(srcY + height)),
-                Back = 1
-            };
-            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3d11Box*, void>)Slot(d3dContext, ContextCopyRegionSlot))
-                (d3dContext, metricsStagingTexture, 0, 0, 0, 0, stagedTexture, 0, &srcBox);
-
-            MappedResource mapped;
-            int mhr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, MappedResource*, int>)Slot(d3dContext, ContextMapSlot))
-                (d3dContext, metricsStagingTexture, 0, 1 /* D3D11_MAP_READ */, 0, &mapped);
-            if (mhr < 0) return false;
+            IntPtr localCtx = IntPtr.Zero;
+            IntPtr localStaging = IntPtr.Zero;
             try
             {
-                if (mapped.Data == IntPtr.Zero || mapped.RowPitch < rowBytes) return false;
-                if (destination == null || destination.Length < totalBytes)
-                    destination = new byte[totalBytes];
-                if (mapped.RowPitch == rowBytes)
-                    Marshal.Copy(mapped.Data, destination, 0, totalBytes);
-                else
-                    for (int row = 0; row < height; row++)
-                        Marshal.Copy(IntPtr.Add(mapped.Data, checked((int)((long)row * mapped.RowPitch))), destination, row * rowBytes, rowBytes);
-                return true;
+                lock (gpuGate)
+                {
+                    if (disposed || deviceLost || stagedTexture == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
+                    if (expectedPassId > 0 && stagedPassId != expectedPassId) return false;
+                    if ((long)srcX + width > stagedCopyW || (long)srcY + height > stagedCopyH) return false;
+                    if (!EnsureMetricsStagingTextureLocked(width, height)) return false;
+
+                    var srcBox = new D3d11Box
+                    {
+                        Left = (uint)srcX,
+                        Top = (uint)srcY,
+                        Front = 0,
+                        Right = checked((uint)(srcX + width)),
+                        Bottom = checked((uint)(srcY + height)),
+                        Back = 1
+                    };
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3d11Box*, void>)Slot(d3dContext, ContextCopyRegionSlot))
+                        (d3dContext, metricsStagingTexture, 0, 0, 0, 0, stagedTexture, 0, &srcBox);
+
+                    // AddRef context & staging texture, then release gpuGate BEFORE Map(D3D11_MAP_READ)
+                    // so the GPU readback flush NEVER blocks UI-thread Commit() on 144-240Hz displays.
+                    Marshal.AddRef(d3dContext);
+                    Marshal.AddRef(metricsStagingTexture);
+                    localCtx = d3dContext;
+                    localStaging = metricsStagingTexture;
+                }
+
+                MappedResource mapped;
+                int mhr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, MappedResource*, int>)Slot(localCtx, ContextMapSlot))
+                    (localCtx, localStaging, 0, 1 /* D3D11_MAP_READ */, 0, &mapped);
+                if (mhr < 0)
+                {
+                    if (IsDeviceLostHr(mhr)) deviceLost = true;
+                    return false;
+                }
+                try
+                {
+                    if (mapped.Data == IntPtr.Zero || mapped.RowPitch < rowBytes) return false;
+                    if (destination == null || destination.Length < totalBytes)
+                        destination = new byte[totalBytes];
+                    if (mapped.RowPitch == rowBytes)
+                        Marshal.Copy(mapped.Data, destination, 0, totalBytes);
+                    else
+                        for (int row = 0; row < height; row++)
+                            Marshal.Copy(IntPtr.Add(mapped.Data, checked((int)((long)row * mapped.RowPitch))), destination, row * rowBytes, rowBytes);
+                    return true;
+                }
+                finally
+                {
+                    ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, void>)Slot(localCtx, ContextUnmapSlot))
+                        (localCtx, localStaging, 0);
+                }
             }
             finally
             {
-                ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, void>)Slot(d3dContext, ContextUnmapSlot))
-                    (d3dContext, metricsStagingTexture, 0);
+                if (localStaging != IntPtr.Zero) Marshal.Release(localStaging);
+                if (localCtx != IntPtr.Zero) Marshal.Release(localCtx);
             }
         }
     }
@@ -251,8 +289,8 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     public bool StagePixels(byte[] bgraPixels, int sourceWidth, int sourceHeight,
         int srcX, int srcY, int copyWidth, int copyHeight, int minBackingWidth, int minBackingHeight, int passId = 0)
     {
-        if (disposed || deviceLost || bgraPixels == null || copyWidth <= 0 || copyHeight <= 0) return false;
-        if (srcX < 0 || srcY < 0 || srcX + copyWidth > sourceWidth || srcY + copyHeight > sourceHeight) return false;
+        if (disposed || deviceLost || bgraPixels == null || sourceWidth <= 0 || sourceHeight <= 0 || copyWidth <= 0 || copyHeight <= 0) return false;
+        if (srcX < 0 || srcY < 0 || (long)srcX + copyWidth > sourceWidth || (long)srcY + copyHeight > sourceHeight) return false;
         long requiredBytes = (long)sourceWidth * sourceHeight * 4;
         if (bgraPixels.Length < requiredBytes) return false;
 
@@ -268,8 +306,8 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
     {
         if (disposed || deviceLost || d3dDevice == IntPtr.Zero || d3dContext == IntPtr.Zero) return false;
         if (passId > 0 && passId < latestAcceptedPassId) return false;
-        if (srcX < 0 || srcY < 0 || copyWidth <= 0 || copyHeight <= 0 ||
-            srcX + copyWidth > sourceWidth || srcY + copyHeight > sourceHeight) return false;
+        if (srcX < 0 || srcY < 0 || sourceWidth <= 0 || sourceHeight <= 0 || copyWidth <= 0 || copyHeight <= 0 ||
+            (long)srcX + copyWidth > sourceWidth || (long)srcY + copyHeight > sourceHeight) return false;
         long requiredBytes = (long)sourceWidth * sourceHeight * 4;
         if (bgraPixels.Length < requiredBytes) return false;
 
@@ -311,6 +349,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
         bool presentStagedFrame, bool visualDrag, byte[]? fallbackPixels = null,
         int fallbackSourceWidth = 0, int fallbackSourceHeight = 0, int expectedPassId = 0)
     {
+        lastCommitPresentedStaged = false;
         if (disposed || spriteVisual == null || surfaceBrush == null || drawingSurface == null) return false;
 
         if (deviceLost && !TryRecoverDeviceOnUiThread())
@@ -319,14 +358,31 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
         bool presentedNow = false;
         if (presentStagedFrame)
         {
-            lock (gpuGate)
+            // Bounded 10ms lock wait on UI thread: if a GPU driver TDR stalls the worker inside gpuGate,
+            // skip presenting this single frame and keep gliding with TransformMatrix so the UI never freezes.
+            // Callers check LastCommitPresentedStaged so a skipped present NEVER advances uploadedVersion.
+            bool lockTaken = false;
+            try
             {
-                if (!TryPresentStagedFrameLocked(offsetX, offsetY, viewWidth, viewHeight, visualDrag,
-                    fallbackPixels, fallbackSourceWidth, fallbackSourceHeight, expectedPassId))
-                    return false;
-                presentedNow = true;
+                Monitor.TryEnter(gpuGate, 10, ref lockTaken);
+                if (!lockTaken)
+                {
+                    if (!hasPresentedFrame) return false;
+                }
+                else
+                {
+                    if (!TryPresentStagedFrameLocked(offsetX, offsetY, viewWidth, viewHeight, visualDrag,
+                        fallbackPixels, fallbackSourceWidth, fallbackSourceHeight, expectedPassId))
+                        return false;
+                    presentedNow = true;
+                }
+            }
+            finally
+            {
+                if (lockTaken) Monitor.Exit(gpuGate);
             }
         }
+        lastCommitPresentedStaged = presentedNow;
 
         if (!hasPresentedFrame) return false;
 
@@ -427,11 +483,33 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
         consecutiveBeginDrawFailures = 0;
 
         IntPtr dstTex = IntPtr.Zero;
+        bool copiedOk = false;
         try
         {
             Guid texIid = IidId3d11Texture2D;
             int qhr = Marshal.QueryInterface(dxgiSurface, ref texIid, out dstTex);
-            if (qhr < 0 || dstTex == IntPtr.Zero) return false;
+            if (qhr < 0 || dstTex == IntPtr.Zero || updateOffset.X < 0 || updateOffset.Y < 0 ||
+                copyW <= 0 || copyH <= 0 || copyW > stagedTexW || copyH > stagedTexH)
+                return false;
+
+            // Verify dstTex belongs to the exact same ID3D11Device before same-device CopySubresourceRegion
+            // (guards against silent DWM device swaps arriving just before RenderingDeviceReplaced).
+            IntPtr dstDev = IntPtr.Zero;
+            ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)Slot(dstTex, DeviceChildGetDeviceSlot))(dstTex, &dstDev);
+            bool sameDev = dstDev == d3dDevice;
+            if (dstDev != IntPtr.Zero) Marshal.Release(dstDev);
+            if (!sameDev) { deviceLost = true; return false; }
+
+            // Strictly validate destination atlas bounds & format before CopySubresourceRegion so a
+            // Win10 DComp atlas/DPI/resize race can never issue an out-of-bounds GPU copy or TDR.
+            D3d11Texture2DDesc dstDesc;
+            ((delegate* unmanaged[Stdcall]<IntPtr, D3d11Texture2DDesc*, void>)Slot(dstTex, Texture2DGetDescSlot))(dstTex, &dstDesc);
+            if ((dstDesc.Format != 87 && dstDesc.Format != 91) || dstDesc.SampleCount != 1 ||
+                (long)updateOffset.X + copyW > dstDesc.Width || (long)updateOffset.Y + copyH > dstDesc.Height)
+            {
+                deviceLost = true;
+                return false;
+            }
 
             var srcBox = new D3d11Box
             {
@@ -445,6 +523,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
             // Pure VRAM-to-VRAM GPU copy directly into DWM's composition atlas (~0.05ms).
             ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3d11Box*, void>)Slot(d3dContext, ContextCopyRegionSlot))
                 (d3dContext, dstTex, 0, (uint)updateOffset.X, (uint)updateOffset.Y, 0, stagedTexture, 0, &srcBox);
+            copiedOk = true;
         }
         finally
         {
@@ -454,7 +533,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
             if (ehr < 0 && IsDeviceLostHr(ehr)) deviceLost = true;
         }
 
-        if (deviceLost) return false;
+        if (!copiedOk || deviceLost) return false;
         hasStagedFrame = false;
         hasPresentedFrame = true;
         return true;
@@ -462,8 +541,11 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
 
     public void TrimBuffers()
     {
-        lock (gpuGate)
+        bool lockTaken = false;
+        try
         {
+            Monitor.TryEnter(gpuGate, 25, ref lockTaken);
+            if (!lockTaken) return;
             hasStagedFrame = false;
             if (disposed || deviceLost) return;
             if (metricsStagingTexture != IntPtr.Zero)
@@ -490,6 +572,10 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
                     hasPresentedFrame = false;
                 }
             }
+        }
+        finally
+        {
+            if (lockTaken) Monitor.Exit(gpuGate);
         }
     }
 }

@@ -36,11 +36,15 @@ public sealed partial class MainWindow
     void UpdateActivityRegistration()
     {
         if (activityInput == null || disposed || exiting) return;
-        bool needed = !activitySessionLocked && !hiddenForFullscreen && !fullscreenAppActive &&
-            (!activityShopComplete || (uiSettings.AnimationsEnabled && SupportsTypingBreath(shopEffectPreview ?? privacy.SelectedEffect)));
-        if (activityInput.Listening == needed) return;
-        if (activityInput.SetListening(needed))
-            GlassProfile.Event(needed ? "activity-listening" : "activity-stopped");
+        bool activeWindow = !activitySessionLocked && !hiddenForFullscreen && !fullscreenAppActive;
+        bool needCoins = activeWindow && !activityShopComplete;
+        bool needTypingBreath = activeWindow && uiSettings.AnimationsEnabled && SupportsTypingBreath(shopEffectPreview ?? privacy.SelectedEffect);
+        // Never register 1000-8000Hz Mouse raw input during active MainWindow/SettingsWindow drag or when only Typing Breath needs Keyboard.
+        bool needMouse = needCoins && !isDragging && !settingsWindowDragging;
+        bool needKeyboard = needCoins || needTypingBreath;
+        if (activityInput.ListeningMouse == needMouse && activityInput.ListeningKeyboard == needKeyboard) return;
+        if (activityInput.SetListening(mouse: needMouse, keyboard: needKeyboard))
+            GlassProfile.Event(activityInput.Listening ? "activity-listening" : "activity-stopped");
         else DebugActivityRegistrationFailure();
     }
 
@@ -49,7 +53,8 @@ public sealed partial class MainWindow
 
     void OnActivityMessage(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
-        if (disposed || exiting || activitySessionLocked || hiddenForFullscreen || fullscreenAppActive || activityInput?.Listening != true) return;
+        if (disposed || exiting || activitySessionLocked || hiddenForFullscreen || fullscreenAppActive ||
+            isDragging || settingsWindowDragging || activityInput?.Listening != true) return;
         var message = args.Message;
         if (message.MessageId == InputActivityService.DeviceChangeMessage)
         {

@@ -35,13 +35,45 @@ internal sealed partial class DesktopGlassSource
         catch (Exception ex) { NoteFailure("hook", ex); }
     }
 
+    internal void SetAuxiliaryWindowDrag(bool dragging, IntPtr draggedHwnd)
+    {
+        bool wasDragging = auxWindowDragging;
+        auxWindowDragging = dragging;
+        auxDraggedHwnd = dragging ? draggedHwnd : IntPtr.Zero;
+        if (wasDragging && !dragging && !disposed && !frozen && !paused && IsActive)
+        {
+            if (Volatile.Read(ref windowMotionDirty) != 0 || Volatile.Read(ref backgroundFrameWanted) != 0)
+            {
+                WakeRendering();
+                RequestFrame();
+            }
+        }
+    }
+
+    bool IsWindowAboveHost(IntPtr window)
+    {
+        if (window == IntPtr.Zero || handle == IntPtr.Zero) return false;
+        int inspected = 0;
+        for (IntPtr above = GetWindow(handle, 3 /* GW_HWNDPREV */);
+             above != IntPtr.Zero && inspected++ < 64;
+             above = GetWindow(above, 3))
+        {
+            if (above == window) return true;
+        }
+        return false;
+    }
+
     void OnWindowEventCore(uint kind, IntPtr window, int objectId, int childId)
     {
         if (disposed || frozen || paused || !IsActive || window == IntPtr.Zero || window == handle ||
+            window == Koi3DHungryFishWindow.ActiveOverlayHandle ||
             objectId != 0 || childId != 0 || !IsWindowVisible(handle) || IsIconic(handle)) return;
         // A hidden/minimized/destroyed source can have invalid or offscreen bounds.
         // Keep its removal event even when it no longer intersects the current card.
         bool knownSource = atlas != null && Array.IndexOf(atlas.SourceWindows, window) >= 0;
+        // While dragging our own SettingsWindow / ReminderPreview / WelcomeGuide above MainWindow,
+        // it cannot be behind the widget's glass; ignore its high-frequency move events completely.
+        if (auxWindowDragging && window == auxDraggedHwnd && !knownSource && IsWindowAboveHost(window)) return;
         // Foreground transitions (e.g. clicking Show Desktop on the taskbar) can raise the
         // desktop host above unminimized modal-dialog apps even when the focused taskbar window
         // does not overlap the widget; always let foreground changes re-check the scene.
@@ -67,14 +99,16 @@ internal sealed partial class DesktopGlassSource
         Volatile.Write(ref backgroundFrameWanted, 1);
         // Fire immediately when waking from idle, and pace continuous 1000Hz mouse location storms to the
         // display's native refresh cadence so redundant EnumWindows/DWM probes never choke the dragged app.
-        if (!inFlight && MotionClock - lastPassStart >= Math.Max(2, motionInterval - 2)) KickBackgroundFrame();
+        double paceMs = auxWindowDragging ? Math.Max(66.0, PacedMotionIntervalMs) : PacedMotionIntervalMs;
+        if (!inFlight && ElapsedMsSince(lastPassStamp) >= paceMs) KickBackgroundFrame();
     }
 
     void KickBackgroundFrame()
     {
         if (disposed || frozen || paused || !IsActive) return;
         if (Interlocked.Exchange(ref backgroundFrameKick, 1) != 0) return;
-        dispatcher.TryEnqueue(DispatcherQueuePriority.High, () =>
+        var priority = auxWindowDragging ? DispatcherQueuePriority.Low : DispatcherQueuePriority.High;
+        dispatcher.TryEnqueue(priority, () =>
         {
             Volatile.Write(ref backgroundFrameKick, 0);
             try { RequestFrame(); } catch (Exception ex) { NoteFailure("kick", ex); }
@@ -99,7 +133,7 @@ internal sealed partial class DesktopGlassSource
             SyncWin10TimerPrecision(true);
             Volatile.Write(ref backgroundFrameWanted, 1);
             WakeRendering();
-            if (!inFlight && now - lastPassStart >= motionInterval) RequestFrame();
+            if (!inFlight && ElapsedMsSince(lastPassStamp) >= PacedMotionIntervalMs) RequestFrame();
         })) Volatile.Write(ref contentNotificationQueued, 0);
     }
 
@@ -120,7 +154,9 @@ internal sealed partial class DesktopGlassSource
             lastSourceAvailabilityCheck = now;
             foreach (IntPtr src in activeSources)
             {
-                if (!WindowBackdropCapture.IsWindowAvailable(src))
+                // Avoid cross-process DwmGetWindowAttribute(IsCloaked) synchronously on UI thread;
+                // fast local check catches close/hide/minimize immediately and worker checks cloaking.
+                if (!WindowBackdropCapture.IsWindowLocallyAvailable(src))
                 {
                     sourceDisappeared = true;
                     break;
@@ -168,7 +204,7 @@ internal sealed partial class DesktopGlassSource
         {
             if ((int)timer.Interval.TotalMilliseconds != BackgroundMotionInterval)
                 timer.Interval = TimeSpan.FromMilliseconds(BackgroundMotionInterval);
-            if (now - lastPassStart >= Math.Max(2, motionInterval - 2)) RequestFrame();
+            if (ElapsedMsSince(lastPassStamp) >= PacedMotionIntervalMs) RequestFrame();
         }
         else
         {
@@ -291,7 +327,7 @@ internal sealed partial class DesktopGlassSource
     internal void EndVisualDrag(bool keepBounds = false)
     {
         visualDrag = false; retainedVisualBounds = keepBounds;
-        dragSpeed = 0; dragSampleAt = 0;
+        dragSpeed = 0; dragVelXPx = 0; dragVelYPx = 0; dragSampleAt = 0;
         Volatile.Write(ref lastSceneProbeAt, 0);
         Volatile.Write(ref layoutBurstUntil, 0);
         timer.Interval = TimeSpan.FromMilliseconds(CaptureInterval);
@@ -300,35 +336,50 @@ internal sealed partial class DesktopGlassSource
         CompositorWindowCapture.HostMoving = false;
         SyncWin10TimerPrecision(ScreenCaptureExperiment.IsLiveActive);
         displayedX = int.MinValue;
-        // Publish a complete normal crop in this UI turn; retain the old image
-        // and transform when a new screen region has not arrived yet.
-        RenderLatest();
+        // Publish a complete normal crop in this UI turn; if a DirectGPU drag atlas needs
+        // stationary restaging, request a fresh pass immediately instead of waiting 50ms.
+        if (!RenderLatest() && atlas is { IsDirectGpu: true } && !inFlight)
+        {
+            hasCapturedSceneStamp = false;
+            WakeRendering();
+            RequestFrame();
+        }
     }
 
     // A scene whose source window was minimized/hidden must not stay on screen
-    // while a replacement frame is pending; clearing it reveals the live tint.
-    bool HasUnavailableSource() => atlas != null && !WindowBackdropCapture.CanReuseFrame(atlas);
+    // while a replacement frame is pending; use fast local check on UI thread (no DWM RPC stall).
+    bool HasUnavailableSource() => atlas != null && !WindowBackdropCapture.CanReuseFrameLocally(atlas);
 
     bool FastDrag => followMovingHost && fastDragLatched;
+
+    long lastDragMonitorCheckAt;
 
     void SampleDragSpeed(int x, int y)
     {
         if (!followMovingHost) return;
-        IntPtr mon = MonitorFromWindow(handle, 2 /* MONITOR_DEFAULTTONEAREST */);
-        if (mon != IntPtr.Zero && mon != lastDragMonitor)
-        {
-            lastDragMonitor = mon;
-            RefreshDisplayMetrics();
-        }
         long stamp = Stopwatch.GetTimestamp();
         long now = MotionClock;
+        if (now - lastDragMonitorCheckAt >= 100)
+        {
+            lastDragMonitorCheckAt = now;
+            IntPtr mon = MonitorFromWindow(handle, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if (mon != IntPtr.Zero && mon != lastDragMonitor)
+            {
+                lastDragMonitor = mon;
+                RefreshDisplayMetrics();
+            }
+        }
         if (dragSampleAt != 0)
         {
             double seconds = (stamp - dragSampleAt) / (double)Stopwatch.Frequency;
             if (seconds < 0.002) return;
-            double instant = (Math.Abs(x - dragSampleX) + Math.Abs(y - dragSampleY)) / seconds;
+            double instantVx = (x - dragSampleX) / seconds;
+            double instantVy = (y - dragSampleY) / seconds;
+            double instant = Math.Abs(instantVx) + Math.Abs(instantVy);
             double alpha = 1.0 - Math.Exp(-Math.Min(0.1, seconds) * 36.0);
             dragSpeed = dragSpeed * (1.0 - alpha) + instant * alpha;
+            dragVelXPx = dragVelXPx * (1.0 - alpha) + instantVx * alpha;
+            dragVelYPx = dragVelYPx * (1.0 - alpha) + instantVy * alpha;
             if (dragSpeed > FastDragSpeed) { fastDragLatched = true; fastDragHoldUntil = now + 450; }
             else if (fastDragLatched && now >= fastDragHoldUntil && dragSpeed < 850) fastDragLatched = false;
         }

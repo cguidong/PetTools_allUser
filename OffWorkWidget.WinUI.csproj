@@ -98,7 +98,7 @@
   <Target Name="RemoveStaleOptionalRuntimeFiles" AfterTargets="Publish" Condition="'$(PublishDir)' != ''">
     <ItemGroup>
       <StaleOptionalRuntimeFiles Include="$(PublishDir)DirectML.dll;$(PublishDir)onnxruntime.dll;$(PublishDir)Microsoft.Windows.AI.MachineLearning.dll" />
-      <StaleOptionalRuntimeFiles Include="$(PublishDir)assets\planets\earth_clouds_2048.png;$(PublishDir)assets\planets\earth_clouds_1024.png;$(PublishDir)assets\planets\earth_atmos_2048.jpg" />
+      <StaleOptionalRuntimeFiles Include="$(PublishDir)assets\planets\earth_clouds_2048.png;$(PublishDir)assets\planets\earth_clouds_1024.png" />
       <StaleOptionalRuntimeFiles Include="$(PublishDir)cs\*.resources.dll;$(PublishDir)de\*.resources.dll;$(PublishDir)es\*.resources.dll;$(PublishDir)fr\*.resources.dll;$(PublishDir)it\*.resources.dll;$(PublishDir)ja\*.resources.dll;$(PublishDir)ko\*.resources.dll;$(PublishDir)pl\*.resources.dll;$(PublishDir)pt-BR\*.resources.dll;$(PublishDir)ru\*.resources.dll;$(PublishDir)tr\*.resources.dll" />
       <!-- Keep only zh-CN, zh-TW, and en-US WinUI MUI folders; remove 80+ unused OS language folders. -->
       <UnusedWinUiMuiFiles Include="$(PublishDir)*\*.mui" Exclude="$(PublishDir)zh-CN\*.mui;$(PublishDir)zh-TW\*.mui;$(PublishDir)en-US\*.mui" />

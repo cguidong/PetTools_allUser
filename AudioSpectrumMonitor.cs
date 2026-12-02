@@ -27,6 +27,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
     // COM vtable slots verified against Windows SDK mmdeviceapi.h / audioclient.h
     private const int EnumGetDefaultEndpointSlot = 4;
     private const int DeviceActivateSlot = 3;
+    private const int DeviceGetIdSlot = 5;
     private const int ClientInitializeSlot = 3;
     private const int ClientGetMixFormatSlot = 8;
     private const int ClientStartSlot = 10;
@@ -92,6 +93,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
             while (running)
             {
                 IntPtr enumerator = IntPtr.Zero, device = IntPtr.Zero, client = IntPtr.Zero, capture = IntPtr.Zero, formatPtr = IntPtr.Zero;
+                EventWaitHandle? audioEvent = null;
                 bool started = false;
                 try
                 {
@@ -103,6 +105,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                     if (((delegate* unmanaged[Stdcall]<IntPtr, int, int, IntPtr*, int>)Slot(enumerator, EnumGetDefaultEndpointSlot))
                         (enumerator, 0, 0, &device) != 0 || device == IntPtr.Zero)
                     { SleepWithCancel(1500); continue; }
+
+                    string? currentDeviceId = TryGetDeviceId(device);
 
                     Guid iidClient = IidAudioClient;
                     if (((delegate* unmanaged[Stdcall]<IntPtr, Guid*, uint, IntPtr, IntPtr*, int>)Slot(device, DeviceActivateSlot))
@@ -125,7 +129,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 
                     // Prefer event-driven WASAPI loopback (zero busy-polling when silent);
                     // gracefully fall back to standard loopback if a virtual audio driver rejects EVENTCALLBACK.
-                    using var audioEvent = new EventWaitHandle(false, EventResetMode.AutoReset);
+                    // Lifetime note: audioEvent MUST outlive client Stop + Release so AudioSrv never signals a freed handle.
+                    audioEvent = new EventWaitHandle(false, EventResetMode.AutoReset);
                     bool eventDriven = false;
                     int initHr = ((delegate* unmanaged[Stdcall]<IntPtr, int, uint, long, long, IntPtr, IntPtr, int>)Slot(client, ClientInitializeSlot))
                         (client, 0 /* SHARED */, AudclntStreamflagsLoopback | AudclntStreamflagsEventCallback, 400_000, 0, formatPtr, IntPtr.Zero);
@@ -158,6 +163,7 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                     started = true;
 
                     WaitHandle[] waitHandles = { stopSignal, audioEvent };
+                    long lastEndpointCheckTick = Environment.TickCount64;
                     while (running)
                     {
                         uint packetFrames = 0;
@@ -168,6 +174,13 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                         if (packetFrames == 0)
                         {
                             bool stillDecaying = DecaySharedBands();
+                            long nowCheck = Environment.TickCount64;
+                            if (!stillDecaying && currentDeviceId != null && nowCheck - lastEndpointCheckTick >= 1500)
+                            {
+                                lastEndpointCheckTick = nowCheck;
+                                if (HasDefaultEndpointChanged(enumerator, currentDeviceId))
+                                    break;
+                            }
                             if (eventDriven)
                             {
                                 // Wakes in <1ms the moment playback starts; backs off to 600ms when completely silent.
@@ -182,7 +195,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                         }
 
                         bool gotSignal = false;
-                        while (packetFrames > 0 && running)
+                        int packetsDrained = 0;
+                        while (packetFrames > 0 && running && packetsDrained++ < 32)
                         {
                             IntPtr dataPtr = IntPtr.Zero;
                             uint framesRead = 0, flags = 0;
@@ -190,6 +204,11 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                             int getHr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, uint*, uint*, ulong*, ulong*, int>)Slot(capture, CaptureGetBufferSlot))
                                 (capture, &dataPtr, &framesRead, &flags, &devPos, &qpcPos);
                             if (getHr != 0) { packetFrames = 0; break; }
+                            if (framesRead == 0)
+                            {
+                                ((delegate* unmanaged[Stdcall]<IntPtr, uint, int>)Slot(capture, CaptureReleaseBufferSlot))(capture, 0);
+                                break;
+                            }
 
                             try
                             {
@@ -204,8 +223,13 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                                         {
                                             float mono = 0;
                                             int baseIdx = (int)f * channels;
-                                            for (int c = 0; c < channels; c++) mono += samples[baseIdx + c];
+                                            for (int c = 0; c < channels; c++)
+                                            {
+                                                float s = samples[baseIdx + c];
+                                                if (float.IsFinite(s)) mono += s;
+                                            }
                                             mono /= channels;
+                                            if (!float.IsFinite(mono)) mono = 0f;
                                             float abs = MathF.Abs(mono);
                                             if (abs > peak) peak = abs;
                                             ring[ringPos] = mono;
@@ -274,6 +298,8 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
                     if (formatPtr != IntPtr.Zero) CoTaskMemFree(formatPtr);
                     if (capture != IntPtr.Zero) Marshal.Release(capture);
                     if (client != IntPtr.Zero) Marshal.Release(client);
+                    // Dispose audioEvent ONLY after IAudioClient is stopped and released.
+                    try { audioEvent?.Dispose(); } catch { }
                     if (device != IntPtr.Zero) Marshal.Release(device);
                     if (enumerator != IntPtr.Zero) Marshal.Release(enumerator);
                 }
@@ -342,12 +368,18 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
 
             // Center a 12.5 dB dynamic window on each band's own running mean:
             // valleys (-5 dB) drop low, steady notes sit mid-height, beats/vocals/cymbals (+7 dB) punch to the top!
+            if (!double.IsFinite(db) || !double.IsFinite(bandMeanDb[b]))
+            {
+                bandMeanDb[b] = -60.0;
+                rawBars[b] = 0.0;
+                continue;
+            }
             double norm = (db - (bandMeanDb[b] - 5.0)) / 12.5;
             if (db < -72.0) norm = 0.0;
             else if (db < -58.0) norm *= (db + 72.0) / 14.0;
 
-            double v = Math.Pow(Math.Clamp(norm, 0.0, 1.0), 1.45);
-            rawBars[b] = v;
+            double v = double.IsFinite(norm) ? Math.Pow(Math.Clamp(norm, 0.0, 1.0), 1.45) : 0.0;
+            rawBars[b] = double.IsFinite(v) ? v : 0.0;
         }
         bandMeanInitialized = true;
 
@@ -357,28 +389,30 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
             double prev = b > 0 ? rawBars[b - 1] : rawBars[b];
             double next = b < BandCount - 1 ? rawBars[b + 1] : rawBars[b];
             double smooth = rawBars[b] * 0.76 + (prev + next) * 0.12;
-            outBands[b] = (float)Math.Clamp(smooth, 0.0, 1.0);
+            outBands[b] = double.IsFinite(smooth) ? (float)Math.Clamp(smooth, 0.0, 1.0) : 0f;
         }
     }
 
     private void PublishBands(float[] bands)
     {
         float low = 0, mid = 0, high = 0;
-        for (int i = 0; i < 6; i++) low += bands[i];
-        for (int i = 6; i < 13; i++) mid += bands[i];
-        for (int i = 13; i < BandCount; i++) high += bands[i];
+        for (int i = 0; i < 6; i++) low += float.IsFinite(bands[i]) ? bands[i] : 0f;
+        for (int i = 6; i < 13; i++) mid += float.IsFinite(bands[i]) ? bands[i] : 0f;
+        for (int i = 13; i < BandCount; i++) high += float.IsFinite(bands[i]) ? bands[i] : 0f;
         low /= 6f; mid /= 7f; high /= 7f;
 
         lock (bandGate)
         {
             for (int i = 0; i < BandCount; i++)
             {
-                float alpha = bands[i] > sharedBands[i] ? 0.68f : 0.34f;
-                sharedBands[i] = sharedBands[i] * (1f - alpha) + bands[i] * alpha;
+                float sample = float.IsFinite(bands[i]) ? Math.Clamp(bands[i], 0f, 1f) : 0f;
+                float prev = float.IsFinite(sharedBands[i]) ? sharedBands[i] : 0f;
+                float alpha = sample > prev ? 0.68f : 0.34f;
+                sharedBands[i] = prev * (1f - alpha) + sample * alpha;
             }
-            sharedLow = sharedLow * 0.50f + low * 0.50f;
-            sharedMid = sharedMid * 0.55f + mid * 0.45f;
-            sharedHigh = sharedHigh * 0.55f + high * 0.45f;
+            sharedLow = (float.IsFinite(sharedLow) ? sharedLow : 0f) * 0.50f + low * 0.50f;
+            sharedMid = (float.IsFinite(sharedMid) ? sharedMid : 0f) * 0.55f + mid * 0.45f;
+            sharedHigh = (float.IsFinite(sharedHigh) ? sharedHigh : 0f) * 0.55f + high * 0.45f;
         }
     }
 
@@ -389,16 +423,52 @@ internal sealed unsafe class AudioSpectrumMonitor : IDisposable
         {
             for (int i = 0; i < BandCount; i++)
             {
-                float v = sharedBands[i] * 0.86f;
+                float v = float.IsFinite(sharedBands[i]) ? sharedBands[i] * 0.86f : 0f;
                 if (v < 0.002f) v = 0f;
                 else anyNonZero = true;
                 sharedBands[i] = v;
             }
-            sharedLow = sharedLow * 0.86f < 0.002f ? 0f : sharedLow * 0.86f;
-            sharedMid = sharedMid * 0.86f < 0.002f ? 0f : sharedMid * 0.86f;
-            sharedHigh = sharedHigh * 0.86f < 0.002f ? 0f : sharedHigh * 0.86f;
+            sharedLow = !float.IsFinite(sharedLow) || sharedLow * 0.86f < 0.002f ? 0f : sharedLow * 0.86f;
+            sharedMid = !float.IsFinite(sharedMid) || sharedMid * 0.86f < 0.002f ? 0f : sharedMid * 0.86f;
+            sharedHigh = !float.IsFinite(sharedHigh) || sharedHigh * 0.86f < 0.002f ? 0f : sharedHigh * 0.86f;
         }
         return anyNonZero;
+    }
+
+    private static string? TryGetDeviceId(IntPtr device)
+    {
+        if (device == IntPtr.Zero) return null;
+        IntPtr idPtr = IntPtr.Zero;
+        try
+        {
+            if (((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, int>)Slot(device, DeviceGetIdSlot))(device, &idPtr) != 0 || idPtr == IntPtr.Zero)
+                return null;
+            return Marshal.PtrToStringUni(idPtr);
+        }
+        catch { return null; }
+        finally
+        {
+            if (idPtr != IntPtr.Zero) CoTaskMemFree(idPtr);
+        }
+    }
+
+    private static bool HasDefaultEndpointChanged(IntPtr enumerator, string activeDeviceId)
+    {
+        if (enumerator == IntPtr.Zero) return false;
+        IntPtr curDevice = IntPtr.Zero;
+        try
+        {
+            if (((delegate* unmanaged[Stdcall]<IntPtr, int, int, IntPtr*, int>)Slot(enumerator, EnumGetDefaultEndpointSlot))
+                (enumerator, 0, 0, &curDevice) != 0 || curDevice == IntPtr.Zero)
+                return false;
+            string? id = TryGetDeviceId(curDevice);
+            return id != null && !string.Equals(id, activeDeviceId, StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+        finally
+        {
+            if (curDevice != IntPtr.Zero) Marshal.Release(curDevice);
+        }
     }
 
     private static void FftInPlace(double[] re, double[] im)

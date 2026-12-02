@@ -187,7 +187,7 @@ namespace OffWorkWidget.WinUI
                     error.Text = $"第 {i + 1} 个心愿的已攒金额须在 0 到 100000000 元之间。"; error.Visibility = Visibility.Visible;
                     return;
                 }
-                wishItems.Add(new OffWorkWidget.WishEntry { Id = row.Id, Name = rowName, Target = rowTarget, Saved = rowSaved });
+                wishItems.Add(new OffWorkWidget.WishEntry { Id = row.Id, Name = OffWorkWidget.Logic.TruncateSafe(rowName, 8), Target = rowTarget, Saved = rowSaved });
             }
 
             double size = scale.Value;

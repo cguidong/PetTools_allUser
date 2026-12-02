@@ -1,4 +1,6 @@
 using System;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.UI.Dispatching;
@@ -23,15 +25,19 @@ internal sealed partial class DesktopGlassSource
         {
             if (!TryGetRenderBounds(out int x, out int y, out int w, out int h)) return;
             SampleDragSpeed(x, y);
-            // Reuse the uploaded pixels inside the atlas. Once outside it, avoid
-            // waiting an extra refresh interval after the previous capture finished.
-            long lastSample = AtlasCovers(x, y, w, h) ? lastCaptureAt : lastPassStart;
-            if (MotionClock - lastSample >= motionInterval) RequestFrame();
+            // Reuse the uploaded pixels inside the atlas. Once outside it, launch immediately when idle
+            // instead of waiting an extra display interval while clamped to the old atlas edge.
+            if (!AtlasCovers(x, y, w, h))
+            {
+                if (!inFlight || MotionClock - captureStartedAt > 350) RequestFrame();
+                return;
+            }
+            if (ElapsedMsSince(lastCaptureStamp) >= PacedMotionIntervalMs) RequestFrame();
             return;
         }
-        int idleInterval = visualDrag || preparingWindowMove ||
-            (ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive) ? motionInterval : CaptureInterval;
-        if (MotionClock - lastCaptureAt >= idleInterval) RequestFrame();
+        double idleInterval = visualDrag || preparingWindowMove ||
+            (ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive) ? PacedMotionIntervalMs : CaptureInterval;
+        if (ElapsedMsSince(lastCaptureStamp) >= idleInterval) RequestFrame();
     }
 
     async void RequestFrame()
@@ -46,9 +52,14 @@ internal sealed partial class DesktopGlassSource
             captureStartedAt = MotionClock;
             long gcPauseBefore = GlassProfile.Enabled ? (long)GC.GetTotalPauseDuration().TotalMilliseconds : 0;
             bool retryLatestBounds = false;
+            Interlocked.Increment(ref activeCaptureWorkers);
             try
             {
-                var captured = await Task.Run(() => ExecuteCaptureWorker(req));
+                var captured = await Task.Run(() =>
+                {
+                    try { return ExecuteCaptureWorker(req); }
+                    finally { Interlocked.Decrement(ref activeCaptureWorkers); }
+                });
                 ApplyCapturedPass(req, captured, gcPauseBefore, out retryLatestBounds);
             }
             catch (Exception ex)
@@ -69,6 +80,13 @@ internal sealed partial class DesktopGlassSource
 
     bool TryHandleInFlightOrAbandon()
     {
+        // Cap total concurrent workers (including abandoned blocked passes) to prevent ThreadPool starvation
+        // if a hung GDI/DXGI/PrintWindow call stalls multiple passes in a row.
+        if (Volatile.Read(ref activeCaptureWorkers) >= 3)
+        {
+            Volatile.Write(ref backgroundFrameWanted, 1);
+            return false;
+        }
         // While a moving window is under the card, chain sampling passes with no
         // idle gap: the timer cadence is only a floor, not the update rate.
         if (!inFlight) return true;
@@ -153,24 +171,41 @@ internal sealed partial class DesktopGlassSource
 
         if (followMovingHost) ObserveWindowMotion(x, y);
         int margin = followMovingHost || preparingWindowMove ? movingMargin : visualDrag ? CaptureMargin : 0;
-        int leadX = followMovingHost ? motionDirectionX * (movingMargin / 2) : 0;
-        int leadY = followMovingHost ? motionDirectionY * (movingMargin / 2) : 0;
-        int left = Math.Min(x, Math.Max(screenLeft, x + leadX - margin));
-        int top = Math.Min(y, Math.Max(screenTop, y + leadY - margin));
-        int right = Math.Max(x + w, Math.Min(screenRight, x + w + leadX + margin));
-        int bottom = Math.Max(y + h, Math.Min(screenBottom, y + h + leadY + margin));
-        int probeX = Math.Clamp(x + leadX, screenLeft, Math.Max(screenLeft, screenRight - w));
-        int probeY = Math.Clamp(y + leadY, screenTop, Math.Max(screenTop, screenBottom - h));
+        var (leadX, leadY) = followMovingHost
+            ? GlassDragPrefetchPolicy.ComputeVelocityLeadPx(dragVelXPx, dragVelYPx, motionDirectionX, motionDirectionY, movingMargin)
+            : (0, 0);
+
+        // On multi-monitor Win10 DXGI, clamp the drag prefetch margin to the card's own monitor whenever the card
+        // itself sits wholly on one monitor, eliminating 256<->144px DXGI teardown ping-pong near monitor seams.
+        int clampLeft = screenLeft, clampTop = screenTop, clampRight = screenRight, clampBottom = screenBottom;
+        if (dxgiWin10 && followMovingHost)
+        {
+            IntPtr mon = MonitorFromWindow(handle, 2 /* MONITOR_DEFAULTTONEAREST */);
+            if (mon != IntPtr.Zero)
+            {
+                var mi = new MonitorInfoEx { Size = Marshal.SizeOf<MonitorInfoEx>() };
+                if (GetMonitorInfoW(mon, ref mi) &&
+                    x >= mi.Monitor.Left && y >= mi.Monitor.Top &&
+                    x + w <= mi.Monitor.Right && y + h <= mi.Monitor.Bottom)
+                {
+                    clampLeft = mi.Monitor.Left; clampTop = mi.Monitor.Top;
+                    clampRight = mi.Monitor.Right; clampBottom = mi.Monitor.Bottom;
+                }
+            }
+        }
+
+        int left = Math.Min(x, Math.Max(clampLeft, x + leadX - margin));
+        int top = Math.Min(y, Math.Max(clampTop, y + leadY - margin));
+        int right = Math.Max(x + w, Math.Min(clampRight, x + w + leadX + margin));
+        int bottom = Math.Max(y + h, Math.Min(clampBottom, y + h + leadY + margin));
         if (right <= left || bottom <= top) return false;
 
-        // Keep the scene screen-anchored while there is room to move inside it.
-        // Recentring every capture changes every pixel even on a static desktop.
-        if (followMovingHost && atlas != null && x >= atlasX && y >= atlasY &&
-            x + w <= atlasX + atlas.Width && y + h <= atlasY + atlas.Height &&
-            (probeX >= atlasX + 32 || atlasX <= screenLeft) &&
-            (probeY >= atlasY + 32 || atlasY <= screenTop) &&
-            (probeX + w <= atlasX + atlas.Width - 32 || atlasX + atlas.Width >= screenRight) &&
-            (probeY + h <= atlasY + atlas.Height - 32 || atlasY + atlas.Height >= screenBottom))
+        // Keep the scene screen-anchored ONLY while the card stays comfortably inside the velocity-scaled
+        // edgeGuard (matching the reuse check above so fast flings never cancel their own early prefetch!).
+        if (followMovingHost && atlas != null &&
+            GlassDragPrefetchPolicy.CanKeepAnchoredDragAtlas(
+                x, y, w, h, atlasX, atlasY, atlas.Width, atlas.Height,
+                clampLeft, clampTop, clampRight, clampBottom, edgeGuard))
         {
             left = atlasX; top = atlasY;
             right = left + atlas.Width; bottom = top + atlas.Height;
@@ -180,6 +215,7 @@ internal sealed partial class DesktopGlassSource
         motionBounds = new Win32Rect { Left = left - motionPad, Top = top - motionPad, Right = right + motionPad, Bottom = bottom + motionPad };
         bool motionHint = Interlocked.Exchange(ref windowMotionDirty, 0) != 0;
         lastPassStart = now;
+        lastPassStamp = Stopwatch.GetTimestamp();
         if (motionHint) GlassProfile.Event("window-motion-consumed");
 
         // Keep immutable published pixels separate from the reusable worker buffers.
@@ -194,10 +230,15 @@ internal sealed partial class DesktopGlassSource
         bool inBlockingCooldown = MotionClock < blockingCooldownUntil;
         bool stageFullAtlasOnWorker = visualDrag || movingScene;
         var activePresenter = presenter;
+        bool atlasMissingCard = !AtlasCovers(x, y, w, h);
+        int pendingGraceMs = (visualDrag && atlasMissingCard) ? DragPendingFillAfterMilliseconds : PendingFillAfterMilliseconds;
+        int metricsIntervalMs = visualDrag ? DragMetricsRefreshMilliseconds : MetricsRefreshMilliseconds;
+        bool metricsElapsed = lastMetricsAt == 0 || MotionClock - lastMetricsAt >= metricsIntervalMs;
 
         req = new CapturePassRequest
         {
             Pass = pass,
+            PreviousAtlasPassId = atlasPassId,
             Left = left,
             Top = top,
             Right = right,
@@ -221,9 +262,10 @@ internal sealed partial class DesktopGlassSource
             PreviousContent = capturedContentRevision,
             StartingContentRevision = CompositorWindowCapture.Revision,
             RecentlyCaptured = MotionClock - lastCaptureAt < CaptureInterval,
-            PendingGraceExpired = pendingSince != 0 && MotionClock - pendingSince >= PendingFillAfterMilliseconds,
-            AtlasMissingCard = !AtlasCovers(x, y, w, h),
-            SampleMetrics = !FastDrag && ((!movingScene && MotionClock >= backgroundMotionUntil) || MotionClock - lastMetricsAt >= MetricsRefreshMilliseconds),
+            PendingGraceExpired = pendingSince != 0 && MotionClock - pendingSince >= pendingGraceMs,
+            AtlasMissingCard = atlasMissingCard,
+            SampleMetrics = (!movingScene && MotionClock >= backgroundMotionUntil) || metricsElapsed,
+            MetricsIntervalElapsed = metricsElapsed,
             PresenterSynced = activePresenter is { HasPublishedSurface: true } && uploadedVersion == atlasVersion && stagedVersion == 0,
             StageFullAtlasOnWorker = stageFullAtlasOnWorker,
             Previous = atlas,
@@ -283,7 +325,7 @@ internal sealed partial class DesktopGlassSource
         // Avoid running pixel luminance scans synchronously on the UI thread during high-Hz drag.
         // IMPORTANT: Do NOT write `metrics` yet! Only commit `metrics` after pixels are verified
         // presented on screen so text ink can never flip ahead of a failed/skipped present.
-        var currentAnalysis = movedDuringCapture && FastDrag ? null : captured.Analysis;
+        var currentAnalysis = captured.Analysis;
         bool metricsChanged = currentAnalysis != null && currentAnalysis.Differs(Volatile.Read(ref metrics));
         GlassProfile.Capture(captured.ComposeMs, captured.MetricsMs, captured.LayoutMs, captured.Probed,
             captured.Pending, captured.Unchanged, captured.Skipped, captured.Frame.CapturedWindows);
@@ -292,6 +334,15 @@ internal sealed partial class DesktopGlassSource
             long gcPause = (long)GC.GetTotalPauseDuration().TotalMilliseconds - gcPauseBefore;
             GlassProfile.Event($"capture-slow compose={captured.ComposeMs:F0} layout={captured.LayoutMs:F0} gc={gcPause} windows={captured.Frame.CapturedWindows} pending={captured.Pending}");
         }
+
+        if (captured.BlackBoxCutout)
+        {
+            RecycleWorkerBuffers(captured.Output, captured.Scratch);
+            retryLatestBounds = HandleWin10BlackBoxCutout();
+            return;
+        }
+        if (!captured.Skipped && captured.Frame.Success)
+            win10BlackBoxRetryCount = 0;
 
         if (captured.Skipped)
         {
@@ -306,6 +357,7 @@ internal sealed partial class DesktopGlassSource
         }
 
         lastCaptureAt = MotionClock;
+        lastCaptureStamp = Stopwatch.GetTimestamp();
         var frame = captured.Frame;
         if (disposed || frozen || !IsActive)
         {
@@ -369,15 +421,33 @@ internal sealed partial class DesktopGlassSource
         SyncIdleCaptureCadence(frame);
         LastError = null;
 
-        // The UI continuation can publish before the next render tick; do not hold a ready frame.
-        // Metrics are committed atomically inside RenderLatest() ONLY when Commit() succeeds.
+        // During active drag (visualDrag), let the live VSync OnRendering tick (immediately after
+        // SetWindowPos) present the newly adopted atlas in phase so UploadedAtlasThisFrame stays synced
+        // with effects and we never issue out-of-phase DComp commits between VSync ticks.
+        // Stationary captures publish right away on UI continuation for minimum background-crossing latency.
         if (!captured.Unchanged || req.DroppedUnavailable || uploadedVersion != atlasVersion)
         {
-            bool rendered = RenderLatest(currentAnalysis);
-            if (rendered && metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil))
+            if (visualDrag && rendering)
             {
-                lastAppearanceAtlasVersion = atlasVersion;
-                MetricsUpdated?.Invoke();
+                if (currentAnalysis != null)
+                {
+                    lastMetricsAt = MotionClock;
+                    Volatile.Write(ref metrics, currentAnalysis);
+                    if (metricsChanged)
+                    {
+                        lastAppearanceAtlasVersion = atlasVersion;
+                        MetricsUpdated?.Invoke();
+                    }
+                }
+            }
+            else
+            {
+                bool rendered = RenderLatest(currentAnalysis);
+                if (rendered && metricsChanged && (visualDrag || MotionClock < backgroundMotionUntil))
+                {
+                    lastAppearanceAtlasVersion = atlasVersion;
+                    MetricsUpdated?.Invoke();
+                }
             }
         }
         else if (currentAnalysis != null && presenter is { HasPublishedSurface: true } && uploadedVersion == atlasVersion)
@@ -475,7 +545,7 @@ internal sealed partial class DesktopGlassSource
             ScreenCaptureExperiment.Enabled));
         if (!needsFollowUp) return;
 
-        if (MotionClock - lastPassStart >= Math.Max(2, motionInterval - 2))
+        if (ElapsedMsSince(lastPassStamp) >= PacedMotionIntervalMs)
         {
             surface.DispatcherQueue.TryEnqueue(DispatcherQueuePriority.High, RequestFrame);
         }

@@ -206,13 +206,14 @@ public sealed class FullFeatureRegressionTests
                 creds.SaveSalary(15000m);
                 Assert.Equal(15000m, creds.LoadSalary());
 
-                // 2. Coin Shop & 9999 balance cap & Effect unlocking
-                Assert.False(shop.UnlockEffect(1)); // insufficient balance (need 100)
-                store.AddCoins(500);
-                Assert.Equal(500, shop.CoinBalance);
-                Assert.True(shop.UnlockEffect(1));
-                Assert.Equal(400, shop.CoinBalance);
+                // 2. Coin Shop, 500 first-install starter coins, 9999 balance cap & Effect unlocking
+                Assert.Equal(PrivacyStore.FirstInstallStarterCoins, shop.CoinBalance);
+                Assert.False(shop.UnlockEffect(EffectCatalog.Koi3DId)); // insufficient balance (need 2000)
+                Assert.True(shop.UnlockEffect(1)); // price = 100
+                Assert.Equal(PrivacyStore.FirstInstallStarterCoins - 100, shop.CoinBalance);
                 Assert.True(shop.EffectUnlocked(1));
+                store.AddCoins(500);
+                Assert.Equal(PrivacyStore.FirstInstallStarterCoins + 400, shop.CoinBalance);
 
                 shop.SelectEffect(1);
                 Assert.Equal(1, shop.SelectedEffect);

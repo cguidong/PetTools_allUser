@@ -41,13 +41,21 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             DrawGodRays(light);
             DrawTexturedMesh(floorMesh, Matrix4x4.CreateTranslation(0f, FloorY - 0.12f, 0f), substrateTex, texSize, keyDir, rimDir, fogCol, fogDensity, light, cullBack: true, opaque: true, alphaScale: 1f, causticBoost: light ? 0.14f : 0.28f);
             DrawKoiFloorShadow(light);
-            // Smoothly scale ONLY the water wall/floor opacity from 0..100% while keeping koi, rocks, plants & bubbles razor-sharp!
+            // Smoothly premultiply ONLY the water wall/floor opacity from 0..100% so workBuffer stays
+            // strictly premultiplied BGRA throughout the entire pipeline (zero post-pass double-premultiply).
             if (!opaqueTank)
             {
                 fixed (byte* fbBg = workBuffer)
                 {
                     int totalBytes = width * height * 4;
-                    for (int idx = 3; idx < totalBytes; idx += 4) fbBg[idx] = bgAlpha;
+                    int a = bgAlpha;
+                    for (int idx = 0; idx < totalBytes; idx += 4)
+                    {
+                        fbBg[idx + 0] = (byte)((fbBg[idx + 0] * a + 127) / 255);
+                        fbBg[idx + 1] = (byte)((fbBg[idx + 1] * a + 127) / 255);
+                        fbBg[idx + 2] = (byte)((fbBg[idx + 2] * a + 127) / 255);
+                        fbBg[idx + 3] = bgAlpha;
+                    }
                 }
             }
         }
@@ -210,22 +218,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             DrawStardustSparkle(sd.Pos, sd.Radius, fade * twinkle, light, sd.TintMode);
         }
 
-        DrawWaterSurfaceAndRipples(light);
-        if (opaqueTank) return;
-        fixed (byte* fbOut = workBuffer)
-        {
-            int totalBytes = width * height * 4;
-            for (int idx = 0; idx < totalBytes; idx += 4)
-            {
-                int a = fbOut[idx + 3];
-                if (a < 255)
-                {
-                    fbOut[idx + 0] = (byte)((fbOut[idx + 0] * a + 127) / 255);
-                    fbOut[idx + 1] = (byte)((fbOut[idx + 1] * a + 127) / 255);
-                    fbOut[idx + 2] = (byte)((fbOut[idx + 2] * a + 127) / 255);
-                }
-            }
-        }
+        DrawWaterSurfaceAndRipples(light, drawSurfaceShimmer: bgAlpha > 0);
     }
 
     void DrawGodRays(bool light)
@@ -327,35 +320,40 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         }
     }
 
-    void DrawWaterSurfaceAndRipples(bool light)
+    void DrawWaterSurfaceAndRipples(bool light, bool drawSurfaceShimmer)
     {
-        Span<float> shimmerByX = stackalloc float[width];
-        for (int x = 0; x < width; x++)
+        if (drawSurfaceShimmer)
         {
-            float shimmer = MathF.Sin(x * 0.07f + simTime * 1.6f) * 0.5f + 0.5f;
-            shimmerByX[x] = 0.65f + 0.35f * shimmer;
-        }
-        int surfH = (int)(height * 0.14f);
-        float invSurfH = 1f / Math.Max(1, surfH);
-        float addB = light ? 198f : 185f, addG = light ? 212f : 225f, addR = light ? 208f : 220f;
-        fixed (byte* fb = workBuffer)
-        {
-            for (int y = 0; y < surfH; y++)
+            Span<float> shimmerByX = stackalloc float[width];
+            for (int x = 0; x < width; x++)
             {
-                float fy = y * invSurfH;
-                float wave = MathF.Sin(fy * 6f + simTime * 1.8f) * 0.5f + 0.5f;
-                float a = (1f - fy) * (light ? 0.10f : 0.13f) * (0.7f + 0.3f * wave);
-                byte* row = fb + y * width * 4;
-                for (int x = 0; x < width; x++)
+                float shimmer = MathF.Sin(x * 0.07f + simTime * 1.6f) * 0.5f + 0.5f;
+                shimmerByX[x] = 0.65f + 0.35f * shimmer;
+            }
+            int surfH = (int)(height * 0.14f);
+            float invSurfH = 1f / Math.Max(1, surfH);
+            float addB = light ? 198f : 185f, addG = light ? 212f : 225f, addR = light ? 208f : 220f;
+            fixed (byte* fb = workBuffer)
+            {
+                for (int y = 0; y < surfH; y++)
                 {
-                    float pa = a * shimmerByX[x];
-                    byte* px = row + x * 4;
-                    int b = px[0] + (int)(addB * pa);
-                    int g = px[1] + (int)(addG * pa);
-                    int r = px[2] + (int)(addR * pa);
-                    px[0] = b > 255 ? (byte)255 : (byte)b;
-                    px[1] = g > 255 ? (byte)255 : (byte)g;
-                    px[2] = r > 255 ? (byte)255 : (byte)r;
+                    float fy = y * invSurfH;
+                    float wave = MathF.Sin(fy * 6f + simTime * 1.8f) * 0.5f + 0.5f;
+                    float a = (1f - fy) * (light ? 0.10f : 0.13f) * (0.7f + 0.3f * wave);
+                    byte* row = fb + y * width * 4;
+                    for (int x = 0; x < width; x++)
+                    {
+                        byte* px = row + x * 4;
+                        int dstA = px[3];
+                        if (dstA == 0) continue;
+                        float pa = a * shimmerByX[x] * (dstA / 255f);
+                        int b = px[0] + (int)(addB * pa);
+                        int g = px[1] + (int)(addG * pa);
+                        int r = px[2] + (int)(addR * pa);
+                        px[0] = b > dstA ? (byte)dstA : (byte)b;
+                        px[1] = g > dstA ? (byte)dstA : (byte)g;
+                        px[2] = r > dstA ? (byte)dstA : (byte)r;
+                    }
                 }
             }
         }
@@ -410,7 +408,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                         dst[0] = (byte)(dst[0] * inv + bCol * a);
                         dst[1] = (byte)(dst[1] * inv + gCol * a);
                         dst[2] = (byte)(dst[2] * inv + rCol * a);
-                        int newA = dst[3] + (int)(a * 140f);
+                        int newA = (int)(dst[3] * inv + 255f * a + 0.5f);
                         dst[3] = newA > 255 ? (byte)255 : (byte)newA;
                     }
                 }
@@ -451,18 +449,21 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                     float a = falloff * falloff * baseStrength;
                     if (a <= 0.008f) continue;
                     byte* dst = row + x * 4;
+                    float invA = 1f - a;
+                    int outA = (int)(dst[3] * invA + 255f * a + 0.5f);
+                    if (outA > 255) outA = 255;
+                    dst[3] = (byte)outA;
                     if (!light)
                     {
-                        dst[0] = (byte)Math.Min(255, dst[0] + gb * a);
-                        dst[1] = (byte)Math.Min(255, dst[1] + gg * a);
-                        dst[2] = (byte)Math.Min(255, dst[2] + gr * a);
+                        dst[0] = (byte)Math.Min(outA, dst[0] + (int)(gb * a));
+                        dst[1] = (byte)Math.Min(outA, dst[1] + (int)(gg * a));
+                        dst[2] = (byte)Math.Min(outA, dst[2] + (int)(gr * a));
                     }
                     else
                     {
-                        float invA = 1f - a;
-                        dst[0] = (byte)Math.Clamp((int)(dst[0] * invA + gb * a), 0, 255);
-                        dst[1] = (byte)Math.Clamp((int)(dst[1] * invA + gg * a), 0, 255);
-                        dst[2] = (byte)Math.Clamp((int)(dst[2] * invA + gr * a), 0, 255);
+                        dst[0] = (byte)Math.Clamp((int)(dst[0] * invA + gb * a), 0, outA);
+                        dst[1] = (byte)Math.Clamp((int)(dst[1] * invA + gg * a), 0, outA);
+                        dst[2] = (byte)Math.Clamp((int)(dst[2] * invA + gr * a), 0, outA);
                     }
                 }
             }
@@ -528,24 +529,23 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                     float sg = haloG + (coreG - haloG) * coreMix;
                     float sb = haloB + (coreB - haloB) * coreMix;
                     byte* dst = row + x * 4;
-                    if (!light)
-                    {
-                        dst[0] = (byte)Math.Min(255, dst[0] + sb * a * 0.88f);
-                        dst[1] = (byte)Math.Min(255, dst[1] + sg * a * 0.88f);
-                        dst[2] = (byte)Math.Min(255, dst[2] + sr * a * 0.88f);
-                        int newA = dst[3] + (int)(a * 165f);
-                        dst[3] = newA > 255 ? (byte)255 : (byte)newA;
-                    }
-                    else
-                    {
-                        // Luminous screen-blended starlight on light pond: brightens cleanly without muddy spots
                         float inv = 1f - a;
-                        dst[0] = (byte)Math.Min(255, dst[0] * inv + sb * a + (255f - dst[0]) * star * alpha * 0.35f);
-                        dst[1] = (byte)Math.Min(255, dst[1] * inv + sg * a + (255f - dst[1]) * star * alpha * 0.35f);
-                        dst[2] = (byte)Math.Min(255, dst[2] * inv + sr * a + (255f - dst[2]) * star * alpha * 0.35f);
-                        int newA = dst[3] + (int)(a * 145f);
-                        dst[3] = newA > 255 ? (byte)255 : (byte)newA;
-                    }
+                        int newA = (int)(dst[3] * inv + 255f * a + 0.5f);
+                        if (newA > 255) newA = 255;
+                        dst[3] = (byte)newA;
+                        if (!light)
+                        {
+                            dst[0] = (byte)Math.Min(newA, dst[0] + (int)(sb * a * 0.88f));
+                            dst[1] = (byte)Math.Min(newA, dst[1] + (int)(sg * a * 0.88f));
+                            dst[2] = (byte)Math.Min(newA, dst[2] + (int)(sr * a * 0.88f));
+                        }
+                        else
+                        {
+                            // Luminous screen-blended starlight on light pond: brightens cleanly without muddy spots
+                            dst[0] = (byte)Math.Min(newA, (int)(dst[0] * inv + sb * a + (newA - dst[0]) * star * alpha * 0.35f));
+                            dst[1] = (byte)Math.Min(newA, (int)(dst[1] * inv + sg * a + (newA - dst[1]) * star * alpha * 0.35f));
+                            dst[2] = (byte)Math.Min(newA, (int)(dst[2] * inv + sr * a + (newA - dst[2]) * star * alpha * 0.35f));
+                        }
                 }
             }
         }
@@ -703,7 +703,8 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                             px[1] = (byte)(px[1] * inv + baseG * pa);
                             px[2] = (byte)(px[2] * inv + baseR * pa);
                         }
-                        px[3] = 255;
+                        int outA = (int)(px[3] * inv + 255f * pa + 0.5f);
+                        px[3] = outA > 255 ? (byte)255 : (byte)outA;
                     }
                     else
                     {
@@ -723,7 +724,8 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                             px[0] = (byte)(px[0] * inv + bb * alpha);
                             px[1] = (byte)(px[1] * inv + gb * alpha);
                             px[2] = (byte)(px[2] * inv + rb * alpha);
-                            px[3] = 255;
+                            int outA = (int)(px[3] * inv + 255f * alpha + 0.5f);
+                            px[3] = outA > 255 ? (byte)255 : (byte)outA;
                         }
                     }
                 }

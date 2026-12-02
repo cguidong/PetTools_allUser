@@ -83,6 +83,9 @@ internal static partial class WindowBackdropCapture
     // A pending replacement must not keep pixels from a source that left the desktop.
     internal static bool CanReuseFrame(Frame frame) => Array.TrueForAll(frame.SourceWindows, IsWindowAvailable);
 
+    // Fast UI-thread check (zero cross-process DWM RPC); capture worker verifies DWM cloaking.
+    internal static bool CanReuseFrameLocally(Frame frame) => Array.TrueForAll(frame.SourceWindows, IsWindowLocallyAvailable);
+
     // Even a desktop-only snapshot becomes stale when a window enters its screen region.
     internal static bool CanReuseFrame(Frame frame, IntPtr excludedHandle, int x, int y, int width, int height) =>
         !frame.PendingRegion && frame.ScreenX == x && frame.ScreenY == y &&
@@ -94,8 +97,11 @@ internal static partial class WindowBackdropCapture
         (long)x + width <= (long)frame.ScreenX + frame.Width &&
         (long)y + height <= (long)frame.ScreenY + frame.Height;
 
+    internal static bool IsWindowLocallyAvailable(IntPtr window) =>
+        IsWindow(window) && IsWindowVisible(window) && !IsIconic(window);
+
     internal static bool IsWindowAvailable(IntPtr window) =>
-        IsWindow(window) && IsWindowVisible(window) && !IsIconic(window) && !IsCloaked(window);
+        IsWindowLocallyAvailable(window) && !IsCloaked(window);
 
     // On Windows 10, do not ask Chromium to repaint while its GPU capture is unavailable.
     // The previous complete scene is retained until a compositor frame is ready.
@@ -150,8 +156,8 @@ internal static partial class WindowBackdropCapture
             }
 
             int outputLength = checked(width * height * 4);
-            var output = reusableOutput?.Length == outputLength ? reusableOutput : new byte[outputLength];
-            if (ReferenceEquals(output, reusableOutput)) Array.Clear(output);
+            var output = (reusableOutput != null && reusableOutput.Length >= outputLength) ? reusableOutput : new byte[outputLength];
+            if (ReferenceEquals(output, reusableOutput)) Array.Clear(output, 0, outputLength);
             if (ReferenceEquals(output, sliceBuffer)) sliceBuffer = null;
 
             LastPendingReason = null;
@@ -170,14 +176,12 @@ internal static partial class WindowBackdropCapture
             FillUncoveredDesktop(ctx);
             capturedCount = ctx.Captured;
 
-            for (int index = 3; index < output.Length; index += 4) output[index] = 255;
+            ForceOpaqueAlpha(output, outputLength);
 
-            // Skip the redundant geometry consistency check ONLY while dragging the widget itself;
-            // when the widget is stationary and a background window is smoothly sliding across it
-            // (`avoidBlockingSources == true`), only abort if the Z-order HWND stack changed mid-capture
-            // (`sceneOrder != latestOrder`) — NEVER discard smooth sliding frames just because the
-            // moving window shifted a few pixels during the 1-3ms composition pass.
-            if (!CompositorWindowCapture.HostMoving && (ctx.Captured >= 2 || ctx.PendingRegion || ctx.Captured != ctx.LiveSources))
+            // Skip the redundant geometry consistency check when dragging the widget itself OR once
+            // pending grace has expired (`allowPendingFill == true`), preventing an infinite discard
+            // livelock when multiple overlapping windows rapidly reorder behind a stationary widget.
+            if (!CompositorWindowCapture.HostMoving && !allowPendingFill && (ctx.Captured >= 2 || ctx.PendingRegion || ctx.Captured != ctx.LiveSources))
             {
                 ulong latestLayout = GetLayoutStamp(excludedHandle, targetX, targetY, width, height, out ulong latestOrder);
                 bool layoutShifted = !avoidBlockingSources && sceneLayout != latestLayout;
@@ -205,23 +209,58 @@ internal static partial class WindowBackdropCapture
         }
     }
 
+    private static long screenExperimentFallbackUntil;
+
+    private static unsafe void ForceOpaqueAlpha(byte[] buffer, int validByteLength)
+    {
+        int len = Math.Min(validByteLength, buffer.Length);
+        if (len < 4) return;
+        const ulong alphaMask = 0xFF000000_FF000000UL;
+        fixed (byte* p = buffer)
+        {
+            ulong* u = (ulong*)p;
+            int pairs = len >> 3;
+            for (int i = 0; i < pairs; i++) u[i] |= alphaMask;
+            if ((len & 7) >= 4) p[pairs * 8 + 3] = 255;
+        }
+    }
+
     private static bool TryCaptureScreenExperiment(int targetX, int targetY, int width, int height,
         byte[]? reusableOutput, ulong? precomputedLayoutStamp, out Frame? frame)
     {
         frame = null;
         if (!ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.RemoteEnabled) return false;
+        long now = Environment.TickCount64;
+        if (now < Volatile.Read(ref screenExperimentFallbackUntil)) return false;
 
         byte[]? pixels = null;
         bool liveUpdates = false;
+        // Read state under RemoteGate without holding RemoteGate across slow DXGI/BitBlt capture
+        // (avoids blocking UI-thread UpdateRemoteBackdrop).
+        bool canRun;
+        bool missingAffinity;
         lock (ScreenCaptureExperiment.RemoteGate)
         {
-            if (ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.AffinityReady)
-            {
-                frame = Failed("实验采样无法排除挂件，已停止采样。", width, height, 0);
-                return true;
-            }
-            if (ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled)
-                pixels = ScreenCaptureExperiment.Capture(targetX, targetY, width, height, out liveUpdates, reusableOutput);
+            missingAffinity = ScreenCaptureExperiment.Enabled && !ScreenCaptureExperiment.AffinityReady;
+            canRun = !missingAffinity && (ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled);
+        }
+        if (missingAffinity)
+        {
+            // Degrade smoothly to per-window capture instead of freezing glass on Ready=False.
+            Volatile.Write(ref screenExperimentFallbackUntil, now + 3000);
+            return false;
+        }
+        if (!canRun) return false;
+        try
+        {
+            pixels = ScreenCaptureExperiment.Capture(targetX, targetY, width, height, out liveUpdates, reusableOutput);
+        }
+        catch
+        {
+            // When BOTH DXGI DuplicateOutput (e.g. E_ACCESSDENIED under RDP/multi-GPU/lock) and GDI BitBlt fail,
+            // fall through seamlessly to per-window WindowBackdropCapture instead of leaving Win10 glass dead at 0 FPS!
+            Volatile.Write(ref screenExperimentFallbackUntil, now + 3000);
+            return false;
         }
         if (pixels == null) return false;
 

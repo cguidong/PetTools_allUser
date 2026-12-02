@@ -268,9 +268,13 @@ public sealed class OverlayFilterPolicyTests
         // NVIDIA Overlay (CEF-OSC-WIDGET) and shadow windows must be skipped BEFORE creating a WGC session
         Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("CEF-OSC-WIDGET"));
         Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("cef-osc-widget"));
+        Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("AMDDVROverlay"));
+        Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("RTSSOSD"));
+        Assert.True(OverlayFilterPolicy.IsTransparentOverlayClass("YouPanHungryKoi3DOverlay"));
         Assert.False(OverlayFilterPolicy.IsTransparentOverlayClass("Chrome_WidgetWin_1"));
 
         Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle: 0, className: "CEF-OSC-WIDGET", isKnownCaptureOverlay: false));
+        Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle: 0, className: "YouPanHungryKoi3DOverlay", isKnownCaptureOverlay: false));
         Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(exStyle: 0, className: "SysShadow", isKnownCaptureOverlay: false));
         Assert.True(OverlayFilterPolicy.ShouldSkipBeforeCapture(
             exStyle: OverlayFilterPolicy.WsExTransparent | OverlayFilterPolicy.WsExLayered,
@@ -283,5 +287,28 @@ public sealed class OverlayFilterPolicyTests
             exStyle: OverlayFilterPolicy.WsExLayered | OverlayFilterPolicy.WsExToolWindow,
             className: "ThunderFloatingBall",
             isKnownCaptureOverlay: true));
+    }
+
+    [Fact]
+    public void HasTransparentCapturePixels_VectorizedScanHandlesAllAlignmentsAndSingleTransparentPixel()
+    {
+        // Test odd pixel count (17 pixels = 68 bytes: 8 ulongs + 1 trailing pixel)
+        var buf = new byte[17 * 4];
+        for (int p = 0; p < 17; p++)
+        {
+            buf[p * 4 + 0] = (byte)(p * 7);
+            buf[p * 4 + 1] = (byte)(p * 11);
+            buf[p * 4 + 2] = (byte)(p * 13);
+            buf[p * 4 + 3] = 255;
+        }
+        Assert.False(OverlayFilterPolicy.HasTransparentCapturePixels(buf, buf.Length));
+
+        // Flip every single pixel position (both 64-bit word lanes and trailing odd pixel) to alpha < 255
+        for (int p = 0; p < 17; p++)
+        {
+            buf[p * 4 + 3] = 254;
+            Assert.True(OverlayFilterPolicy.HasTransparentCapturePixels(buf, buf.Length));
+            buf[p * 4 + 3] = 255;
+        }
     }
 }

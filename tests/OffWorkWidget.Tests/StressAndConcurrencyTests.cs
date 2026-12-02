@@ -45,8 +45,8 @@ public sealed class StressAndConcurrencyTests
             await Task.WhenAll(tasks);
             await store.DrainWritesAsync();
 
-            // 25 coin-add tasks * 10 coins = 250 exact (no lost writes, no SQLITE_BUSY)
-            Assert.Equal(250, store.CoinBalance);
+            // 500 first-install starter coins + 25 coin-add tasks * 10 coins = 750 exact (no lost writes, no SQLITE_BUSY)
+            Assert.Equal(PrivacyStore.FirstInstallStarterCoins + 250, store.CoinBalance);
             Assert.Equal(250, store.CoinCount);
         }
         finally { try { Directory.Delete(dir, true); } catch { } }

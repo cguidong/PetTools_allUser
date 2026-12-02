@@ -2,6 +2,7 @@
 using System;
 using System.Numerics;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Microsoft.Graphics.DirectX;
 using Microsoft.UI.Composition;
 using Microsoft.UI.Xaml.Hosting;
@@ -21,21 +22,12 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
     const int ContextUnmapSlot = 15;
     const int ContextCopyRegionSlot = 46;
     const int ContextUpdateSubresourceSlot = 48;
-    const int MultithreadSetProtectedSlot = 5;
     const int CompositorCreateGraphicsDeviceSlot = 3;
     const int DrawingSurfaceBeginDrawSlot = 3;
     const int DrawingSurfaceEndDrawSlot = 4;
     const int DrawingSurfaceResizeSlot = 5;
 
-    const int DxgiErrorDeviceRemoved = unchecked((int)0x887A0005);
-    const int DxgiErrorDeviceHung = unchecked((int)0x887A0006);
-    const int DxgiErrorDeviceReset = unchecked((int)0x887A0007);
-    const int DxgiErrorDriverInternalError = unchecked((int)0x887A0020);
     const uint DxgiFormatB8G8R8A8Unorm = 87;
-    const uint D3d11CreateDeviceBgraSupport = 0x20;
-    const uint D3d11SdkVersion = 7;
-
-    static readonly Guid IidId3d10Multithread = new("9b7e4e00-342c-4106-a19f-4f2704f689f0");
     static readonly Guid IidId3d11Texture2D = new("6f15aaf2-d208-4e89-9ab4-489535d34f9c");
     static readonly Guid IidIdxgiSurface = new("cafcb56c-6ac3-4889-bf47-9e23bbd260ec");
     static readonly Guid IidCompositorInterop = new("FAB19398-6D19-4D8A-B752-8F096C396069");
@@ -44,15 +36,25 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
     void OnRenderingDeviceReplaced(CompositionGraphicsDevice sender, RenderingDeviceReplacedEventArgs args)
     {
         if (disposed) return;
-        bool needSharedReset;
-        lock (gpuGate)
+        // Mark deviceLost immediately BEFORE trying gpuGate so a TDR-stalled worker can never freeze UI.
+        deviceLost = true;
+        bool needSharedReset = true;
+        bool lockTaken = false;
+        try
         {
-            deviceLost = true;
-            hasStagedFrame = false;
-            hasPresentedFrame = false;
-            recoveryFailureCount = 0;
-            nextRecoveryAllowedAt = 0;
-            needSharedReset = sharedDeviceGen < 0 || sharedDeviceGen == CompositorWindowCapture.SharedDeviceGeneration;
+            Monitor.TryEnter(gpuGate, 20, ref lockTaken);
+            if (lockTaken)
+            {
+                hasStagedFrame = false;
+                hasPresentedFrame = false;
+                recoveryFailureCount = 0;
+                nextRecoveryAllowedAt = 0;
+                needSharedReset = sharedDeviceGen < 0 || sharedDeviceGen == CompositorWindowCapture.SharedDeviceGeneration;
+            }
+        }
+        finally
+        {
+            if (lockTaken) Monitor.Exit(gpuGate);
         }
         // Only reset the shared WGC D3D11 device if it hasn't already moved to a newer generation
         // (avoids redundant reset cascades during WM_DISPLAYCHANGE + RenderingDeviceReplaced bursts).
@@ -103,7 +105,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
 
     void CreateDevicesLocked()
     {
-        IntPtr device = IntPtr.Zero, context = IntPtr.Zero, multithread = IntPtr.Zero;
+        IntPtr device = IntPtr.Zero, context = IntPtr.Zero;
         try
         {
             // Prefer sharing CompositorWindowCapture's D3D11 device so WGC GPU surfaces can copy
@@ -115,39 +117,24 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
                 ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)Slot(device, DeviceImmediateContextSlot))(device, &context);
                 if (context == IntPtr.Zero)
                 {
-                    Marshal.Release(device);
-                    device = IntPtr.Zero;
+                    D3D11Interop.SafeRelease(ref device);
                     sharedDeviceGen = -1;
                 }
             }
             if (device == IntPtr.Zero)
             {
-                int hr = D3D11CreateDevice(IntPtr.Zero, 1 /* D3D_DRIVER_TYPE_HARDWARE */, IntPtr.Zero,
-                    D3d11CreateDeviceBgraSupport, IntPtr.Zero, 0, D3d11SdkVersion, out device, out _, out context);
-                if (hr < 0)
-                {
-                    if (context != IntPtr.Zero) { Marshal.Release(context); context = IntPtr.Zero; }
-                    if (device != IntPtr.Zero) { Marshal.Release(device); device = IntPtr.Zero; }
-                    hr = D3D11CreateDevice(IntPtr.Zero, 5 /* D3D_DRIVER_TYPE_WARP */, IntPtr.Zero,
-                        D3d11CreateDeviceBgraSupport, IntPtr.Zero, 0, D3d11SdkVersion, out device, out _, out context);
-                }
-                Marshal.ThrowExceptionForHR(hr);
+                Marshal.ThrowExceptionForHR(D3D11Interop.CreateHardwareOrWarpDevice(out device, out context));
             }
 
-            Guid mtIid = IidId3d10Multithread;
-            if (Marshal.QueryInterface(context, ref mtIid, out multithread) >= 0 && multithread != IntPtr.Zero)
-            {
-                ((delegate* unmanaged[Stdcall]<IntPtr, int, int>)Slot(multithread, MultithreadSetProtectedSlot))(multithread, 1);
-            }
+            D3D11Interop.EnableMultithreadProtection(context);
 
             d3dDevice = device; device = IntPtr.Zero;
             d3dContext = context; context = IntPtr.Zero;
         }
         finally
         {
-            if (multithread != IntPtr.Zero) Marshal.Release(multithread);
-            if (context != IntPtr.Zero) Marshal.Release(context);
-            if (device != IntPtr.Zero) Marshal.Release(device);
+            D3D11Interop.SafeRelease(ref context);
+            D3D11Interop.SafeRelease(ref device);
         }
     }
 
@@ -227,36 +214,56 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
         if (compositor == null || hostElement == null) throw new InvalidOperationException("Host visual not ready.");
         IntPtr compositorPtr = ((IWinRTObject)compositor).NativeObject.ThisPtr;
         IntPtr interopPtr = IntPtr.Zero;
+        IntPtr renderDev = IntPtr.Zero;
         IntPtr gfxDevPtr = IntPtr.Zero;
+        IntPtr newSurfInterop = IntPtr.Zero;
         try
         {
             Guid interopIid = IidCompositorInterop;
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(compositorPtr, ref interopIid, out interopPtr));
-            IntPtr renderDev;
-            lock (gpuGate) { renderDev = d3dDevice; }
+            lock (gpuGate)
+            {
+                if (d3dDevice == IntPtr.Zero) throw new InvalidOperationException("D3D11 device not initialized.");
+                Marshal.AddRef(d3dDevice);
+                renderDev = d3dDevice;
+            }
             Marshal.ThrowExceptionForHR(
                 ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr*, int>)Slot(interopPtr, CompositorCreateGraphicsDeviceSlot))
                     (interopPtr, renderDev, &gfxDevPtr));
             var newGfxDev = MarshalInterface<CompositionGraphicsDevice>.FromAbi(gfxDevPtr);
-            // The glass backdrop surface is 100% opaque (outer rounded contour is owned by surfaceGeometry).
-            // Using DirectXAlphaMode.Ignore prevents A=0 GPU backbuffers (Chromium/Electron/NVIDIA after GPU reset)
-            // from turning into pure-black transparent holes or super-luminous additive white flashes in DComp.
+            // On Windows 11 (where DirectGPU WGC may deliver A=0 opaque backbuffers), use DirectXAlphaMode.Ignore.
+            // On Windows 10 (19041-19045), DirectGPU is disabled and every capture buffer already forces Alpha=255,
+            // so use DirectXAlphaMode.Premultiplied to avoid older Win10 DComp/WDDM 2.6-2.7 Ignore-alpha quirks.
             CompositionDrawingSurface newSurface;
+            bool ignoresAlpha = false;
             var surfSize = new SizeInt32(Math.Max(64, width), Math.Max(64, height));
-            try
+            if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000))
             {
-                newSurface = newGfxDev.CreateDrawingSurface2(
-                    surfSize, DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Ignore);
+                try
+                {
+                    newSurface = newGfxDev.CreateDrawingSurface2(
+                        surfSize, DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Ignore);
+                    ignoresAlpha = true;
+                }
+                catch
+                {
+                    newSurface = newGfxDev.CreateDrawingSurface2(
+                        surfSize, DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Premultiplied);
+                    ignoresAlpha = false;
+                }
             }
-            catch
+            else
             {
                 newSurface = newGfxDev.CreateDrawingSurface2(
                     surfSize, DirectXPixelFormat.B8G8R8A8UIntNormalized, DirectXAlphaMode.Premultiplied);
+                ignoresAlpha = false;
             }
+            surfaceIgnoresAlpha = ignoresAlpha;
+            CompositorWindowCapture.PresenterIgnoresAlpha = ignoresAlpha;
 
             IntPtr surfRaw = ((IWinRTObject)newSurface).NativeObject.ThisPtr;
             Guid surfInteropIid = IidCompositionDrawingSurfaceInterop;
-            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(surfRaw, ref surfInteropIid, out IntPtr newSurfInterop));
+            Marshal.ThrowExceptionForHR(Marshal.QueryInterface(surfRaw, ref surfInteropIid, out newSurfInterop));
 
             var oldSurface = drawingSurface;
             var oldGfxDev = graphicsDevice;
@@ -265,6 +272,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
             {
                 oldSurfInterop = surfaceInterop;
                 surfaceInterop = newSurfInterop;
+                newSurfInterop = IntPtr.Zero;
                 surfaceW = Math.Max(64, width);
                 surfaceH = Math.Max(64, height);
             }
@@ -306,7 +314,9 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
         }
         finally
         {
+            if (newSurfInterop != IntPtr.Zero) Marshal.Release(newSurfInterop);
             if (gfxDevPtr != IntPtr.Zero) Marshal.Release(gfxDevPtr);
+            if (renderDev != IntPtr.Zero) Marshal.Release(renderDev);
             if (interopPtr != IntPtr.Zero) Marshal.Release(interopPtr);
         }
     }
@@ -327,7 +337,31 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
     {
         if (disposed) return;
         disposed = true;
-        lock (gpuGate) { ReleaseGpuResourcesLocked(); }
+        surfaceIgnoresAlpha = false;
+        CompositorWindowCapture.PresenterIgnoresAlpha = false;
+        bool lockTaken = false;
+        try
+        {
+            Monitor.TryEnter(gpuGate, 250, ref lockTaken);
+            if (lockTaken) ReleaseGpuResourcesLocked();
+            else
+            {
+                var deferredSurface = drawingSurface;
+                var deferredDevice = graphicsDevice;
+                drawingSurface = null;
+                graphicsDevice = null;
+                _ = System.Threading.Tasks.Task.Run(() =>
+                {
+                    lock (gpuGate) ReleaseGpuResourcesLocked();
+                    try { deferredSurface?.Dispose(); } catch { }
+                    try { deferredDevice?.Dispose(); } catch { }
+                });
+            }
+        }
+        finally
+        {
+            if (lockTaken) Monitor.Exit(gpuGate);
+        }
         try { if (hostElement != null) ElementCompositionPreview.SetElementChildVisual(hostElement, null); } catch { }
         try { if (spriteVisual != null) { spriteVisual.Brush = null; spriteVisual.Dispose(); } } catch { }
         try { if (surfaceBrush != null) { surfaceBrush.Surface = null; surfaceBrush.Dispose(); } } catch { }
@@ -342,9 +376,7 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
         hostElement = null;
     }
 
-    static bool IsDeviceLostHr(int hr) =>
-        hr == DxgiErrorDeviceRemoved || hr == DxgiErrorDeviceHung ||
-        hr == DxgiErrorDeviceReset || hr == DxgiErrorDriverInternalError;
+    static bool IsDeviceLostHr(int hr) => D3D11Interop.IsDeviceLostHr(hr);
 
     static IntPtr Slot(IntPtr instance, int slot) => ((IntPtr*)*(IntPtr*)instance)[slot];
 
@@ -370,15 +402,5 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
     [StructLayout(LayoutKind.Sequential)]
     struct MappedResource { internal IntPtr Data; internal uint RowPitch, DepthPitch; }
 
-    [ComImport, Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IDirect3DDxgiInterfaceAccess
-    {
-        [PreserveSig] int GetInterface(ref Guid iid, out IntPtr result);
-    }
-
-    [DllImport("d3d11.dll")]
-    static extern int D3D11CreateDevice(
-        IntPtr adapter, uint driverType, IntPtr software, uint flags,
-        IntPtr featureLevels, uint featureLevelsCount, uint sdkVersion,
-        out IntPtr device, out uint featureLevel, out IntPtr immediateContext);
+    // IDirect3DDxgiInterfaceAccess & D3D11CreateDevice centralized in D3D11Interop.
 }

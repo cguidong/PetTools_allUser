@@ -72,11 +72,21 @@ public sealed partial class MainWindow
 
     static void MoveCursorAbsolute(int x, int y)
     {
-        int width = Math.Max(1, GetSystemMetrics(0)), height = Math.Max(1, GetSystemMetrics(1));
-        mouse_event(0x8001 /* MOVE | ABSOLUTE */,
-            (int)Math.Round(x * 65535.0 / Math.Max(1, width - 1)),
-            (int)Math.Round(y * 65535.0 / Math.Max(1, height - 1)), 0, IntPtr.Zero);
+        int vx = GetSystemMetrics(76 /* SM_XVIRTUALSCREEN */);
+        int vy = GetSystemMetrics(77 /* SM_YVIRTUALSCREEN */);
+        int vw = Math.Max(1, GetSystemMetrics(78 /* SM_CXVIRTUALSCREEN */));
+        int vh = Math.Max(1, GetSystemMetrics(79 /* SM_CYVIRTUALSCREEN */));
+        int normX = (int)Math.Round((x - vx) * 65535.0 / Math.Max(1, vw - 1));
+        int normY = (int)Math.Round((y - vy) * 65535.0 / Math.Max(1, vh - 1));
+        mouse_event(0xC001 /* MOVE | ABSOLUTE | VIRTUALDESK */,
+            Math.Clamp(normX, 0, 65535),
+            Math.Clamp(normY, 0, 65535), 0, IntPtr.Zero);
     }
+
+    // Never initialize WinRT/XAML FontFamily in a static field: background Save() touches
+    // MainWindow.saveLock on a ThreadPool thread and would poison MainWindow..cctor with RPC_E_WRONG_THREAD.
+    FontFamily? matrixFont;
+    FontFamily MatrixFont => matrixFont ??= new FontFamily("Consolas");
 
     void ClearAmbientShopEffects()
     {
@@ -90,6 +100,10 @@ public sealed partial class MainWindow
         ambientEffects.Children.Clear();
         ambientClick = null;
         ambientParticlesActive = 0;
+        ambientEffectKind = 0;
+        InvalidateCelestialHeadingCache();
+        lightEffectPacer.Reset();
+        heavy3DEffectPacer.Reset();
     }
 
     DispatcherQueueTimer? shopEffectPreviewTimer;
@@ -276,13 +290,15 @@ public sealed partial class MainWindow
         if (shouldSleep == windowSleepPaused) return;
         windowSleepPaused = shouldSleep;
         bool pauseWork = shouldSleep || minimalIdleActive;
-        PauseAmbientStoriesForDrag(pauseWork);
-        if (!isDragging) SetPetAnimationsDragPaused(pauseWork);
+        PauseAmbientStoriesForDrag(pauseWork || settingsWindowDragging);
+        if (!isDragging && !settingsWindowDragging) SetPetAnimationsDragPaused(pauseWork);
         SyncMusicMonitorSleepState(pauseWork);
         if (shouldSleep)
         {
+            koi3DRenderer?.CancelBreachApproach();
+            koi3DRenderer?.SetHungryFishAway(false);
             koi3DHungryWindow?.Suspend();
-            desktopSource.Pause();
+            if (!isDragging) desktopSource.Pause();
         }
         else if (!koi3DPausedGlass && IsWindowVisible(hwnd))
         {
@@ -316,20 +332,23 @@ public sealed partial class MainWindow
         var hw = HardwareCapabilityProbe.Current;
         int displayHz = desktopSource?.DisplayRefreshHz ?? 60;
         var pacer = isHeavySoftware3D ? heavy3DEffectPacer : lightEffectPacer;
+        bool throttledDrag = isActiveDrag || settingsWindowDragging;
         int fps = EffectFrameRatePolicy.ComputeTargetFps(
             hw.Tier,
             displayHz,
             isHeavySoftware3D,
             effectOnAcPower,
             batterySaverLowFps,
-            isActiveDrag,
+            throttledDrag,
             pacer.StepDown);
+        if (settingsWindowDragging)
+            fps = Math.Min(fps, isHeavySoftware3D ? 15 : 30);
         if (!effectTierLogged && GlassProfile.Enabled)
         {
             effectTierLogged = true;
             int fps2D = EffectFrameRatePolicy.ComputeTargetFps(hw.Tier, displayHz, false, effectOnAcPower, batterySaverLowFps, false, 0);
             int fps3D = EffectFrameRatePolicy.ComputeTargetFps(hw.Tier, displayHz, true, effectOnAcPower, batterySaverLowFps, false, 0);
-            GlassProfile.Event($"effect-tier={hw.Tier} cores={hw.LogicalCores} ram={hw.TotalRamMb}MB gpu={hw.HasHardwareGpu} dgpu={hw.IsDiscreteGpu} hz={displayHz} ac={effectOnAcPower} 2d={fps2D}fps 3d={fps3D}fps");
+            GlassProfile.Event($"effect-tier={hw.Tier} cores={hw.LogicalCores} ram={hw.TotalRamMb}MB gpu={hw.HasHardwareGpu} dgpu={hw.IsDiscreteGpu} hz={displayHz} exactHz={(desktopSource?.ExactDisplayRefreshHz ?? displayHz):F2} ac={effectOnAcPower} 2d={fps2D}fps 3d={fps3D}fps");
         }
         return fps;
     }
@@ -337,8 +356,12 @@ public sealed partial class MainWindow
     double GetAdaptiveEffectFrameInterval(bool isHeavySoftware3D, bool isActiveDrag, out int targetFps)
     {
         targetFps = GetAdaptiveEffectTargetFps(isHeavySoftware3D, isActiveDrag);
-        return EffectFrameRatePolicy.FrameIntervalSeconds(targetFps);
+        double exactHz = desktopSource?.ExactDisplayRefreshHz ?? (desktopSource?.DisplayRefreshHz ?? 60);
+        return EffectFrameRatePolicy.ComputeVSyncLockedIntervalSeconds(exactHz, targetFps, isHeavySoftware3D);
     }
+
+    static double GetAdaptiveEffectPacingTolerance(double intervalSeconds) =>
+        EffectFrameRatePolicy.ComputePacingToleranceSeconds(intervalSeconds);
 
     static long StartAdaptiveEffectFrameSample() => Stopwatch.GetTimestamp();
 
@@ -375,10 +398,12 @@ public sealed partial class MainWindow
         if (!celebration)
         {
             ambientPreviewPending = false;
+            if (selectionChanged || preview) InvalidateCelestialHeadingCache();
             if (selectionChanged || (preview && selectedEffect is not (Koi3DShopEffect or MusicNoteShopEffect or 13 or 25 or 26)))
             {
                 ClearAmbientShopEffects();
                 ambientEffectKind = selectedEffect;
+                InvalidateCelestialHeadingCache();
                 if (GlassProfile.Enabled) GlassProfile.Event((shopEffectPreview.HasValue ? "shop-preview=" : "shop-active=") + selectedEffect);
             }
             if (selectedEffect == 0 || (!shopEffectPreview.HasValue && !privacy.EffectUnlocked(selectedEffect))) return;
@@ -392,28 +417,32 @@ public sealed partial class MainWindow
         if (cardWidth < 32 || cardHeight < 32 || surface.XamlRoot == null) return;
         if (selectedEffect == Koi3DShopEffect)
         {
-            // The aquarium schedules its own frames. Preview and parameter changes wake this timer.
+            // Continuous renderers schedule their own VSync frames; preview/param changes wake this timer.
             nextAmbientEffectAt = long.MaxValue;
             StartKoi3DEffect(parameters, cardWidth, cardHeight);
             return;
         }
         if (selectedEffect == MusicNoteShopEffect)
         {
+            nextAmbientEffectAt = long.MaxValue;
             StartMusicNoteEffect(parameters, cardWidth, cardHeight);
             return;
         }
         if (!celebration && UsesRedesignedRenderer(selectedEffect))
         {
+            nextAmbientEffectAt = long.MaxValue;
             StartRedesignedEffect(selectedEffect, parameters, cardWidth, cardHeight);
             return;
         }
         if (selectedEffect == FishShopEffect)
         {
+            nextAmbientEffectAt = long.MaxValue;
             StartFishEffect(parameters, cardWidth, cardHeight);
             return;
         }
         if (!celebration && UsesReferenceRenderer(selectedEffect))
         {
+            nextAmbientEffectAt = long.MaxValue;
             StartReferenceEffect(selectedEffect, parameters, cardWidth, cardHeight);
             return;
         }
@@ -488,7 +517,7 @@ public sealed partial class MainWindow
                     double fontSize = (8 + kind * 3) * parameters.Size;
                     int chars = Random.Shared.Next(4, 8);
                     var flow = new TranslateTransform();
-                    var stream = new TextBlock { FontFamily = new FontFamily("Consolas"), FontSize = fontSize,
+                    var stream = new TextBlock { FontFamily = MatrixFont, FontSize = fontSize,
                         IsTextScaleFactorEnabled = false, LineHeight = fontSize * 1.15, Opacity = 0, IsHitTestVisible = false,
                         TextAlignment = TextAlignment.Center, RenderTransform = flow };
                     var green = lightEffectBackground ? Windows.UI.Color.FromArgb(255, 6, 101, 80) : Windows.UI.Color.FromArgb(255, 52, 211, 153);

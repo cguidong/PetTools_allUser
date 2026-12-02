@@ -21,8 +21,8 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
     {
         try
         {
-            device = GetNative(captureDevice.As<IDirect3DDxgiInterfaceAccess>(),
-                new Guid("db6f6ddb-ac77-4e88-8253-819df9bbf140"));
+            Marshal.ThrowExceptionForHR(D3D11Interop.TryGetDxgiInterface(captureDevice,
+                new Guid("db6f6ddb-ac77-4e88-8253-819df9bbf140"), out device));
             IntPtr immediate = IntPtr.Zero;
             ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr*, void>)Slot(device, ImmediateContextSlot))(device, &immediate);
             context = immediate;
@@ -43,8 +43,8 @@ internal sealed unsafe class NativeCaptureCrop : IDisposable
         if (left < 0 || top < 0 || cropWidth <= 0 || cropHeight <= 0)
             throw new ArgumentOutOfRangeException(nameof(cropWidth));
         long profileStarted = GlassProfile.Timestamp();
-        IntPtr input = GetNative(source.As<IDirect3DDxgiInterfaceAccess>(),
-            new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c"));
+        Marshal.ThrowExceptionForHR(D3D11Interop.TryGetDxgiInterface(source,
+            new Guid("6f15aaf2-d208-4e89-9ab4-489535d34f9c"), out IntPtr input));
         try
         {
             TextureDescription original;

@@ -287,12 +287,13 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             }
         }
 
+        float particleDrag = MathF.Pow(0.96f, Math.Clamp(dt * 60f, 0.05f, 4f));
         for (int i = stardusts.Count - 1; i >= 0; i--)
         {
             var sd = stardusts[i];
             sd.Age += dt;
             sd.Pos += sd.Vel * dt;
-            sd.Vel *= 0.96f;
+            sd.Vel *= particleDrag;
             if (sd.Age >= sd.Life) stardusts.RemoveAt(i);
             else stardusts[i] = sd;
         }
@@ -314,7 +315,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             b.Pos.Y += b.Vy * dt;
             b.Pos.X += (b.Vx + MathF.Sin(t * b.WobbleFreq + b.WobblePhase) * b.WobbleAmp + windBias * 0.18f) * dt;
             b.Pos.Z += (b.Vz + MathF.Cos(t * (b.WobbleFreq * 0.88f) + b.WobblePhase) * b.WobbleAmp) * dt;
-            b.Vx *= 0.96f; b.Vz *= 0.96f;
+            b.Vx *= particleDrag; b.Vz *= particleDrag;
             if (b.Pos.Y >= WaterY - 0.03f || b.Age >= b.Life) bubbles.RemoveAt(i);
             else bubbles[i] = b;
         }

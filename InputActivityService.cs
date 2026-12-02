@@ -9,20 +9,27 @@ internal sealed class InputActivityService : IDisposable
     internal const uint InputMessage = 0x00FF, DeviceChangeMessage = 0x00FE;
     readonly IntPtr window;
     readonly HashSet<(IntPtr Device, int Scan)> pressed = new();
-    internal bool Listening { get; private set; }
+    internal bool Listening => ListeningMouse || ListeningKeyboard;
+    internal bool ListeningMouse { get; private set; }
+    internal bool ListeningKeyboard { get; private set; }
 
     internal InputActivityService(IntPtr window) => this.window = window;
 
-    internal bool SetListening(bool enabled)
+    internal bool SetListening(bool enabled) => SetListening(mouse: enabled, keyboard: enabled);
+
+    internal bool SetListening(bool mouse, bool keyboard)
     {
-        if (Listening == enabled) return true;
+        if (ListeningMouse == mouse && ListeningKeyboard == keyboard) return true;
         const uint remove = 1, inputSink = 0x100, deviceNotify = 0x2000;
-        uint flags = enabled ? inputSink | deviceNotify : remove;
-        IntPtr target = enabled ? window : IntPtr.Zero;
-        RawDevice[] devices = { new(1, 2, flags, target), new(1, 6, flags, target) };
+        RawDevice[] devices =
+        {
+            new(1, 2, mouse ? inputSink | deviceNotify : remove, mouse ? window : IntPtr.Zero),
+            new(1, 6, keyboard ? inputSink | deviceNotify : remove, keyboard ? window : IntPtr.Zero)
+        };
         if (!RegisterRawInputDevices(devices, (uint)devices.Length, (uint)Marshal.SizeOf<RawDevice>())) return false;
-        pressed.Clear();
-        Listening = enabled;
+        if (!keyboard) pressed.Clear();
+        ListeningMouse = mouse;
+        ListeningKeyboard = keyboard;
         return true;
     }
 

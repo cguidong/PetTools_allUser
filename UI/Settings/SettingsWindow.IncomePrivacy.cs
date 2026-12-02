@@ -353,9 +353,13 @@ namespace OffWorkWidget.WinUI
             }
             catch (Exception ex)
             {
-                error.Text = "无法读取薪资：" + ex.Message; error.Visibility = Visibility.Visible;
+                if (!windowClosed) { error.Text = "无法读取薪资：" + ex.Message; error.Visibility = Visibility.Visible; }
             }
-            finally { ReconcilePrivacyAfterDialog(); privacyPromptOpen = false; }
+            finally
+            {
+                if (!windowClosed) ReconcilePrivacyAfterDialog();
+                privacyPromptOpen = false;
+            }
         }
 
 

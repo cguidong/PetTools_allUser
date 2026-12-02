@@ -30,6 +30,11 @@ internal sealed partial class DesktopGlassSource
     bool RenderLatest(Metrics? pendingMetrics = null)
     {
         if (disposed || frozen || paused || !IsActive || atlas == null || presenter == null || !IsWindowVisible(handle) || IsIconic(handle)) return false;
+        if (presenter is WriteableBitmapGlassPresenter && presenterDegradedAt > 0 && hardwareReprobeFailures < 3 &&
+            MotionClock - presenterDegradedAt >= HardwareReprobeCooldownMilliseconds * (1L << Math.Min(hardwareReprobeFailures, 3)))
+        {
+            TryReupgradeHardwarePresenter();
+        }
         long renderStarted = GlassProfile.Timestamp();
         double uploadMs = 0;
         SynchronizeGeometry();
@@ -99,6 +104,7 @@ internal sealed partial class DesktopGlassSource
                 presenter.Dispose();
                 presenter = new WriteableBitmapGlassPresenter();
                 presenter.Attach(image);
+                presenterDegradedAt = MotionClock;
                 uploadedVersion = 0;
                 stagedVersion = 0;
                 try { App.RecordEvent("glass-presenter-degraded=writeablebitmap"); } catch { }
@@ -120,7 +126,7 @@ internal sealed partial class DesktopGlassSource
                 return false;
             }
         }
-        if (needsPresent)
+        if (needsPresent && presenter.LastCommitPresentedStaged)
         {
             uploadMs = GlassProfile.Ms(commitStarted);
             UploadedAtlasThisFrame = visualDrag;
@@ -128,10 +134,34 @@ internal sealed partial class DesktopGlassSource
             uploadedIsFullAtlas = visualDrag;
             stagedVersion = 0;
         }
+        bool dragMetricsTriggered = false;
         if (pendingMetrics != null)
         {
             lastMetricsAt = MotionClock;
             Volatile.Write(ref metrics, pendingMetrics);
+        }
+        else if (visualDrag && !outOfAtlas && MotionClock - lastMetricsAt >= DragMetricsRefreshMilliseconds)
+        {
+            if (!atlas.IsDirectGpu && atlas.PixelsBGRA.Length > 0)
+            {
+                // Fast stride-8 scan (~1,500 pixels, <0.03ms) directly against the resident drag atlas so text ink
+                // adapts in real time while sliding across dark/light windows without waiting for a new capture pass.
+                var dragAnalysis = ComputeMetrics(atlas.PixelsBGRA, atlas.Width, atlas.Height,
+                    atlasX, atlasY, x, y, w, h, Volatile.Read(ref analysisRegions), stride: 8);
+                if (dragAnalysis != null)
+                {
+                    lastMetricsAt = MotionClock;
+                    var prevMetrics = Volatile.Read(ref metrics);
+                    Volatile.Write(ref metrics, dragAnalysis);
+                    dragMetricsTriggered = dragAnalysis.Differs(prevMetrics);
+                }
+            }
+            else if (atlas.IsDirectGpu && !inFlight)
+            {
+                // DirectGPU drag over a single maximized window: kick off a throttled async worker pass
+                // so text ink still adapts every 66ms without blocking the UI thread.
+                Capture();
+            }
         }
         displayedX = outOfAtlas ? int.MinValue : x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
         FrameCount++;
@@ -140,6 +170,10 @@ internal sealed partial class DesktopGlassSource
         {
             lastAppearanceAtlasVersion = atlasVersion;
             FrameUpdated?.Invoke();
+        }
+        else if (dragMetricsTriggered)
+        {
+            MetricsUpdated?.Invoke();
         }
         double appearanceMs = GlassProfile.Ms(appearanceStarted);
         double intervalMs = lastRenderAt == 0 ? 0 : GlassProfile.Ms(lastRenderAt);
@@ -168,17 +202,18 @@ internal sealed partial class DesktopGlassSource
     }
 
     Metrics? ComputeMetrics(byte[] pixels, int frameWidth, int frameHeight, int frameX, int frameY,
-        int cardX, int cardY, int cardWidth, int cardHeight, AnalysisRegions regions)
+        int cardX, int cardY, int cardWidth, int cardHeight, AnalysisRegions regions, int stride = 4)
     {
         if (cardWidth <= 0 || cardHeight <= 0 || frameWidth <= 0 || frameHeight <= 0 ||
             pixels.Length < (long)frameWidth * frameHeight * 4) return null;
+        int step = Math.Max(4, stride);
         int left = cardX - frameX, top = cardY - frameY;
         if (left < 0 || top < 0 || left + cardWidth > frameWidth || top + cardHeight > frameHeight) return null;
         double light = 0, textLight = 0;
         int samples = 0, textSamples = 0;
         int textBoundary = (int)(cardWidth * .55);
-        for (int row = 0; row < cardHeight; row += 4)
-        for (int column = 0; column < cardWidth; column += 4)
+        for (int row = 0; row < cardHeight; row += step)
+        for (int column = 0; column < cardWidth; column += step)
         {
             int index = ((top + row) * frameWidth + left + column) * 4;
             double value = (pixels[index] * .0722 + pixels[index + 1] * .7152 + pixels[index + 2] * .2126) / 255;
@@ -197,8 +232,8 @@ internal sealed partial class DesktopGlassSource
             {
                 double regionLight = 0;
                 int regionSamples = 0;
-                for (int row = 0; row < regionH; row += 4)
-                for (int column = 0; column < regionW; column += 4)
+                for (int row = 0; row < regionH; row += step)
+                for (int column = 0; column < regionW; column += step)
                 {
                     int index = ((regionY + row) * frameWidth + regionX + column) * 4;
                     regionLight += (pixels[index] * .0722 + pixels[index + 1] * .7152 + pixels[index + 2] * .2126) / 255;
@@ -218,15 +253,14 @@ internal sealed partial class DesktopGlassSource
                 bool allDark = true, allLight = true;
                 // Every row AND column must agree; a thin opposite-colour strip still holds the current tone.
                 // Use a local column accumulator so abandoned/overlapping worker threads never race on instance state.
-                const int stride = 4;
-                int sampledRows = 0, sampledCols = (regionW + stride - 1) / stride;
+                int sampledRows = 0, sampledCols = (regionW + step - 1) / step;
                 var colAccum = new double[sampledCols];
-                for (int row = 0; row < regionH; row += stride)
+                for (int row = 0; row < regionH; row += step)
                 {
                     sampledRows++;
                     double rowLight = 0;
                     int colIdx = 0;
-                    for (int column = 0; column < regionW; column += stride, colIdx++)
+                    for (int column = 0; column < regionW; column += step, colIdx++)
                     {
                         int index = ((regionY + row) * frameWidth + regionX + column) * 4;
                         double value = (pixels[index] * .0722 + pixels[index + 1] * .7152 + pixels[index + 2] * .2126) / 255;

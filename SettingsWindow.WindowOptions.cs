@@ -42,6 +42,8 @@ namespace OffWorkWidget.WinUI
             DwmSetWindowAttribute(handle, 2, ref ncDisabled, 4);
             DwmSetWindowAttribute(handle, 33, ref round, 4);
             DwmSetWindowAttribute(handle, 34, ref noBorder, 4);
+            var previewMargins = new DwmMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
+            try { DwmExtendFrameIntoClientArea(handle, ref previewMargins); } catch { }
 
             var area = reminderPosition == "custom"
                 ? DisplayArea.GetFromPoint(new PointInt32(reminderX, reminderY), DisplayAreaFallback.Primary).WorkArea
@@ -63,26 +65,22 @@ namespace OffWorkWidget.WinUI
             var previewTextStyle = new Style(typeof(TextBlock));
             previewTextStyle.Setters.Add(new Setter(TextBlock.FontFamilyProperty, AppTypography.Ui));
             shell.Resources.SetResource(typeof(TextBlock), previewTextStyle);
-            SystemBackdrop? previewAcrylic = null;
-            if (Microsoft.UI.Composition.SystemBackdrops.DesktopAcrylicController.IsSupported())
-            {
-                try { previewAcrylic = new DesktopAcrylicBackdrop(); }
-                catch { }
-            }
+            bool previewDark = root.ActualTheme == ElementTheme.Dark;
+            DesktopAcrylicBackdrop? previewAcrylic = ActiveAcrylicBackdrop.CreateSafeAcrylic();
             var frosted = new SystemBackdropElement
             {
                 CornerRadius = new CornerRadius(corner), IsHitTestVisible = false,
+                RequestedTheme = previewDark ? ElementTheme.Dark : ElementTheme.Light,
                 SystemBackdrop = previewAcrylic
             };
-            bool previewDark = root.ActualTheme == ElementTheme.Dark;
+            var opaqueFallbackTint = new SolidColorBrush(previewDark ? Windows.UI.Color.FromArgb(248, 30, 30, 34) : Windows.UI.Color.FromArgb(250, 246, 246, 249));
             var tint = new Border
             {
                 CornerRadius = new CornerRadius(corner),
-                Background = previewAcrylic != null
-                    ? (Brush)glassTintBrush
-                    : new SolidColorBrush(previewDark ? Windows.UI.Color.FromArgb(246, 32, 32, 36) : Windows.UI.Color.FromArgb(248, 244, 244, 248)),
+                Background = previewAcrylic != null ? (Brush)glassTintBrush : opaqueFallbackTint,
                 IsHitTestVisible = false
             };
+            bool previewClosed = false;
             var sheen = new Border
             {
                 CornerRadius = new CornerRadius(corner - 1), Background = glassSheenBrush,
@@ -158,7 +156,6 @@ namespace OffWorkWidget.WinUI
             frameMonitor.WindowMessageReceived += SuppressFrameBackground;
             bool resizing = false;
             bool previewDragging = false;
-            bool previewClosed = false;
             long lastPreviewTextAt = 0;
             void UpdateContour()
             {
@@ -232,7 +229,7 @@ namespace OffWorkWidget.WinUI
                 if (previewDragging && !e.DidSizeChange)
                 {
                     long now = Environment.TickCount64;
-                    if (now - lastPreviewTextAt >= 33)
+                    if (now - lastPreviewTextAt >= 100)
                     {
                         lastPreviewTextAt = now;
                         var p = appWindow.Position;
@@ -245,18 +242,41 @@ namespace OffWorkWidget.WinUI
             ScreenPoint dragStart = default;
             PointInt32 windowStart = default, lastPreviewPos = default;
             EventHandler<object>? previewDragTick = null;
-            void StopPreviewDrag(bool syncUi = true)
+            void StopPreviewDrag(bool syncUi = true, bool fromRenderTick = false)
             {
                 if (!previewDragging) return;
                 previewDragging = false;
                 if (previewDragTick != null) CompositionTarget.Rendering -= previewDragTick;
-                try { DispatcherQueue.TryEnqueue(() => { if (!previewClosed) shell.ReleasePointerCaptures(); }); } catch { }
+                if (fromRenderTick && !previewClosed)
+                {
+                    try
+                    {
+                        preview.DispatcherQueue.TryEnqueue(() =>
+                        {
+                            if (!previewDragging)
+                                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ReminderPreview, false, IntPtr.Zero);
+                            if (!previewClosed && !previewDragging)
+                            {
+                                try { shell.ReleasePointerCaptures(); } catch { }
+                                if (syncUi) SyncPreviewSizeAndText();
+                            }
+                        });
+                    }
+                    catch
+                    {
+                        AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ReminderPreview, false, IntPtr.Zero);
+                    }
+                    return;
+                }
+                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ReminderPreview, false, IntPtr.Zero);
+                if (!previewClosed)
+                    try { preview.DispatcherQueue.TryEnqueue(() => { if (!previewClosed && !previewDragging) try { shell.ReleasePointerCaptures(); } catch { } }); } catch { }
                 if (syncUi && !previewClosed) SyncPreviewSizeAndText();
             }
             previewDragTick = (_, __) =>
             {
-                if (!previewDragging || previewClosed) { StopPreviewDrag(syncUi: false); return; }
-                if ((GetAsyncKeyState(1) & 0x8000) == 0) { StopPreviewDrag(); return; }
+                if (!previewDragging || previewClosed) { StopPreviewDrag(syncUi: false, fromRenderTick: true); return; }
+                if (!MainWindow.IsPrimaryMouseButtonDown()) { StopPreviewDrag(fromRenderTick: true); return; }
                 if (GetCursorPos(out var point))
                 {
                     int nx = windowStart.X + point.X - dragStart.X;
@@ -274,17 +294,23 @@ namespace OffWorkWidget.WinUI
                 for (var source = e.OriginalSource as DependencyObject; source != null && source != shell; source = VisualTreeHelper.GetParent(source))
                     if (source is Button) return;
                 if (!GetCursorPos(out dragStart)) return;
-                shell.CapturePointer(e.Pointer);
+                try { shell.CapturePointer(e.Pointer); } catch { }
                 windowStart = lastPreviewPos = appWindow.Position;
                 if (!previewDragging)
                 {
                     previewDragging = true;
+                    AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.ReminderPreview, true, handle);
                     CompositionTarget.Rendering += previewDragTick;
                 }
                 e.Handled = true;
             };
             shell.PointerReleased += (_, __) => StopPreviewDrag();
             shell.PointerCanceled += (_, __) => StopPreviewDrag();
+            shell.PointerCaptureLost += (_, __) =>
+            {
+                if (previewDragging && !MainWindow.IsPrimaryMouseButtonDown()) StopPreviewDrag();
+            };
+            preview.Activated += (_, a) => { if (a.WindowActivationState == WindowActivationState.Deactivated) StopPreviewDrag(); };
             center.Click += (_, __) =>
             {
                 var work = DisplayArea.GetFromWindowId(appWindow.Id, DisplayAreaFallback.Primary).WorkArea;
@@ -310,8 +336,8 @@ namespace OffWorkWidget.WinUI
                 if (renderMonitor != null) { renderMonitor.WindowMessageReceived -= SuppressFrameBackground; renderMonitor.Dispose(); }
                 frameMonitor.WindowMessageReceived -= SuppressFrameBackground;
                 frameMonitor.Dispose();
-                frosted.SystemBackdrop = null;
-                preview.SystemBackdrop = null;
+                try { frosted.SystemBackdrop = null; } catch { }
+                try { preview.SystemBackdrop = null; } catch { }
                 try { Microsoft.UI.Xaml.Hosting.ElementCompositionPreview.GetElementVisual(shell).Clip = null; } catch { }
                 var geo = geometry;
                 geometry = null;
@@ -398,6 +424,7 @@ namespace OffWorkWidget.WinUI
             }
             void AnimateHoverReveal(object? sender, object args)
             {
+                if (windowClosed) { FinishHoverReveal(); return; }
                 double progress = animationSettings.AnimationsEnabled ? Math.Clamp(hoverClock.Elapsed.TotalMilliseconds / 220, 0, 1) : 1;
                 double eased = progress * progress * (3 - 2 * progress);
                 hoverHeight = hoverFrom + (hoverTarget - hoverFrom) * eased;
@@ -685,6 +712,7 @@ namespace OffWorkWidget.WinUI
             }
             void Animate(object? sender, object args)
             {
+                if (windowClosed) { Finish(); return; }
                 const double duration = 220.0;
                 double p = animationSettings.AnimationsEnabled ? Math.Clamp(clock.Elapsed.TotalMilliseconds / duration, 0, 1) : 1;
                 double eased = p * p * (3.0 - 2.0 * p);

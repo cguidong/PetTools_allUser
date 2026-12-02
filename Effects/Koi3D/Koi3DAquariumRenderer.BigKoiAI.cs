@@ -931,14 +931,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
 
         // Steer Yaw/Pitch with an angular-velocity cap so wall rebounds or reversals never snap/twitch through zero.
         float targetYaw = MathF.Atan2(-koi.Dir.Z, koi.Dir.X);
-        float yawDiff = targetYaw - koi.Yaw;
-        while (yawDiff > MathF.PI) yawDiff -= MathF.Tau;
-        while (yawDiff < -MathF.PI) yawDiff += MathF.Tau;
+        if (!float.IsFinite(targetYaw)) targetYaw = 0f;
+        float curYaw = float.IsFinite(koi.Yaw) ? koi.Yaw : 0f;
+        float yawDiff = MathF.IEEERemainder(targetYaw - curYaw, MathF.Tau);
         float maxYawStep = (koi.State == KoiBehavior.Flee ? 4.4f : 2.3f) * dt;
         float yawStep = Math.Clamp(yawDiff * MathF.Min(1f, dt * 4.5f), -maxYawStep, maxYawStep);
-        float yaw = koi.Yaw + yawStep;
-        while (yaw > MathF.PI) yaw -= MathF.Tau;
-        while (yaw < -MathF.PI) yaw += MathF.Tau;
+        float yaw = MathF.IEEERemainder(curYaw + yawStep, MathF.Tau);
 
         float pitchLimit = koi.BreachRecoveryTimer > 0f ? (koi.CursorReturnTarget.HasValue ? 0.94f : 0.48f) : 0.28f;
         float targetPitch = MathF.Asin(Math.Clamp(koi.Dir.Y, -pitchLimit, pitchLimit));

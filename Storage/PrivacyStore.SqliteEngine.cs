@@ -30,7 +30,7 @@ namespace OffWorkWidget
             if (db == IntPtr.Zero) throw new ObjectDisposedException(nameof(PrivacyStore));
             IntPtr stmt; Check(Native.sqlite3_prepare_v2(db,Utf8(sql),-1,out stmt,IntPtr.Zero)); return stmt;
         }
-        void TryRollback() { try { Execute("ROLLBACK"); } catch { } }
+        void TryRollback() { try { Execute("ROLLBACK"); } catch { } InvalidateMetaCache(); }
         void Execute(string sql, params string[] values)
         {
             IntPtr stmt = Prepare(sql);
@@ -206,6 +206,8 @@ namespace OffWorkWidget
             try
             {
                 var legacyRows = hadUnreadableKey ? new List<(string Key, string Value)>() : ReadAllRawMeta();
+                bool hasExistingPrivacyRow = Read() != null;
+                bool isFreshFirstInstall = !hadUnreadableKey && legacyRows.Count == 0 && !hasExistingPrivacyRow;
                 hadLegacyRows = hadUnreadableKey || legacyRows.Count > 0;
                 if (hadLegacyRows) Execute("DELETE FROM privacy_meta");
                 if (sealedFresh != null)
@@ -234,7 +236,13 @@ namespace OffWorkWidget
                     }
                     WriteMeta(entry.Key, valueToWrite);
                 }
-                if (!hasBalance) WriteMeta("coins_balance", ClampMetaIntString(legacyTotal, CoinBalanceLimit));
+                if (!hasBalance)
+                {
+                    string initialBalance = isFreshFirstInstall
+                        ? FirstInstallStarterCoins.ToString(CultureInfo.InvariantCulture)
+                        : ClampMetaIntString(legacyTotal, CoinBalanceLimit);
+                    WriteMeta("coins_balance", initialBalance);
+                }
                 Execute("COMMIT");
             }
             catch
@@ -330,20 +338,35 @@ namespace OffWorkWidget
             }
             finally { Native.sqlite3_finalize(stmt); }
         }
+        readonly Dictionary<string, string?> metaCache = new(StringComparer.Ordinal);
+        readonly object metaCacheGate = new();
+        internal void InvalidateMetaCache()
+        {
+            lock (metaCacheGate) metaCache.Clear();
+        }
         int ReadMetaInt(string key) => int.TryParse(ReadMeta(key), NumberStyles.Integer, CultureInfo.InvariantCulture, out int value) ? Math.Max(0, value) : 0;
         string? ReadMeta(string key)
         {
+            lock (metaCacheGate)
+            {
+                if (metaCache.TryGetValue(key, out string? cached))
+                    return cached;
+            }
             string? stored = ReadRawMeta(HashMetaKey(key));
-            return stored == null ? null : DecryptMetaValue(key, stored);
+            string? decoded = stored == null ? null : DecryptMetaValue(key, stored);
+            lock (metaCacheGate) metaCache[key] = decoded;
+            return decoded;
         }
         void WriteMeta(string key, string value)
         {
             Execute("INSERT OR REPLACE INTO privacy_meta(key,value) VALUES(?,?)",
                 HashMetaKey(key), EncryptMetaValue(key, value));
+            lock (metaCacheGate) metaCache[key] = value;
         }
         void DeleteMeta(string key)
         {
             Execute("DELETE FROM privacy_meta WHERE key=?", HashMetaKey(key));
+            lock (metaCacheGate) metaCache[key] = null;
         }
         void WriteMetaInt(string key, int value) => WriteMeta(key, value.ToString(CultureInfo.InvariantCulture));
         static byte[] Utf8(string text) { return Encoding.UTF8.GetBytes(text + "\0"); }

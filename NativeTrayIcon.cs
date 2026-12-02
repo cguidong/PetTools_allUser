@@ -125,7 +125,8 @@ internal sealed class NativeTrayIcon : IDisposable
 
     void ShowMenu()
     {
-        if (disposed || menu?.IsOpen == true) return;
+        if (disposed) return;
+        if (menu?.IsOpen == true) menu.Hide();
         var identifier = new NotifyIconIdentifier
         { Size = (uint)Marshal.SizeOf<NotifyIconIdentifier>(), Window = hwnd, Id = IconId };
         Point anchor;

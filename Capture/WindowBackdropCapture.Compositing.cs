@@ -21,35 +21,120 @@ internal static partial class WindowBackdropCapture
         return GetWindowRect(window, out bounds) && bounds.Right - bounds.Left == width && bounds.Bottom - bounds.Top == height;
     }
 
-    private static void CompositeOpaque(byte[] output, int outputWidth, Rect target, byte[] source, int sourceWidth, Rect sourceBounds, Rect hit)
+    private static unsafe void CompositeOpaque(byte[] output, int outputWidth, Rect target, byte[] source, int sourceWidth, Rect sourceBounds, Rect hit)
     {
-        for (int y = hit.Top; y < hit.Bottom; y++)
-        for (int x = hit.Left; x < hit.Right; x++)
+        int copyW = hit.Right - hit.Left;
+        int copyH = hit.Bottom - hit.Top;
+        if (copyW <= 0 || copyH <= 0 || sourceWidth <= 0 || outputWidth <= 0) return;
+
+        int srcX0 = hit.Left - sourceBounds.Left;
+        int srcY0 = hit.Top - sourceBounds.Top;
+        int dstX0 = hit.Left - target.Left;
+        int dstY0 = hit.Top - target.Top;
+        if (srcX0 < 0 || srcY0 < 0 || dstX0 < 0 || dstY0 < 0 ||
+            (long)srcX0 + copyW > sourceWidth || (long)dstX0 + copyW > outputWidth) return;
+        long maxSrcEnd = ((long)(srcY0 + copyH - 1) * sourceWidth + srcX0 + copyW) * 4;
+        long maxDstEnd = ((long)(dstY0 + copyH - 1) * outputWidth + dstX0 + copyW) * 4;
+        if (maxSrcEnd > source.Length || maxDstEnd > output.Length) return;
+
+        fixed (byte* srcBase = source)
+        fixed (byte* dstBase = output)
         {
-            int from = ((y - sourceBounds.Top) * sourceWidth + x - sourceBounds.Left) * 4;
-            int to = ((y - target.Top) * outputWidth + x - target.Left) * 4;
-            WriteOpaque(output, to, source[from], source[from + 1], source[from + 2], true);
+            for (int row = 0; row < copyH; row++)
+            {
+                uint* src32 = (uint*)(srcBase + (((long)(srcY0 + row) * sourceWidth + srcX0) * 4));
+                uint* dst32 = (uint*)(dstBase + (((long)(dstY0 + row) * outputWidth + dstX0) * 4));
+                int x = 0;
+                // 64-bit fast path: 2 pixels/op when destination alpha is 0 (95%+ of fresh cleared buffer pixels)
+                for (; x + 1 < copyW; x += 2)
+                {
+                    ulong dstPair = *(ulong*)(dst32 + x);
+                    if ((dstPair & 0xFF000000_FF000000UL) == 0)
+                    {
+                        *(ulong*)(dst32 + x) = (*(ulong*)(src32 + x)) | 0xFF000000_FF000000UL;
+                        continue;
+                    }
+                    BlendOpaquePixel(dst32 + x, src32[x]);
+                    BlendOpaquePixel(dst32 + x + 1, src32[x + 1]);
+                }
+                if (x < copyW)
+                    BlendOpaquePixel(dst32 + x, src32[x]);
+            }
         }
     }
 
-    private static void CompositeTransparent(byte[] output, int outputWidth, Rect target, byte[] source, int sourceWidth, Rect sourceBounds, Rect hit)
+    private static unsafe void BlendOpaquePixel(uint* dstPixel, uint srcPixel)
     {
-        for (int y = hit.Top; y < hit.Bottom; y++)
-        for (int x = hit.Left; x < hit.Right; x++)
+        uint d = *dstPixel;
+        uint da = d >> 24;
+        if (da == 0)
         {
-            int from = ((y - sourceBounds.Top) * sourceWidth + x - sourceBounds.Left) * 4;
-            int to = ((y - target.Top) * outputWidth + x - target.Left) * 4;
-            int remaining = 255 - output[to + 3];
-            if (remaining == 0 || source[from + 3] == 0) continue;
-            if (remaining == 255)
+            *dstPixel = srcPixel | 0xFF000000u;
+            return;
+        }
+        if (da == 255) return;
+        uint remaining = 255u - da;
+        byte* dp = (byte*)dstPixel;
+        uint sb = srcPixel & 0xFFu;
+        uint sg = (srcPixel >> 8) & 0xFFu;
+        uint sr = (srcPixel >> 16) & 0xFFu;
+        uint b = dp[0] + ((sb * remaining + 127u) / 255u);
+        uint g = dp[1] + ((sg * remaining + 127u) / 255u);
+        uint r = dp[2] + ((sr * remaining + 127u) / 255u);
+        dp[0] = b > 255u ? (byte)255 : (byte)b;
+        dp[1] = g > 255u ? (byte)255 : (byte)g;
+        dp[2] = r > 255u ? (byte)255 : (byte)r;
+        dp[3] = 255;
+    }
+
+    private static unsafe void CompositeTransparent(byte[] output, int outputWidth, Rect target, byte[] source, int sourceWidth, Rect sourceBounds, Rect hit)
+    {
+        int copyW = hit.Right - hit.Left;
+        int copyH = hit.Bottom - hit.Top;
+        if (copyW <= 0 || copyH <= 0 || sourceWidth <= 0 || outputWidth <= 0) return;
+
+        int srcX0 = hit.Left - sourceBounds.Left;
+        int srcY0 = hit.Top - sourceBounds.Top;
+        int dstX0 = hit.Left - target.Left;
+        int dstY0 = hit.Top - target.Top;
+        if (srcX0 < 0 || srcY0 < 0 || dstX0 < 0 || dstY0 < 0 ||
+            (long)srcX0 + copyW > sourceWidth || (long)dstX0 + copyW > outputWidth) return;
+        long maxSrcEnd = ((long)(srcY0 + copyH - 1) * sourceWidth + srcX0 + copyW) * 4;
+        long maxDstEnd = ((long)(dstY0 + copyH - 1) * outputWidth + dstX0 + copyW) * 4;
+        if (maxSrcEnd > source.Length || maxDstEnd > output.Length) return;
+
+        fixed (byte* srcBase = source)
+        fixed (byte* dstBase = output)
+        {
+            for (int row = 0; row < copyH; row++)
             {
-                output[to] = source[from]; output[to + 1] = source[from + 1];
-                output[to + 2] = source[from + 2]; output[to + 3] = source[from + 3];
-                continue;
+                uint* src32 = (uint*)(srcBase + (((long)(srcY0 + row) * sourceWidth + srcX0) * 4));
+                uint* dst32 = (uint*)(dstBase + (((long)(dstY0 + row) * outputWidth + dstX0) * 4));
+                for (int x = 0; x < copyW; x++)
+                {
+                    uint s = src32[x];
+                    uint sa = s >> 24;
+                    if (sa == 0) continue;
+                    uint d = dst32[x];
+                    uint da = d >> 24;
+                    if (da == 255) continue;
+                    if (da == 0)
+                    {
+                        dst32[x] = s;
+                        continue;
+                    }
+                    uint remaining = 255u - da;
+                    byte* dp = (byte*)(dst32 + x);
+                    uint b = dp[0] + (((s & 0xFFu) * remaining + 127u) / 255u);
+                    uint g = dp[1] + ((((s >> 8) & 0xFFu) * remaining + 127u) / 255u);
+                    uint r = dp[2] + ((((s >> 16) & 0xFFu) * remaining + 127u) / 255u);
+                    uint a = da + ((sa * remaining + 127u) / 255u);
+                    dp[0] = b > 255u ? (byte)255 : (byte)b;
+                    dp[1] = g > 255u ? (byte)255 : (byte)g;
+                    dp[2] = r > 255u ? (byte)255 : (byte)r;
+                    dp[3] = a > 255u ? (byte)255 : (byte)a;
+                }
             }
-            // Captured RGB is already premultiplied. Accumulate front to back.
-            for (int c = 0; c < 4; c++)
-                output[to + c] = (byte)Math.Min(255, output[to + c] + (source[from + c] * remaining + 127) / 255);
         }
     }
 

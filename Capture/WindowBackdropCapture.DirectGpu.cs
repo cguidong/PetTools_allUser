@@ -9,17 +9,28 @@ internal static partial class WindowBackdropCapture
     // Zero-readback fast path probe: succeeds ONLY when the topmost visible window beneath the widget
     // is a verified-opaque WGC window whose solid coverage 100% contains the target capture rect.
     internal static bool TryAcquireDirectGpuCandidate(IntPtr excludedHandle, int targetX, int targetY, int width, int height,
-        ulong? precomputedLayoutStamp, out DirectGpuCandidate candidate)
+        ulong? precomputedLayoutStamp, out DirectGpuCandidate candidate,
+        out ulong computedLayoutStamp, out ulong computedSceneOrder)
     {
         candidate = default;
+        computedLayoutStamp = precomputedLayoutStamp ?? 0;
+        computedSceneOrder = 0;
         if (!AllowBorderlessWgc || ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled) return false;
         if (!CompositorWindowCapture.HasAnyVerifiedOpaqueSource) return false;
         if (width <= 0 || height <= 0 || (long)width * height > 8_000_000) return false;
 
         var target = new Rect(targetX, targetY, checked(targetX + width), checked(targetY + height));
+        bool computeStamp = !precomputedLayoutStamp.HasValue;
+        ulong stamp = 14695981039346656037UL;
+        ulong stack = stamp;
+        void Mix(long value) { unchecked { stamp = (stamp ^ (ulong)value) * 1099511628211UL; } }
+
         bool passedSelf = false;
         IntPtr firstWindow = IntPtr.Zero;
+        int firstExStyle = 0;
+        string firstClass = string.Empty;
         bool abortedToDesktop = false;
+        var clsBuf = new StringBuilder(64);
 
         EnumWindows((window, _) =>
         {
@@ -29,50 +40,71 @@ internal static partial class WindowBackdropCapture
             if (!IsWindowAvailable(window)) return true;
             if (IsDesktopWindow(window))
             {
-                if (IsDesktopShellHost(window)) { abortedToDesktop = true; return false; }
+                if (IsDesktopShellHost(window))
+                {
+                    if (firstWindow == IntPtr.Zero) abortedToDesktop = true;
+                    return false;
+                }
                 return true;
             }
             if (!GetWindowVisualBounds(window, out Rect bounds) || !Intersect(target, bounds, out Rect _)) return true;
+            if (computeStamp)
+            {
+                Mix(window.ToInt64());
+                unchecked { stack = (stack ^ (ulong)window.ToInt64()) * 1099511628211UL; }
+                Mix(bounds.Left); Mix(bounds.Top); Mix(bounds.Right); Mix(bounds.Bottom);
+            }
+            if (firstWindow != IntPtr.Zero || abortedToDesktop)
+                return computeStamp;
+
             int candExStyle = GetWindowLong(window, -20);
-            var cls = new StringBuilder(64);
-            GetClassName(window, cls, cls.Capacity);
-            string candClass = cls.ToString();
+            clsBuf.Clear();
+            GetClassName(window, clsBuf, clsBuf.Capacity);
+            string candClass = clsBuf.ToString();
             int candW = bounds.Right - bounds.Left;
             int candH = bounds.Bottom - bounds.Top;
             if (OverlayFilterPolicy.ShouldSkipBeforeCapture(candExStyle, candClass,
                 IsKnownCaptureOverlayWindow(window, width: candW, height: candH)))
                 return true;
-            if (IsHungAppWindow(window)) { abortedToDesktop = true; return false; }
+            if (IsHungAppWindow(window))
+            {
+                abortedToDesktop = true;
+                return computeStamp;
+            }
             firstWindow = window;
-            return false;
+            firstExStyle = candExStyle;
+            firstClass = candClass;
+            return computeStamp;
         }, IntPtr.Zero);
+
+        if (computeStamp)
+        {
+            computedLayoutStamp = stamp;
+            computedSceneOrder = stack;
+        }
 
         if (abortedToDesktop || firstWindow == IntPtr.Zero) return false;
         if (!CompositorWindowCapture.IsSourceVerifiedOpaque(firstWindow)) return false;
 
-        // Inset 12px from visualBounds so Win11 8px rounded corners never bypass alpha compositing,
-        // while the solid interior of Chrome/Edge/VS Code/Explorer/Win32 apps runs pure VRAM-to-VRAM.
-        const int cornerGuardInset = 12;
+        // Maximized windows have square corners (cornerInset = 0) so edge-snapped widgets over maximized
+        // browsers/IDEs/videos stay on pure VRAM-to-VRAM DirectGPU; non-maximized windows guard only
+        // their four 12x12 Win11 rounded-corner squares rather than banning the entire border strip.
         if (!GetWindowVisualBounds(firstWindow, out Rect visualBounds) ||
-            !GlassDirectGpuPolicy.RectContains(
-                visualBounds.Left + cornerGuardInset, visualBounds.Top + cornerGuardInset,
-                visualBounds.Right - cornerGuardInset, visualBounds.Bottom - cornerGuardInset,
-                target.Left, target.Top, target.Right, target.Bottom))
+            !GlassDirectGpuPolicy.IsInsideOpaqueCornerSafeBounds(
+                visualBounds.Left, visualBounds.Top, visualBounds.Right, visualBounds.Bottom,
+                target.Left, target.Top, target.Right, target.Bottom,
+                isMaximized: IsZoomed(firstWindow), cornerInset: 12))
             return false;
 
         int firstW = visualBounds.Right - visualBounds.Left;
         int firstH = visualBounds.Bottom - visualBounds.Top;
-        int exStyle = GetWindowLong(firstWindow, -20);
-        var windowClass = new StringBuilder(64);
-        GetClassName(firstWindow, windowClass, windowClass.Capacity);
-        string classText = windowClass.ToString();
-        bool requiresAlpha = OverlayFilterPolicy.RequiresAlphaFromStyle(exStyle, classText);
+        bool requiresAlpha = OverlayFilterPolicy.RequiresAlphaFromStyle(firstExStyle, firstClass);
         if (!GlassDirectGpuPolicy.CanUseDirectGpuFastPath(
             AllowBorderlessWgc,
             ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled,
             IsTrayOverflowWindow(firstWindow),
             requiresAlpha,
-            OverlayFilterPolicy.IsFloatingToolOverlayCandidate(exStyle),
+            OverlayFilterPolicy.IsFloatingToolOverlayCandidate(firstExStyle),
             IsKnownCaptureOverlayWindow(firstWindow, width: firstW, height: firstH),
             CompositorWindowCapture.IsSourceVerifiedOpaque(firstWindow)))
             return false;
@@ -101,7 +133,7 @@ internal static partial class WindowBackdropCapture
             return false;
         }
 
-        ulong layout = precomputedLayoutStamp ?? GetLayoutStamp(excludedHandle, targetX, targetY, width, height);
+        ulong layout = precomputedLayoutStamp ?? computedLayoutStamp;
         candidate = new DirectGpuCandidate(firstWindow, lease, srcX, srcY, gpuSerial, layout);
         return true;
     }

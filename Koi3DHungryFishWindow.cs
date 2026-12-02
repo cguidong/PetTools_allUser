@@ -13,32 +13,68 @@ namespace OffWorkWidget.WinUI;
 /// that renders the real 3D Koi from Koi3DAquariumRenderer directly onto the desktop with ZERO
 /// background box, ZERO border, ZERO drop shadow, and 100% mouse click-through.
 ///
-/// Created when hungry interaction is enabled and the configured hunger threshold is reached.
-/// Destroyed when feeding succeeds or interaction is disabled; widget click-through does not disable it.
+/// Runs on its own dedicated native Win32 message/render thread so UpdateLayeredWindow,
+/// 3D solo rasterization, and TOPMOST checks never touch or stall the shared WinUI UI thread
+/// (e.g. while dragging SettingsWindow, ReminderPositionPreview, WelcomeGuideWindow, or sliders).
 /// </summary>
 internal sealed partial class Koi3DHungryFishWindow
 {
-
-
     const int BufW = 240;
     const int BufH = 188;
     const string OverlayClassName = "YouPanHungryKoi3DOverlay";
 
     static readonly object ClassLock = new();
     static bool classRegistered;
+    static IntPtr activeOverlayHandle;
 
+    internal static IntPtr ActiveOverlayHandle => Volatile.Read(ref activeOverlayHandle);
+
+    readonly object stateLock = new();
+    readonly AutoResetEvent wakeEvent = new(false);
+    readonly Thread overlayThread;
+
+    // Cross-thread command state written by UI thread and consumed by overlay thread
+    struct OverlayInput
+    {
+        public Koi3DHungryMode DesiredMode;
+        public int Variant;
+        public float FishGrowthScale;
+        public RectInt32 WidgetRect;
+        public bool LightTheme;
+        public IKoi3DInteractionTank? Tank;
+        public int TargetMoveFps;
+        public bool HasInput;
+    }
+
+    OverlayInput pendingInput;
+    bool suspendRequested;
+    bool returnRequested;
+    bool uiDragging;
+    bool wakeDisposed;
+    volatile bool shutdown;
+    volatile bool isReturningToTank;
+    volatile bool isFollowActive;
+    IntPtr sharedHwnd;
+
+    // Worker-thread-exclusive Win32 & rendering resources
     IntPtr hwnd;
     IntPtr memDc;
     IntPtr dibBmp;
     IntPtr oldBmp;
     IntPtr dibBits;
     Koi3DAquariumRenderer? soloRenderer;
-
     bool isShown;
-    volatile bool shutdown;
+    bool highResTimerActive;
+    bool currentUiDragging;
     double returnLandedAtSec = -1;
-    bool layerRaiseQueued;
-    // 3D Koi animation state
+    bool hasUploadedBitmap;
+    int lastPresentedX = int.MinValue;
+    int lastPresentedY = int.MinValue;
+    double lastRasterSec = -1;
+    double lastZCheckSec = -1;
+    IntPtr lastObservedForeground;
+
+    // 3D Koi animation state (worker-thread exclusive)
     float wagPhase;
     float curYaw;
     float curPitch;
@@ -53,21 +89,153 @@ internal sealed partial class Koi3DHungryFishWindow
         public bool Active;
     }
     readonly SplashDrop[] drops = new SplashDrop[22];
-    readonly SplashDrop[] workerDrops = new SplashDrop[22];
-    readonly byte[] frameBufA = new byte[BufW * BufH * 4];
-    readonly byte[] frameBufB = new byte[BufW * BufH * 4];
-    readonly object soloRenderGate = new();
     byte[]? edgeMask;
-    byte[]? readyFrame;
-    byte[]? presentedFrame;
-    bool useBufA = true;
-    int renderInFlight;
 
     internal Koi3DHungryFishWindow()
     {
-        EnsureNativeOverlay();
-        soloRenderer = Koi3DAquariumRenderer.CreateSoloOverlayRenderer(BufW, BufH);
         lastTickSec = clock.Elapsed.TotalSeconds;
+        overlayThread = new Thread(OverlayThreadMain)
+        {
+            Name = "YouPan.Koi3DHungryOverlay",
+            IsBackground = true
+        };
+        overlayThread.Start();
+    }
+
+    internal void SetUiDragging(bool dragging)
+    {
+        bool wake = false;
+        lock (stateLock)
+        {
+            if (uiDragging != dragging)
+            {
+                uiDragging = dragging;
+                wake = !shutdown;
+            }
+        }
+        if (wake) SignalWake();
+    }
+
+    void SignalWake()
+    {
+        lock (stateLock)
+        {
+            if (wakeDisposed) return;
+            try { wakeEvent.Set(); } catch (ObjectDisposedException) { }
+        }
+    }
+
+    void OverlayThreadMain()
+    {
+        try
+        {
+            EnsureNativeOverlay();
+            if (hwnd == IntPtr.Zero || dibBits == IntPtr.Zero || shutdown) return;
+            soloRenderer = Koi3DAquariumRenderer.CreateSoloOverlayRenderer(BufW, BufH);
+
+            double nextTickSec = clock.Elapsed.TotalSeconds;
+            while (!shutdown)
+            {
+                PumpThreadMessages();
+                if (shutdown) break;
+
+                OverlayInput snap;
+                bool doSuspend;
+                bool doReturn;
+                bool draggingNow;
+                lock (stateLock)
+                {
+                    snap = pendingInput;
+                    doSuspend = suspendRequested;
+                    suspendRequested = false;
+                    doReturn = returnRequested;
+                    returnRequested = false;
+                    draggingNow = uiDragging;
+                }
+                currentUiDragging = draggingNow;
+
+                if (doSuspend)
+                {
+                    SuspendOnWorker();
+                }
+                else
+                {
+                    if (doReturn)
+                        BeginReturnToTankOnWorker();
+                    if (snap.HasInput)
+                        TickOnWorker(snap.DesiredMode, snap.Variant, snap.FishGrowthScale, snap.WidgetRect, snap.LightTheme, snap.Tank);
+                }
+
+                PumpThreadMessages();
+                if (shutdown) break;
+
+                uint waitMs;
+                if (isShown)
+                {
+                    SetHighResTimer(true);
+                    int moveFps = Math.Clamp(snap.TargetMoveFps > 0 ? snap.TargetMoveFps : 60, 60, 120);
+                    double stepSec = 1.0 / moveFps;
+                    double nowSec = clock.Elapsed.TotalSeconds;
+                    if (nextTickSec <= nowSec - stepSec * 2.0) nextTickSec = nowSec + stepSec;
+                    else nextTickSec += stepSec;
+                    double remMs = (nextTickSec - nowSec) * 1000.0;
+                    waitMs = remMs <= 1.0 ? 1u : (uint)Math.Min(33, Math.Floor(remMs));
+                }
+                else if (approachRequested || followLaunchRequested || isReturningToTank)
+                {
+                    SetHighResTimer(false);
+                    nextTickSec = clock.Elapsed.TotalSeconds;
+                    waitMs = 16u;
+                }
+                else
+                {
+                    SetHighResTimer(false);
+                    nextTickSec = clock.Elapsed.TotalSeconds;
+                    waitMs = 180u;
+                }
+
+                WaitForWakeOrMessage(waitMs);
+            }
+        }
+        catch { }
+        finally
+        {
+            SetHighResTimer(false);
+            CleanupNativeResourcesOnWorker();
+        }
+    }
+
+    void PumpThreadMessages()
+    {
+        while (PeekMessageW(out MSG msg, IntPtr.Zero, 0, 0, 1 /* PM_REMOVE */))
+        {
+            TranslateMessage(ref msg);
+            DispatchMessageW(ref msg);
+        }
+    }
+
+    void WaitForWakeOrMessage(uint timeoutMs)
+    {
+        if (shutdown) return;
+        IntPtr hEvent = wakeEvent.SafeWaitHandle.DangerousGetHandle();
+        if (hEvent == IntPtr.Zero)
+        {
+            Thread.Sleep((int)Math.Min(timeoutMs, 50));
+            return;
+        }
+        MsgWaitForMultipleObjects(1, ref hEvent, false, timeoutMs, 0x04FF /* QS_ALLINPUT */);
+    }
+
+    void SetHighResTimer(bool enable)
+    {
+        if (highResTimerActive == enable) return;
+        highResTimerActive = enable;
+        try
+        {
+            if (enable) timeBeginPeriod(1);
+            else timeEndPeriod(1);
+        }
+        catch { }
     }
 
     void EnsureNativeOverlay()
@@ -119,8 +287,20 @@ internal sealed partial class Koi3DHungryFishWindow
             biCompression = 0 // BI_RGB
         };
         dibBmp = CreateDIBSection(memDc, ref bmi, 0, out dibBits, IntPtr.Zero, 0);
-        if (dibBmp != IntPtr.Zero)
+        if (dibBmp != IntPtr.Zero && dibBits != IntPtr.Zero)
+        {
             oldBmp = SelectObject(memDc, dibBmp);
+            Volatile.Write(ref sharedHwnd, hwnd);
+            Volatile.Write(ref activeOverlayHandle, hwnd);
+        }
+        else
+        {
+            if (dibBmp != IntPtr.Zero) { DeleteObject(dibBmp); dibBmp = IntPtr.Zero; }
+            if (memDc != IntPtr.Zero) { DeleteDC(memDc); memDc = IntPtr.Zero; }
+            dibBits = IntPtr.Zero;
+            DestroyWindow(hwnd);
+            hwnd = IntPtr.Zero;
+        }
     }
 
     void PresentFrame(int dstX, int dstY, int variant, float wagAmp, float swimEffort, float scale, bool lightTheme, float alpha)
@@ -128,114 +308,82 @@ internal sealed partial class Koi3DHungryFishWindow
         var renderer = soloRenderer;
         if (renderer == null || hwnd == IntPtr.Zero || dibBits == IntPtr.Zero || shutdown) return;
 
-        byte[]? frameToPresent = Interlocked.Exchange(ref readyFrame, null);
-        if (frameToPresent == null && presentedFrame == null)
+        double now = clock.Elapsed.TotalSeconds;
+        // During active SettingsWindow/aux drag, keep smooth 60-120Hz position tracking via zero-copy
+        // SetWindowPos while pacing full 180KB GDI->DWM ULW_ALPHA bitmap commits to 30fps to avoid
+        // layered-over-Acrylic DWM surface contention.
+        double rasterInterval = currentUiDragging ? (1.0 / 30.0) : (1.0 / 60.0);
+        bool needPixels = !hasUploadedBitmap || (now - lastRasterSec) >= rasterInterval;
+        bool posChanged = dstX != lastPresentedX || dstY != lastPresentedY;
+
+        if (needPixels)
         {
-            // Render first frame synchronously so the overlay never flashes blank on initial show.
-            lock (soloRenderGate)
+            byte[] src = renderer.RenderTransparentSoloKoi(
+                variant, wagPhase, wagAmp, curBend, swimEffort, curYaw, curPitch, curRoll, scale, lightTheme, alpha);
+            SoftenSilhouetteEdges(src);
+            RenderDropsOntoBuffer(src, lightTheme);
+            Marshal.Copy(src, 0, dibBits, Math.Min(src.Length, BufW * BufH * 4));
+
+            var ptDst = new POINT { X = dstX, Y = dstY };
+            var ptSrc = new POINT { X = 0, Y = 0 };
+            var sz = new SIZE { cx = BufW, cy = BufH };
+            var blend = new BLENDFUNCTION
             {
-                if (shutdown || soloRenderer == null) return;
-                byte[] src = soloRenderer.RenderTransparentSoloKoi(
-                    variant, wagPhase, wagAmp, curBend, swimEffort, curYaw, curPitch, curRoll, scale, lightTheme, alpha);
-                SoftenSilhouetteEdges(src);
-                RenderDropsOntoBuffer(src, lightTheme);
-                frameToPresent = frameBufA;
-                Buffer.BlockCopy(src, 0, frameToPresent, 0, Math.Min(src.Length, frameToPresent.Length));
-            }
+                BlendOp = 0,             // AC_SRC_OVER
+                BlendFlags = 0,
+                SourceConstantAlpha = 255,
+                AlphaFormat = 1          // AC_SRC_ALPHA (premultiplied)
+            };
+            UpdateLayeredWindow(hwnd, IntPtr.Zero, ref ptDst, ref sz, memDc, ref ptSrc, 0, ref blend, 2 /* ULW_ALPHA */);
+            hasUploadedBitmap = true;
+            lastRasterSec = now;
+            lastPresentedX = dstX;
+            lastPresentedY = dstY;
         }
-        else if (Interlocked.CompareExchange(ref renderInFlight, 1, 0) == 0)
+        else if (posChanged)
         {
-            float pWagPhase = wagPhase, pCurBend = curBend, pCurYaw = curYaw, pCurPitch = curPitch, pCurRoll = curRoll;
-            Array.Copy(drops, workerDrops, drops.Length);
-            byte[] targetBuf = useBufA ? frameBufB : frameBufA;
-            useBufA = !useBufA;
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try
-                {
-                    lock (soloRenderGate)
-                    {
-                        if (shutdown || soloRenderer == null) return;
-                        byte[] src = soloRenderer.RenderTransparentSoloKoi(
-                            variant, pWagPhase, wagAmp, pCurBend, swimEffort, pCurYaw, pCurPitch, pCurRoll, scale, lightTheme, alpha);
-                        SoftenSilhouetteEdges(src);
-                        RenderDropsOntoBuffer(src, lightTheme, workerDrops);
-                        Buffer.BlockCopy(src, 0, targetBuf, 0, Math.Min(src.Length, targetBuf.Length));
-                        Volatile.Write(ref readyFrame, targetBuf);
-                    }
-                }
-                catch { }
-                finally
-                {
-                    Interlocked.Exchange(ref renderInFlight, 0);
-                }
-            });
+            // Position-only move: relocates existing premultiplied DWM surface with zero GDI bitmap upload.
+            SetWindowPos(hwnd, IntPtr.Zero, dstX, dstY, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+            lastPresentedX = dstX;
+            lastPresentedY = dstY;
         }
 
-        if (frameToPresent != null)
-        {
-            presentedFrame = frameToPresent;
-            Marshal.Copy(frameToPresent, 0, dibBits, frameToPresent.Length);
-        }
-        else if (presentedFrame == null)
-        {
-            return;
-        }
-
-        var ptDst = new POINT { X = dstX, Y = dstY };
-        var ptSrc = new POINT { X = 0, Y = 0 };
-        var sz = new SIZE { cx = BufW, cy = BufH };
-        var blend = new BLENDFUNCTION
-        {
-            BlendOp = 0,             // AC_SRC_OVER
-            BlendFlags = 0,
-            SourceConstantAlpha = 255,
-            AlphaFormat = 1          // AC_SRC_ALPHA (premultiplied)
-        };
-        UpdateLayeredWindow(hwnd, IntPtr.Zero, ref ptDst, ref sz, memDc, ref ptSrc, 0, ref blend, 2 /* ULW_ALPHA */);
         if (!isShown)
         {
             ShowWindow(hwnd, 4 /* SW_SHOWNOACTIVATE */);
             SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, dstX, dstY, BufW, BufH, 0x0010 | 0x0040 /* SWP_NOACTIVATE | SWP_SHOWWINDOW */);
             isShown = true;
         }
-        KeepAboveActiveAppWindow();
+        KeepAboveActiveAppWindow(now);
     }
 
-    bool IsBehindActiveAppWindow()
+    bool IsBehindActiveAppWindow(IntPtr active)
     {
         if (shutdown || !isShown || hwnd == IntPtr.Zero) return false;
-        IntPtr active = GetForegroundWindow();
         if (active == IntPtr.Zero || active == hwnd) return false;
         GetWindowThreadProcessId(active, out uint processId);
         if (processId != (uint)Environment.ProcessId) return false;
         // TOPMOST is a band, not a permanent position: activating Settings can
         // move it ahead of an already visible fish in that same band.
         int inspected = 0;
-        // Other threads may reorder windows while this chain is traversed.
-        // Bound the work even if the observed chain changes beneath us.
         for (IntPtr above = GetWindow(hwnd, 3 /* GW_HWNDPREV */);
              above != IntPtr.Zero && inspected++ < 128; above = GetWindow(above, 3))
             if (above == active) return true;
         return false;
     }
 
-    void KeepAboveActiveAppWindow()
+    void KeepAboveActiveAppWindow(double now)
     {
-        if (layerRaiseQueued || !IsBehindActiveAppWindow()) return;
-        var queue = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
-        if (queue == null) return;
-        layerRaiseQueued = true;
-        // Defer native stacking changes until the XAML render callback returns.
-        // Recheck after dispatch: the overlay may have hidden or shut down, or
-        // the user may have switched to another application in the meantime.
-        if (!queue.TryEnqueue(() =>
-        {
-            layerRaiseQueued = false;
-            if (!IsBehindActiveAppWindow()) return;
-            SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0,
-                0x0013 /* SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE */);
-        })) layerRaiseQueued = false;
+        // Never reorder TOPMOST Z-stacking while the user is actively dragging SettingsWindow
+        // or another app window/control, preventing DWM Acrylic Z-order contention.
+        if (currentUiDragging || shutdown || !isShown || hwnd == IntPtr.Zero) return;
+        IntPtr active = GetForegroundWindow();
+        if (active == lastObservedForeground && now - lastZCheckSec < 0.35) return;
+        lastObservedForeground = active;
+        lastZCheckSec = now;
+        if (!IsBehindActiveAppWindow(active)) return;
+        SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0,
+            0x0013 /* SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE */);
     }
 
     void EmitSplashBurst(float cx, float cy, int count, bool upward, bool gold)
@@ -277,13 +425,12 @@ internal sealed partial class Koi3DHungryFishWindow
         }
     }
 
-    void RenderDropsOntoBuffer(byte[] bgra, bool lightTheme, SplashDrop[]? dropSource = null)
+    void RenderDropsOntoBuffer(byte[] bgra, bool lightTheme)
     {
-        var list = dropSource ?? drops;
-        for (int i = 0; i < list.Length; i++)
+        for (int i = 0; i < drops.Length; i++)
         {
-            if (!list[i].Active) continue;
-            var d = list[i];
+            if (!drops[i].Active) continue;
+            var d = drops[i];
             float fade = 1f - d.Age / d.Life;
             float alpha = fade * fade * (d.GoldTint ? 0.82f : 0.74f);
             int rPx = Math.Max(1, (int)MathF.Ceiling(d.Radius));
@@ -361,25 +508,49 @@ internal sealed partial class Koi3DHungryFishWindow
 
     internal void HideOverlay()
     {
+        if (Thread.CurrentThread == overlayThread)
+        {
+            HideOverlayOnWorker();
+            return;
+        }
+        IntPtr h = Volatile.Read(ref sharedHwnd);
+        if (h != IntPtr.Zero) ShowWindowAsync(h, 0 /* SW_HIDE */);
+    }
+
+    void HideOverlayOnWorker()
+    {
         if (shutdown || !isShown || hwnd == IntPtr.Zero) return;
         ShowWindow(hwnd, 0 /* SW_HIDE */);
         isShown = false;
+        lastPresentedX = int.MinValue;
+        lastPresentedY = int.MinValue;
+        SetHighResTimer(false);
     }
 
     internal void Shutdown()
     {
         if (shutdown) return;
         shutdown = true;
+        isReturningToTank = false;
+        isFollowActive = false;
+        IntPtr h = Volatile.Read(ref sharedHwnd);
+        if (h != IntPtr.Zero) ShowWindowAsync(h, 0 /* SW_HIDE */);
+        SignalWake();
+    }
+
+    void CleanupNativeResourcesOnWorker()
+    {
         isShown = false;
-        try
+        isReturningToTank = false;
+        isFollowActive = false;
+        IntPtr h = hwnd;
+        hwnd = IntPtr.Zero;
+        Volatile.Write(ref sharedHwnd, IntPtr.Zero);
+        if (h != IntPtr.Zero)
         {
-            if (hwnd != IntPtr.Zero)
-            {
-                DestroyWindow(hwnd);
-                hwnd = IntPtr.Zero;
-            }
+            Interlocked.CompareExchange(ref activeOverlayHandle, IntPtr.Zero, h);
+            try { DestroyWindow(h); } catch { }
         }
-        catch { }
         try
         {
             if (memDc != IntPtr.Zero)
@@ -394,24 +565,29 @@ internal sealed partial class Koi3DHungryFishWindow
         dibBmp = IntPtr.Zero;
         memDc = IntPtr.Zero;
         dibBits = IntPtr.Zero;
-        Koi3DAquariumRenderer? toDispose;
-        lock (soloRenderGate)
+        var renderer = soloRenderer;
+        soloRenderer = null;
+        try { renderer?.Dispose(); } catch { }
+        lock (stateLock)
         {
-            toDispose = soloRenderer;
-            soloRenderer = null;
-        }
-        if (toDispose != null)
-        {
-            ThreadPool.QueueUserWorkItem(_ =>
-            {
-                try { toDispose.Dispose(); } catch { }
-            });
+            wakeDisposed = true;
+            try { wakeEvent.Dispose(); } catch { }
         }
     }
 
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
     [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx, cy; }
     [StructLayout(LayoutKind.Sequential)] struct BLENDFUNCTION { public byte BlendOp, BlendFlags, SourceConstantAlpha, AlphaFormat; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct MSG
+    {
+        public IntPtr hwnd;
+        public uint message;
+        public IntPtr wParam;
+        public IntPtr lParam;
+        public uint time;
+        public POINT pt;
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     struct BITMAPINFOHEADER
@@ -454,6 +630,7 @@ internal sealed partial class Koi3DHungryFishWindow
         int x, int y, int nWidth, int nHeight, IntPtr hWndParent, IntPtr hMenu, IntPtr hInstance, IntPtr lpParam);
     [DllImport("user32.dll")] static extern bool DestroyWindow(IntPtr hWnd);
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+    [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -462,9 +639,15 @@ internal sealed partial class Koi3DHungryFishWindow
     [DllImport("user32.dll")] static extern bool UpdateLayeredWindow(
         IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize,
         IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+    [DllImport("user32.dll")] static extern bool PeekMessageW(out MSG lpMsg, IntPtr hWnd, uint wMsgFilterMin, uint wMsgFilterMax, uint wRemoveMsg);
+    [DllImport("user32.dll")] static extern bool TranslateMessage(ref MSG lpMsg);
+    [DllImport("user32.dll")] static extern IntPtr DispatchMessageW(ref MSG lpMsg);
+    [DllImport("user32.dll")] static extern uint MsgWaitForMultipleObjects(uint nCount, ref IntPtr pHandles, bool bWaitAll, uint dwMilliseconds, uint dwWakeMask);
     [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hdc);
     [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hdc);
     [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFOHEADER pbmi, uint usage, out IntPtr ppvBits, IntPtr hSection, uint offset);
     [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hdc, IntPtr hgdiobj);
     [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint uPeriod);
+    [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint uPeriod);
 }

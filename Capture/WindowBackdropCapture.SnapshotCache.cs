@@ -27,7 +27,8 @@ internal static partial class WindowBackdropCapture
     private static readonly object snapshotLock = new object();
     private static readonly Dictionary<IntPtr, WindowSnapshot> snapshots = new();
     private static readonly SourceCircuitBreaker printBreaker = new SourceCircuitBreaker(maxEntries: 64, baseCooldownMs: 2000, maxCooldownMs: 10000);
-    private const int SnapshotPixelBudget = 12_000_000;
+    // Enough for >=3 concurrent 4K windows so Win10Fallback never thrash-evicts overlapping 4K windows every frame.
+    private const long SnapshotPixelBudget = 28_000_000;
 
 
     private static byte[]? CaptureDesktopSlice(IntPtr window, Rect bounds, Rect target, byte[]? reusable,
@@ -176,34 +177,41 @@ internal static partial class WindowBackdropCapture
                 });
             }
         }
-        byte[] slice;
+        byte[] snapPixels;
+        Rect[] snapCoverage;
+        int snapW, snapH;
         lock (snapshotLock)
         {
-            int targetW = target.Right - target.Left, targetH = target.Bottom - target.Top;
-            int length = checked(targetW * targetH * 4);
-            if (trayCoverage != null) GetTrayContentCoverage(snapshot.Pixels, bounds, trayCoverage);
-            // Pair pixels with their captured shape; current expansion must not expose
-            // old transparent backing before the refreshed snapshot arrives.
-            AddScreenCoverage(IntersectCoverage(snapshot.Coverage, GetWindowCoverage(window, width, height)), bounds, windowCoverage);
-            slice = reusable?.Length == length ? reusable : new byte[length];
-            if (ReferenceEquals(slice, reusable) &&
-                (bounds.Left > target.Left || bounds.Top > target.Top || bounds.Right < target.Right || bounds.Bottom < target.Bottom))
-                Array.Clear(slice);
-            int left = Math.Max(target.Left, bounds.Left);
-            int right = Math.Min(target.Right, Math.Min(bounds.Right, bounds.Left + snapshot.Width));
-            int top = Math.Max(target.Top, bounds.Top);
-            int bottom = Math.Min(target.Bottom, Math.Min(bounds.Bottom, bounds.Top + snapshot.Height));
-            if (right > left && top < bottom)
-                for (int y = top; y < bottom; y++)
-                {
-                    int srcOffset = ((y - bounds.Top) * snapshot.Width + left - bounds.Left) * 4;
-                    int dstOffset = ((y - target.Top) * targetW + left - target.Left) * 4;
-                    int copyBytes = (right - left) * 4;
-                    if (srcOffset >= 0 && srcOffset + copyBytes <= snapshot.Pixels.Length &&
-                        dstOffset >= 0 && dstOffset + copyBytes <= slice.Length)
-                        Buffer.BlockCopy(snapshot.Pixels, srcOffset, slice, dstOffset, copyBytes);
-                }
+            snapPixels = snapshot.Pixels;
+            snapCoverage = snapshot.Coverage;
+            snapW = snapshot.Width;
+            snapH = snapshot.Height;
         }
+        // Compute GDI window coverage and tray pixel scan OUTSIDE snapshotLock.
+        int targetW = target.Right - target.Left, targetH = target.Bottom - target.Top;
+        int length = checked(targetW * targetH * 4);
+        if (trayCoverage != null) GetTrayContentCoverage(snapPixels, bounds, trayCoverage);
+        // Pair pixels with their captured shape; current expansion must not expose
+        // old transparent backing before the refreshed snapshot arrives.
+        AddScreenCoverage(IntersectCoverage(snapCoverage, GetWindowCoverage(window, width, height)), bounds, windowCoverage);
+        byte[] slice = (reusable != null && reusable.Length >= length) ? reusable : new byte[length];
+        if (ReferenceEquals(slice, reusable) &&
+            (bounds.Left > target.Left || bounds.Top > target.Top || bounds.Right < target.Right || bounds.Bottom < target.Bottom))
+            Array.Clear(slice, 0, length);
+        int left = Math.Max(target.Left, bounds.Left);
+        int right = Math.Min(target.Right, Math.Min(bounds.Right, bounds.Left + snapW));
+        int top = Math.Max(target.Top, bounds.Top);
+        int bottom = Math.Min(target.Bottom, Math.Min(bounds.Bottom, bounds.Top + snapH));
+        if (right > left && top < bottom)
+            for (int y = top; y < bottom; y++)
+            {
+                int srcOffset = ((y - bounds.Top) * snapW + left - bounds.Left) * 4;
+                int dstOffset = ((y - target.Top) * targetW + left - target.Left) * 4;
+                int copyBytes = (right - left) * 4;
+                if (srcOffset >= 0 && srcOffset + copyBytes <= snapPixels.Length &&
+                    dstOffset >= 0 && dstOffset + copyBytes <= slice.Length)
+                    Buffer.BlockCopy(snapPixels, srcOffset, slice, dstOffset, copyBytes);
+            }
         return slice;
     }
 

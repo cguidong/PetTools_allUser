@@ -54,12 +54,40 @@ public sealed partial class MainWindow
             // XAML island + Acrylic backdrop at startup for users who only view the desktop widget.
             startupMaskActive = false;
             SetLayeredWindowAttributes(hwnd, 0, 255, 2 /* LWA_ALPHA */);
+            // Strip temporary startup WS_EX_LAYERED immediately while hostSurface.Opacity is still 0,
+            // so TransparentTintBackdrop never conflicts with a stale WS_EX_LAYERED flag if DWM/Storyboard pauses.
+            ApplyMouseClickThrough();
+            desktopSource.ReapplyCaptureAffinity(forceCycle: true);
             UpdateRenderViewport();
             desktopSource.Capture();
             UpdatePetHoverMonitor();
             nextAmbientEffectAt = 0;
             ShowAmbientShopEffect();
-            if (!uiSettings.AnimationsEnabled) { hostSurface.Opacity = 1; ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); CheckShowFirstLaunchGuide(); return; }
+
+            void FinishStartupReveal()
+            {
+                if (startupRevealCompleted || disposed) return;
+                startupRevealCompleted = true;
+                startupRevealFallbackTimer?.Stop();
+                startupRevealFallbackTimer = null;
+                if (startupRevealStory != null)
+                {
+                    try { startupRevealStory.Stop(); } catch { }
+                    startupRevealStory = null;
+                }
+                hostSurface.Opacity = 1;
+                ApplyMouseClickThrough();
+                UpdateHoverDragMonitor();
+                Diag("startup-reveal-done");
+                CheckShowJustUpdatedToast();
+                CheckShowFirstLaunchGuide();
+            }
+
+            if (!uiSettings.AnimationsEnabled || !HardwareCapabilityProbe.Current.HasHardwareGpu)
+            {
+                FinishStartupReveal();
+                return;
+            }
             var fade = new DoubleAnimation
             {
                 From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(420)),
@@ -67,7 +95,15 @@ public sealed partial class MainWindow
             };
             Storyboard.SetTarget(fade, hostSurface); Storyboard.SetTargetProperty(fade, "Opacity");
             var reveal = new Storyboard(); reveal.Children.Add(fade);
-            reveal.Completed += (_, __) => { hostSurface.Opacity = 1; reveal.Stop(); ApplyMouseClickThrough(); UpdateHoverDragMonitor(); CheckShowJustUpdatedToast(); CheckShowFirstLaunchGuide(); };
+            startupRevealStory = reveal;
+            reveal.Completed += (_, __) => FinishStartupReveal();
+            // Safety deadline: if the display is asleep, headless, or in RDP reconnect when auto-starting,
+            // XAML Storyboard.Completed can defer indefinitely; guarantee reveal finishes within 560ms.
+            startupRevealFallbackTimer = DispatcherQueue.CreateTimer();
+            startupRevealFallbackTimer.IsRepeating = false;
+            startupRevealFallbackTimer.Interval = TimeSpan.FromMilliseconds(560);
+            startupRevealFallbackTimer.Tick += (_, __) => FinishStartupReveal();
+            startupRevealFallbackTimer.Start();
             reveal.Begin();
         };
         startupRevealTimer.Start();
@@ -88,6 +124,8 @@ public sealed partial class MainWindow
         var guide = new WelcomeGuideWindow(theme, () =>
         {
             welcomeGuideWindow = null;
+            ClearAuxiliaryDragMask(AuxiliaryDragSource.WelcomeGuide);
+            Diag("welcome-guide-close");
             if (markDismissedOnClose && !disposed && !exiting)
             {
                 settings.WelcomeHintDismissed = true;
@@ -95,7 +133,10 @@ public sealed partial class MainWindow
                 Save(false);
             }
         });
+        guide.DragStateChanged += (dragging, draggedHwnd) =>
+            SetAuxiliaryDrag(AuxiliaryDragSource.WelcomeGuide, dragging, draggedHwnd);
         welcomeGuideWindow = guide;
+        Diag("welcome-guide-open");
         guide.Activate();
     }
 
@@ -223,14 +264,23 @@ public sealed partial class MainWindow
         if (disposed || exiting || hwnd == IntPtr.Zero) return;
         try
         {
-            int noBorder = -2, ncRenderingDisabled = 1, doNotRound = 1;
-            DwmSetWindowAttribute(hwnd, 34, ref noBorder, 4); // DWMWA_BORDER_COLOR = NONE
-            DwmSetWindowAttribute(hwnd, 33, ref doNotRound, 4); // DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND
-            DwmSetWindowAttribute(hwnd, 2, ref ncRenderingDisabled, 4); // DWMWA_NCRENDERING_POLICY = DISABLED
+            int noBorder = Win32Messages.DwmColorNone;
+            int ncRenderingDisabled = Win32Messages.DwmNcrpDisabled;
+            int doNotRound = Win32Messages.DwmWcpDoNotRound;
+            DwmSetWindowAttribute(hwnd, Win32Messages.DwmwaBorderColor, ref noBorder, 4);
+            DwmSetWindowAttribute(hwnd, Win32Messages.DwmwaWindowCornerPreference, ref doNotRound, 4);
+            DwmSetWindowAttribute(hwnd, Win32Messages.DwmwaNcRenderingPolicy, ref ncRenderingDisabled, 4);
             var margins = new GlassMargins { Left = -1, Right = -1, Top = -1, Bottom = -1 };
             DwmExtendFrameIntoClientArea(hwnd, ref margins);
         }
         catch { }
+    }
+
+    void RecreateStatsGlassBrush()
+    {
+        statsGlass = GlassBackdrop.CloneBrush(statsGlass);
+        if (EffectiveShowStatsCard && string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError))
+            stats.Background = statsGlass;
     }
 
     void ReapplyDwmWindowTransparency(bool recreateGlassBrush)
@@ -238,8 +288,11 @@ public sealed partial class MainWindow
         if (disposed || exiting) return;
         ReapplyDwmWindowAttributes();
         glass.RecoverAfterGpuOrDwmReset(backdropCard, recreateBrush: recreateGlassBrush);
-        if (recreateGlassBrush && stats.Background == statsGlass)
-            stats.Background = null;
+        // Always re-apply physical optical scale immediately after brush recreation, even if a drag or
+        // layout transition skips UpdateRenderViewport(), so the new brush never drops to 1.0x refraction.
+        glass.SynchronizeScale(PhysicalScale);
+        if (recreateGlassBrush)
+            RecreateStatsGlassBrush();
         surfaceClipBounds = null;
         if (!isDragging && !layoutTransitionActive && !petTransitionActive && !stealthTransitionActive)
             UpdateRenderViewport();
@@ -286,17 +339,17 @@ public sealed partial class MainWindow
 
     void OnSessionChanged(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
     {
-        if (args.Message.MessageId == 0x001E /* WM_TIMECHANGE */)
+        if (args.Message.MessageId == Win32Messages.WmTimeChange)
         {
             TimeZoneInfo.ClearCachedData();
             DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Refresh(); });
             return;
         }
-        if (args.Message.MessageId == 0x007E /* WM_DISPLAYCHANGE */ ||
-            args.Message.MessageId == 0x02E0 /* WM_DPICHANGED */ ||
-            args.Message.MessageId == 0x031E /* WM_DWMCOMPOSITIONCHANGED */)
+        if (args.Message.MessageId == Win32Messages.WmDisplayChange ||
+            args.Message.MessageId == Win32Messages.WmDpiChanged ||
+            args.Message.MessageId == Win32Messages.WmDwmCompositionChanged)
         {
-            bool displayOrDwmChanged = args.Message.MessageId != 0x02E0;
+            bool displayOrDwmChanged = args.Message.MessageId != Win32Messages.WmDpiChanged;
             bool resetDeviceNow = false;
             if (displayOrDwmChanged)
             {
@@ -309,7 +362,12 @@ public sealed partial class MainWindow
                     lastDisplayDeviceResetAt = nowMs;
                     resetDeviceNow = true;
                     CompositorWindowCapture.ResetSharedDevice();
-                    ScreenCaptureExperiment.Release();
+                    // Offload DXGI/GDI teardown & GPU probe off WndProc so display/eGPU hotplug never deadlocks UI.
+                    _ = Task.Run(() =>
+                    {
+                        try { ScreenCaptureExperiment.Release(); } catch { }
+                        try { HardwareCapabilityProbe.Refresh(); } catch { }
+                    });
                 }
             }
             DispatcherQueue.TryEnqueue(() =>
@@ -341,10 +399,12 @@ public sealed partial class MainWindow
             if (powerEvent == 4 /* PBT_APMSUSPEND */)
             {
                 CompositorWindowCapture.ReleaseAll();
-                ScreenCaptureExperiment.Release();
+                _ = Task.Run(() => { try { ScreenCaptureExperiment.Release(); } catch { } });
                 DispatcherQueue.TryEnqueue(() =>
                 {
                     if (disposed || exiting) return;
+                    koi3DRenderer?.CancelBreachApproach();
+                    koi3DRenderer?.SetHungryFishAway(false);
                     koi3DHungryWindow?.Suspend();
                     SyncMusicMonitorSleepState(true);
                     desktopSource.Pause();
@@ -353,7 +413,11 @@ public sealed partial class MainWindow
             else if (powerEvent is 7 /* PBT_APMRESUMESUSPEND */ or 18 /* PBT_APMRESUMEAUTOMATIC */)
             {
                 CompositorWindowCapture.ReleaseAll();
-                ScreenCaptureExperiment.Release();
+                _ = Task.Run(() =>
+                {
+                    try { ScreenCaptureExperiment.Release(); } catch { }
+                    try { HardwareCapabilityProbe.Refresh(); } catch { }
+                });
                 TimeZoneInfo.ClearCachedData();
                 DispatcherQueue.TryEnqueue(() =>
                 {
@@ -381,7 +445,11 @@ public sealed partial class MainWindow
         if (change is 1 or 2 or 3 or 4)
         {
             CompositorWindowCapture.ReleaseAll();
-            ScreenCaptureExperiment.Release();
+            _ = Task.Run(() =>
+            {
+                try { ScreenCaptureExperiment.Release(); } catch { }
+                try { HardwareCapabilityProbe.Refresh(); } catch { }
+            });
             DispatcherQueue.TryEnqueue(() =>
             {
                 if (disposed || exiting) return;
@@ -421,15 +489,43 @@ public sealed partial class MainWindow
         if (settingsBuild == null) ShowPreparedSettings();
     }
 
+    void SetAuxiliaryDrag(AuxiliaryDragSource source, bool active, IntPtr windowHandle = default)
+    {
+        if (disposed || exiting) return;
+        if (!auxDragCoordinator.SetSourceState(source, active, windowHandle)) return;
+        SyncAuxiliaryDragEffects();
+    }
+
+    void ClearAuxiliaryDragMask(AuxiliaryDragSource mask)
+    {
+        if (!auxDragCoordinator.ClearMask(mask)) return;
+        if (disposed || exiting) return;
+        SyncAuxiliaryDragEffects();
+    }
+
+    void SyncAuxiliaryDragEffects()
+    {
+        settingsWindowDragging = auxDragCoordinator.IsWindowDragActive;
+        SetPetAnimationsDragPaused(isDragging || settingsWindowDragging || windowSleepPaused || minimalIdleActive);
+        desktopSource.SetAuxiliaryWindowDrag(settingsWindowDragging, auxDragCoordinator.ActiveDraggedWindowHandle);
+        koi3DHungryWindow?.SetUiDragging(auxDragCoordinator.IsAnyDragActive);
+        UpdateActivityRegistration();
+    }
+
     void PrepareSettingsWindow()
     {
         if (settingsWindow != null || exiting || disposed) return;
         var bridge = EnsureSettingsBridge();
         settingsWindow = new SettingsWindow(settings, privacy, bridge);
+        settingsWindow.AuxiliaryDragStateChanged += (source, dragging, draggedHwnd) =>
+            SetAuxiliaryDrag(source, dragging, draggedHwnd);
         settingsWindow.HiddenForReuse += () =>
         {
             settingsOpenRequested = false;
             settingsShown = false;
+            ClearAuxiliaryDragMask(AuxiliaryDragSource.SettingsHeader | AuxiliaryDragSource.ReminderPreview |
+                                   AuxiliaryDragSource.ScaleRuler | AuxiliaryDragSource.TimeWheel);
+            UpdateActivityRegistration();
         };
         settingsWindow.Closed += (s, e) =>
         {
@@ -439,6 +535,9 @@ public sealed partial class MainWindow
             settingsWindow = null;
             settingsOpenRequested = false;
             settingsShown = false;
+            ClearAuxiliaryDragMask(AuxiliaryDragSource.SettingsHeader | AuxiliaryDragSource.ReminderPreview |
+                                   AuxiliaryDragSource.ScaleRuler | AuxiliaryDragSource.TimeWheel);
+            UpdateActivityRegistration();
             if (disposed || exiting) return;
             bridge.CancelAllPreviews();
         };
@@ -556,10 +655,16 @@ public sealed partial class MainWindow
         reminderPetActive = false; pendingReminders = reminderDue = 0;
 
         layoutTransitionActive = false; layoutTransitionClock.Stop(); CompositionTarget.Rendering -= AnimateLayoutTransition;
+        statsDragStory?.Stop(); statsDragStory = null;
+        statsPageStory?.Stop(); statsPageStory = null;
+        statsDotHoverStory?.Stop(); statsDotHoverStory = null;
+        statsDotStory?.Stop(); statsDotStory = null;
         timer?.Stop();
         dwmRecoveryTimer?.Stop();
         themeSyncTimer?.Stop();
         startupRevealTimer?.Stop();
+        startupRevealFallbackTimer?.Stop(); startupRevealFallbackTimer = null;
+        try { startupRevealStory?.Stop(); } catch { } startupRevealStory = null;
         scalePreviewSettleTimer?.Stop();
         scalePreviewThrottleTimer?.Stop();
         pendingScalePreview = null;

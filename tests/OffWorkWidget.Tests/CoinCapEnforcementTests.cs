@@ -161,4 +161,80 @@ public sealed class CoinCapEnforcementTests
             try { if (File.Exists(zipPath)) File.Delete(zipPath); } catch { }
         }
     }
+
+    [Fact]
+    public void FirstInstallNewDatabase_Grants500StarterCoins_AndNeverRegrantsAfterSpendingToZero()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-Starter500-Fresh-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            using (var store = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.Equal(500, store.CoinBalance);
+                Assert.Equal(0, store.CoinCount);
+                // Spend all 500 starter coins on effect #9 (极光流光, Price = 500)
+                Assert.True(store.UnlockEffect(9));
+                Assert.Equal(0, store.CoinBalance);
+            }
+
+            // Reopening after spending all starter coins must stay at 0 (never re-grant 500)
+            using (var reopened = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.Equal(0, reopened.CoinBalance);
+                Assert.True(reopened.EffectUnlocked(9));
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void LegacyPlaintextUpgrade_WithZeroCoins_DoesNotGrantStarterCoins()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-Starter500-Legacy0-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            CreateLegacyPlaintextDb(dbPath, ("coins_balance", "0"), ("effect_unlocked_1", "1"));
+
+            using var store = new PrivacyStore(dbPath, 0m);
+            Assert.Equal(0, store.CoinBalance);
+            Assert.True(store.EffectUnlocked(1));
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
+
+    [Fact]
+    public void LegacyPlaintextUpgrade_WithExistingPrivacyRowOnly_DoesNotGrantStarterCoins()
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-Starter500-PrivRow-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            Directory.CreateDirectory(temp);
+            int openRc = sqlite3_open_v2(Encoding.UTF8.GetBytes(dbPath + "\0"), out IntPtr db, 6, IntPtr.Zero);
+            Assert.Equal(0, openRc);
+            try
+            {
+                Exec(db, "CREATE TABLE privacy (id INTEGER PRIMARY KEY CHECK(id=1), salt TEXT NOT NULL, hash TEXT NOT NULL, rounds TEXT NOT NULL, salary TEXT NOT NULL);");
+                Exec(db, "CREATE TABLE privacy_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
+                // Existing user DB with a privacy row but empty privacy_meta (no balance yet)
+                Exec(db, "INSERT INTO privacy(id, salt, hash, rounds, salary) VALUES(1, '', '', '', '0');");
+            }
+            finally { sqlite3_close(db); }
+
+            using var store = new PrivacyStore(dbPath, 0m);
+            Assert.Equal(0, store.CoinBalance);
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
 }

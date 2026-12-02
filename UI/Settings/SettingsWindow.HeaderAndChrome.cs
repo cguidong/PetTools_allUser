@@ -206,30 +206,53 @@ namespace OffWorkWidget.WinUI
             RectInt32 headerDragOuter = default;
             int headerDragWinWidth = 344;
             EventHandler<object>? headerDragTick = null;
-            void StopHeaderDrag()
+            void StopHeaderDrag(bool fromRenderTick = false)
             {
                 if (!headerDragging) return;
                 headerDragging = false;
                 headerDragMoved = false;
                 if (headerDragTick != null) CompositionTarget.Rendering -= headerDragTick;
                 // The VSync callback can observe mouse-up before PointerReleased arrives.
-                // Releasing capture there synchronously raises PointerCaptureLost while
-                // WinUI is rendering, causing CXcpDispatcher::CheckReentrancy to fail-fast.
-                // End the drag immediately, but release capture after rendering unwinds.
-                // A queued release must not cancel a new drag or touch a closed window.
-                if (!windowClosed)
-                    DispatcherQueue.TryEnqueue(() =>
+                // Releasing capture or invoking UI-mutating drag listeners synchronously while
+                // WinUI is rendering can trigger CXcpDispatcher::CheckReentrancy fail-fast.
+                if (fromRenderTick && !windowClosed)
+                {
+                    try
                     {
-                        if (windowClosed || headerDragging) return;
-                        try { header.ReleasePointerCaptures(); }
-                        catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error))
-                        { App.RecordFailure(error); }
-                    });
+                        DispatcherQueue.TryEnqueue(() =>
+                        {
+                            if (!headerDragging)
+                                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.SettingsHeader, false, IntPtr.Zero);
+                            if (windowClosed || headerDragging) return;
+                            try { header.ReleasePointerCaptures(); }
+                            catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error))
+                            { App.RecordFailure(error); }
+                        });
+                    }
+                    catch
+                    {
+                        AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.SettingsHeader, false, IntPtr.Zero);
+                    }
+                    return;
+                }
+                AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.SettingsHeader, false, IntPtr.Zero);
+                if (!windowClosed)
+                    try
+                    {
+                        DispatcherQueue.TryEnqueue(() =>
+                        {
+                            if (windowClosed || headerDragging) return;
+                            try { header.ReleasePointerCaptures(); }
+                            catch (Exception error) when (FeatureFaultBoundary.IsRecoverable(error))
+                            { App.RecordFailure(error); }
+                        });
+                    }
+                    catch { }
             }
             headerDragTick = (_, __) =>
             {
-                if (windowClosed || !headerDragging) { StopHeaderDrag(); return; }
-                if ((GetAsyncKeyState(1) & 0x8000) == 0) { StopHeaderDrag(); return; }
+                if (windowClosed || !headerDragging) { StopHeaderDrag(fromRenderTick: true); return; }
+                if (!MainWindow.IsPrimaryMouseButtonDown()) { StopHeaderDrag(fromRenderTick: true); return; }
                 if (GetCursorPos(out var pt))
                 {
                     int dx = pt.X - headerDragStart.X;
@@ -280,6 +303,7 @@ namespace OffWorkWidget.WinUI
                 if (!headerDragging)
                 {
                     headerDragging = true;
+                    AuxiliaryDragStateChanged?.Invoke(AuxiliaryDragSource.SettingsHeader, true, hwnd);
                     CompositionTarget.Rendering += headerDragTick;
                 }
                 e.Handled = true;
@@ -288,8 +312,10 @@ namespace OffWorkWidget.WinUI
             header.PointerCanceled += (_, __) => StopHeaderDrag();
             header.PointerCaptureLost += (_, __) =>
             {
-                if (headerDragging && (GetAsyncKeyState(1) & 0x8000) == 0) StopHeaderDrag();
+                if (headerDragging && !MainWindow.IsPrimaryMouseButtonDown()) StopHeaderDrag();
             };
+            Activated += (_, a) => { if (a.WindowActivationState == WindowActivationState.Deactivated) StopHeaderDrag(); };
+            HiddenForReuse += () => StopHeaderDrag();
             Closed += (_, __) => StopHeaderDrag();
 
             toolbar = new Border { Child = header, BorderBrush = dividerBrush };
@@ -418,6 +444,13 @@ namespace OffWorkWidget.WinUI
 
         void AnimateFooterChrome(object? sender, object args)
         {
+            if (windowClosed)
+            {
+                CompositionTarget.Rendering -= AnimateFooterChrome;
+                footerChromeClock.Stop();
+                animatingFooterChrome = false;
+                return;
+            }
             double position = Math.Clamp(footerChromeClock.Elapsed.TotalMilliseconds / 300, 0, 1);
             double eased = EaseOutBack(position);
             footerChromeProgress = footerChromeStart + (footerChromeTarget - footerChromeStart) * eased;

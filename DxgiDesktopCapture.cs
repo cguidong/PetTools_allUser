@@ -25,7 +25,8 @@ internal static unsafe class DxgiDesktopCapture
     private const int OutputGetDescSlot = 7;
     private const int Output1DuplicateOutputSlot = 22;
     private const int DuplAcquireNextFrameSlot = 8;
-    private const int DuplGetFrameDirtyRectsSlot = 10;
+    private const int DuplGetFrameDirtyRectsSlot = 9;
+    private const int DuplGetFrameMoveRectsSlot = 10;
     private const int DuplReleaseFrameSlot = 14;
     private const int DeviceCreateTexture2DSlot = 5;
     private const int ContextMapSlot = 14;
@@ -46,10 +47,11 @@ internal static unsafe class DxgiDesktopCapture
     private static int lastDesktopTexW, lastDesktopTexH;
     private static uint desktopFormat, stagingFormat, lastDesktopTexFormat;
     private static bool hasValidDesktopFrame;
+    private static bool lastDesktopTexCurrent;
     private static long lastFullCopyTick;
     private static byte[]? lastCropCache;
     private static byte[]? dirtyRectBuffer;
-    private static int lastCropX = int.MinValue, lastCropY = int.MinValue, lastCropW, lastCropH;
+    private static int lastCropX = int.MinValue, lastCropY = int.MinValue, lastCropW, lastCropH, lastCropBytes;
     private static long retryAfterTick;
     private static long liveUntilTick;
     private static string? lastLoggedStatus;
@@ -64,12 +66,24 @@ internal static unsafe class DxgiDesktopCapture
 
     internal static bool IsActive => Volatile.Read(ref hasValidDesktopFrame);
     internal static void Release() { lock (gate) ReleaseAllLocked(0); }
+    internal static void InvalidateCropCache()
+    {
+        lock (gate)
+        {
+            lastCropX = int.MinValue;
+            lastCropY = int.MinValue;
+            lastDesktopTexCurrent = false;
+        }
+    }
     internal static bool IsLiveActive => Environment.TickCount64 < Volatile.Read(ref liveUntilTick);
 
     internal static bool TryCapture(int x, int y, int width, int height, byte[] destination, out bool liveUpdates)
     {
         liveUpdates = false;
-        if (width <= 0 || height <= 0 || destination.Length < width * height * 4) return false;
+        long requiredBytesLong = (long)width * height * 4;
+        if (width <= 0 || height <= 0 || requiredBytesLong <= 0 || requiredBytesLong > int.MaxValue || destination.Length < requiredBytesLong)
+            return false;
+        int requiredBytes = (int)requiredBytesLong;
         long now = Environment.TickCount64;
         if (now < Volatile.Read(ref retryAfterTick)) return false;
 
@@ -99,42 +113,94 @@ internal static unsafe class DxgiDesktopCapture
                     bool regionDirty = true;
                     try
                     {
-                        // Filter out unrelated screen updates (e.g. taskbar clock / corner animations) via DXGI dirty rects
-                        if (hasValidDesktopFrame && frameInfo.LastPresentTime != 0 && frameInfo.TotalMetadataBufferSize > 0 &&
-                            lastCropCache != null && lastCropCache.Length == width * height * 4 &&
+                        // Cursor-only updates (LastPresentTime == 0) never modify desktop pixels:
+                        // serve directly from lastCropCache in ~0.02ms instead of triggering a GPU Map(READ) stall!
+                        if (hasValidDesktopFrame && frameInfo.LastPresentTime == 0 &&
+                            lastCropCache != null && lastCropBytes == requiredBytes &&
+                            x == lastCropX && y == lastCropY && width == lastCropW && height == lastCropH)
+                        {
+                            Buffer.BlockCopy(lastCropCache, 0, destination, 0, requiredBytes);
+                            liveUpdates = now < Volatile.Read(ref liveUntilTick);
+                            return true;
+                        }
+
+                        // Filter out unrelated screen updates via BOTH DXGI MoveRects (scroll/window move) AND DirtyRects,
+                        // only when metadata was NOT coalesced (RectsCoalesced == 0).
+                        if (hasValidDesktopFrame && frameInfo.LastPresentTime != 0 &&
+                            frameInfo.RectsCoalesced == 0 && frameInfo.TotalMetadataBufferSize > 0 &&
+                            lastCropCache != null && lastCropBytes == requiredBytes &&
                             x == lastCropX && y == lastCropY && width == lastCropW && height == lastCropH &&
-                            now - lastFullCopyTick < 250)
+                            lastDesktopTexCurrent && now - lastFullCopyTick < 250)
                         {
                             uint metaBytes = Math.Min(frameInfo.TotalMetadataBufferSize, 65536u);
                             if (dirtyRectBuffer == null || dirtyRectBuffer.Length < (int)metaBytes)
                                 dirtyRectBuffer = new byte[Math.Max(4096, (int)metaBytes)];
-                            uint needed = 0;
+                            int reqRight = localLeft + width;
+                            int reqBottom = localTop + height;
+                            bool overlapsMoveOrDirty = false;
+                            bool metadataChecked = false;
                             fixed (byte* rectPtr = dirtyRectBuffer)
                             {
-                                int dhr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint*, int>)Slot(duplication, DuplGetFrameDirtyRectsSlot))
-                                    (duplication, (uint)dirtyRectBuffer.Length, (IntPtr)rectPtr, &needed);
-                                if (dhr == 0 && needed > 0)
+                                // 1. Check DXGI_OUTDUPL_MOVE_RECT (24 bytes each: POINT src(8) + RECT dst(16)).
+                                uint moveBytes = 0;
+                                int mhr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint*, int>)Slot(duplication, DuplGetFrameMoveRectsSlot))
+                                    (duplication, (uint)dirtyRectBuffer.Length, (IntPtr)rectPtr, &moveBytes);
+                                if (mhr == 0)
                                 {
-                                    int rectCount = (int)(needed / 16u);
-                                    int reqRight = localLeft + width;
-                                    int reqBottom = localTop + height;
-                                    regionDirty = false;
-                                    int* r = (int*)rectPtr;
-                                    for (int i = 0; i < rectCount; i++)
+                                    metadataChecked = true;
+                                    uint safeMoveBytes = Math.Min(moveBytes, (uint)dirtyRectBuffer.Length);
+                                    int moveCount = (int)(safeMoveBytes / 24u);
+                                    for (int i = 0; i < moveCount; i++)
                                     {
-                                        int rl = r[i * 4 + 0], rt = r[i * 4 + 1], rr = r[i * 4 + 2], rb = r[i * 4 + 3];
-                                        if (rl < reqRight && rr > localLeft && rt < reqBottom && rb > localTop)
+                                        int* dstRect = (int*)(rectPtr + i * 24 + 8);
+                                        if (dstRect[0] < reqRight && dstRect[2] > localLeft && dstRect[1] < reqBottom && dstRect[3] > localTop)
                                         {
-                                            regionDirty = true;
+                                            overlapsMoveOrDirty = true;
                                             break;
                                         }
                                     }
                                 }
+                                else
+                                {
+                                    overlapsMoveOrDirty = true;
+                                }
+
+                                // 2. Check DirtyRects (16 bytes each: RECT).
+                                if (!overlapsMoveOrDirty)
+                                {
+                                    uint dirtyBytes = 0;
+                                    int dhr = ((delegate* unmanaged[Stdcall]<IntPtr, uint, IntPtr, uint*, int>)Slot(duplication, DuplGetFrameDirtyRectsSlot))
+                                        (duplication, (uint)dirtyRectBuffer.Length, (IntPtr)rectPtr, &dirtyBytes);
+                                    if (dhr == 0)
+                                    {
+                                        metadataChecked = true;
+                                        uint safeDirtyBytes = Math.Min(dirtyBytes, (uint)dirtyRectBuffer.Length);
+                                        int rectCount = (int)(safeDirtyBytes / 16u);
+                                        int* r = (int*)rectPtr;
+                                        for (int i = 0; i < rectCount; i++)
+                                        {
+                                            if (r[i * 4 + 0] < reqRight && r[i * 4 + 2] > localLeft && r[i * 4 + 1] < reqBottom && r[i * 4 + 3] > localTop)
+                                            {
+                                                overlapsMoveOrDirty = true;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    else
+                                    {
+                                        overlapsMoveOrDirty = true;
+                                    }
+                                }
                             }
+                            if (metadataChecked && !overlapsMoveOrDirty)
+                                regionDirty = false;
                         }
                         if (!regionDirty)
                         {
-                            Buffer.BlockCopy(lastCropCache!, 0, destination, 0, width * height * 4);
+                            // Mark backup texture stale if unrelated pixels outside our crop changed, so a drag starting
+                            // right afterward won't read old off-card pixels from lastDesktopTex.
+                            lastDesktopTexCurrent = false;
+                            Buffer.BlockCopy(lastCropCache!, 0, destination, 0, requiredBytes);
                             liveUpdates = now < Volatile.Read(ref liveUntilTick);
                             return true;
                         }
@@ -148,7 +214,7 @@ internal static unsafe class DxgiDesktopCapture
                                 {
                                     Texture2DDesc desc;
                                     ((delegate* unmanaged[Stdcall]<IntPtr, Texture2DDesc*, void>)Slot(desktopTex, TextureGetDescSlot))(desktopTex, &desc);
-                                    if (desc.Format != 87 && desc.Format != 91) // Must be BGRA8
+                                    if ((desc.Format != 87 && desc.Format != 91) || desc.SampleCount != 1 || desc.Width == 0 || desc.Height == 0) // Must be single-sample BGRA8
                                     {
                                         unsupportedFormat = true;
                                     }
@@ -157,8 +223,7 @@ internal static unsafe class DxgiDesktopCapture
                                         desktopW = (int)desc.Width;
                                         desktopH = (int)desc.Height;
                                         desktopFormat = desc.Format;
-                                        // Direct small-region GPU crop from desktopTex -> stagingTex (avoids 8MB full-screen CopyResource every frame!)
-                                        if (localLeft >= 0 && localTop >= 0 && localLeft + width <= desktopW && localTop + height <= desktopH)
+                                        if (localLeft >= 0 && localTop >= 0 && (long)localLeft + width <= desktopW && (long)localTop + height <= desktopH)
                                         {
                                             EnsureStagingLocked(width, height, desktopFormat);
                                             var directBox = new D3d11Box
@@ -170,17 +235,24 @@ internal static unsafe class DxgiDesktopCapture
                                                 (d3dContext, stagingTex, 0, 0, 0, 0, desktopTex, 0, &directBox);
                                             copiedDirectly = true;
                                         }
-                                        // Refresh full-screen backup texture on first frame, format/size change,
-                                        // active drag (capped to 20Hz to avoid 33MB 4K copies every 4ms), or every 250ms.
-                                        if (!hasValidDesktopFrame || lastDesktopTex == IntPtr.Zero ||
+                                        // Keep full-screen backup texture strictly synchronized whenever a real desktop frame arrives
+                                        // on first frame, format change, active drag, or after dirty-rect skip so WAIT_TIMEOUT never
+                                        // time-travels backwards to a 250ms-stale frame!
+                                        bool syncFullBackup = !hasValidDesktopFrame || lastDesktopTex == IntPtr.Zero ||
                                             lastDesktopTexW != desktopW || lastDesktopTexH != desktopH || lastDesktopTexFormat != desktopFormat ||
-                                            (CompositorWindowCapture.HostMoving && now - lastFullCopyTick >= 50) || !copiedDirectly ||
-                                            now - lastFullCopyTick >= 250)
+                                            !lastDesktopTexCurrent || CompositorWindowCapture.HostMoving || !copiedDirectly ||
+                                            now - lastFullCopyTick >= 100;
+                                        if (syncFullBackup)
                                         {
                                             EnsureDesktopCopyLocked(desktopW, desktopH, desktopFormat);
                                             ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, IntPtr, void>)Slot(d3dContext, ContextCopyResourceSlot))
                                                 (d3dContext, lastDesktopTex, desktopTex);
                                             lastFullCopyTick = now;
+                                            lastDesktopTexCurrent = true;
+                                        }
+                                        else
+                                        {
+                                            lastDesktopTexCurrent = false;
                                         }
                                         hasValidDesktopFrame = true;
                                     }
@@ -202,7 +274,6 @@ internal static unsafe class DxgiDesktopCapture
                     }
                     if (unsupportedFormat)
                     {
-                        // HDR/non-BGRA8 display: back off 60s instead of churning D3D11 devices every 10s.
                         ReleaseAllLocked(now + 60_000);
                         return false;
                     }
@@ -210,48 +281,46 @@ internal static unsafe class DxgiDesktopCapture
                 else if (hr == DxgiErrorWaitTimeout)
                 {
                     if (!hasValidDesktopFrame)
-                    {
-                        // First frame after init hasn't arrived yet; fall back to GDI for this single tick
                         return false;
-                    }
-                    // Zero-stall fast path: screen did not change AND requested rect is identical -> reuse cached crop in ~0.02ms!
-                    int neededBytes = width * height * 4;
-                    if (lastCropCache != null && lastCropCache.Length == neededBytes &&
+                    if (lastCropCache != null && lastCropBytes == requiredBytes &&
                         x == lastCropX && y == lastCropY && width == lastCropW && height == lastCropH)
                     {
-                        Buffer.BlockCopy(lastCropCache, 0, destination, 0, neededBytes);
+                        Buffer.BlockCopy(lastCropCache, 0, destination, 0, requiredBytes);
                         liveUpdates = now < Volatile.Read(ref liveUntilTick);
                         return true;
                     }
+                    // If lastDesktopTex is not current with the latest presented frame, fall back to GDI for this single crop
+                    // instead of reading a stale frame backwards in time.
+                    if (!lastDesktopTexCurrent)
+                        return false;
                 }
                 else
                 {
-                    // DXGI_ERROR_ACCESS_LOST (lock screen, UAC, mode switch) or transient failure
                     ReleaseAllLocked(now + (hr == DxgiErrorAccessLost ? 1200 : 4000));
                     return false;
                 }
 
                 if (!hasValidDesktopFrame) return false;
-                if (localLeft < 0 || localTop < 0 || localLeft + width > desktopW || localTop + height > desktopH)
+                if (localLeft < 0 || localTop < 0 || (long)localLeft + width > desktopW || (long)localTop + height > desktopH)
                     return false;
 
                 if (!copiedDirectly)
                 {
-                    if (lastDesktopTex == IntPtr.Zero) return false;
+                    if (lastDesktopTex == IntPtr.Zero || lastDesktopTexFormat != desktopFormat ||
+                        (long)localLeft + width > lastDesktopTexW || (long)localTop + height > lastDesktopTexH)
+                        return false;
                     EnsureStagingLocked(width, height, desktopFormat);
                     var box = new D3d11Box
                     {
-                        Left = (uint)localLeft,
-                        Top = (uint)localTop,
-                        Front = 0,
-                        Right = (uint)(localLeft + width),
-                        Bottom = (uint)(localTop + height),
-                        Back = 1
+                        Left = (uint)localLeft, Top = (uint)localTop, Front = 0,
+                        Right = (uint)(localLeft + width), Bottom = (uint)(localTop + height), Back = 1
                     };
                     ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, uint, IntPtr, uint, D3d11Box*, void>)Slot(d3dContext, ContextCopyRegionSlot))
                         (d3dContext, stagingTex, 0, 0, 0, 0, lastDesktopTex, 0, &box);
                 }
 
+                if (stagingTex == IntPtr.Zero || stagingW < width || stagingH < height) return false;
+                int rowBytes = checked(width * 4);
                 MappedSubresource mapped;
                 int mapHr = ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, uint, uint, MappedSubresource*, int>)Slot(d3dContext, ContextMapSlot))
                     (d3dContext, stagingTex, 0, 1 /* D3D11_MAP_READ */, 0, &mapped);
@@ -262,7 +331,7 @@ internal static unsafe class DxgiDesktopCapture
                 }
                 try
                 {
-                    int rowBytes = width * 4;
+                    if (mapped.RowPitch < (uint)rowBytes || (long)mapped.RowPitch * height > int.MaxValue) return false;
                     fixed (byte* dstBase = destination)
                     {
                         const ulong alphaMask = 0xFF000000FF000000UL;
@@ -286,10 +355,9 @@ internal static unsafe class DxgiDesktopCapture
                     ((delegate* unmanaged[Stdcall]<IntPtr, IntPtr, uint, void>)Slot(d3dContext, ContextUnmapSlot))(d3dContext, stagingTex, 0);
                 }
 
-                int cropBytes = width * height * 4;
-                if (lastCropCache == null || lastCropCache.Length != cropBytes) lastCropCache = new byte[cropBytes];
-                Buffer.BlockCopy(destination, 0, lastCropCache, 0, cropBytes);
-                lastCropX = x; lastCropY = y; lastCropW = width; lastCropH = height;
+                if (lastCropCache == null || lastCropCache.Length < requiredBytes) lastCropCache = new byte[requiredBytes];
+                Buffer.BlockCopy(destination, 0, lastCropCache, 0, requiredBytes);
+                lastCropX = x; lastCropY = y; lastCropW = width; lastCropH = height; lastCropBytes = requiredBytes;
                 liveUpdates = now < Volatile.Read(ref liveUntilTick);
                 return true;
             }
@@ -321,6 +389,8 @@ internal static unsafe class DxgiDesktopCapture
         }
 
         bool sawUnsupported = false;
+        bool sawRotated = false;
+        int attachedOutputs = 0;
         bool matchedRect = false;
         try
         {
@@ -343,9 +413,16 @@ internal static unsafe class DxgiDesktopCapture
                             OutputDesc desc;
                             if (((delegate* unmanaged[Stdcall]<IntPtr, OutputDesc*, int>)Slot(output, OutputGetDescSlot))(output, &desc) != 0)
                                 continue;
-                            if (desc.AttachedToDesktop == 0 || desc.Rotation != 1 /* DXGI_MODE_ROTATION_IDENTITY */)
+                            if (desc.AttachedToDesktop == 0)
                                 continue;
-                            if (x < desc.Left || y < desc.Top || x + width > desc.Right || y + height > desc.Bottom)
+                            attachedOutputs++;
+                            if (desc.Rotation != 1 /* DXGI_MODE_ROTATION_IDENTITY */)
+                            {
+                                if (x >= desc.Left && y >= desc.Top && (long)x + width <= desc.Right && (long)y + height <= desc.Bottom)
+                                    sawRotated = true;
+                                continue;
+                            }
+                            if (x < desc.Left || y < desc.Top || (long)x + width > desc.Right || (long)y + height > desc.Bottom)
                                 continue;
                             matchedRect = true;
 
@@ -359,6 +436,7 @@ internal static unsafe class DxgiDesktopCapture
                                 if (dev != IntPtr.Zero) Marshal.Release(dev);
                                 continue;
                             }
+                            D3D11Interop.EnableMultithreadProtection(ctx);
 
                             Guid out1Iid = IidDxgiOutput1;
                             IntPtr output1 = IntPtr.Zero;
@@ -412,8 +490,9 @@ internal static unsafe class DxgiDesktopCapture
             Marshal.Release(factory);
         }
 
-        // Unsupported GPU/RDP/no-GPU -> 60s backoff; matched monitor failed -> 10s; straddling monitors -> brief 120ms backoff.
-        long nextBackoffMs = sawUnsupported ? 60_000 : matchedRect ? 10_000 : 120;
+        // Unsupported GPU/RDP/no-GPU/portrait monitor -> 60s backoff (reset on WM_DISPLAYCHANGE);
+        // matched monitor failed -> 10s; genuinely straddling monitors -> 250ms backoff.
+        long nextBackoffMs = (sawUnsupported || sawRotated || attachedOutputs == 0) ? 60_000 : matchedRect ? 10_000 : 250;
         Volatile.Write(ref retryAfterTick, Environment.TickCount64 + nextBackoffMs);
         return false;
     }
@@ -456,6 +535,7 @@ internal static unsafe class DxgiDesktopCapture
     private static void ReleaseAllLocked(long nextRetryTick)
     {
         hasValidDesktopFrame = false;
+        lastDesktopTexCurrent = false;
         if (stagingTex != IntPtr.Zero) { Marshal.Release(stagingTex); stagingTex = IntPtr.Zero; }
         if (lastDesktopTex != IntPtr.Zero) { Marshal.Release(lastDesktopTex); lastDesktopTex = IntPtr.Zero; }
         if (duplication != IntPtr.Zero) { Marshal.Release(duplication); duplication = IntPtr.Zero; }
@@ -465,8 +545,9 @@ internal static unsafe class DxgiDesktopCapture
         lastDesktopTexW = lastDesktopTexH = 0;
         lastDesktopTexFormat = 0;
         monLeft = monTop = monRight = monBottom = 0;
-        lastFullCopyTick = 0; lastCropX = int.MinValue; lastCropCache = null;
+        lastFullCopyTick = 0; lastCropX = int.MinValue; lastCropBytes = 0; lastCropCache = null;
         if (nextRetryTick > 0) Volatile.Write(ref retryAfterTick, nextRetryTick);
+        else Volatile.Write(ref retryAfterTick, 0);
     }
 
     private static IntPtr Slot(IntPtr instance, int slot) => ((IntPtr*)*(IntPtr*)instance)[slot];

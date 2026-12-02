@@ -91,8 +91,8 @@ public sealed partial class MainWindow
     {
         if (disposed || exiting) return;
         bool pauseWork = windowSleepPaused || pause;
-        PauseAmbientStoriesForDrag(pauseWork);
-        if (!isDragging) SetPetAnimationsDragPaused(pauseWork);
+        PauseAmbientStoriesForDrag(pauseWork || settingsWindowDragging);
+        if (!isDragging && !settingsWindowDragging) SetPetAnimationsDragPaused(pauseWork);
         SyncMusicMonitorSleepState(pauseWork);
     }
 

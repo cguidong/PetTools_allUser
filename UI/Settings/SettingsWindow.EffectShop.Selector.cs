@@ -167,6 +167,7 @@ namespace OffWorkWidget.WinUI
                 choose(selectedIndex);
             }
             commitTimer.Tick += (_, __) => CommitSelection();
+            HiddenForReuse += () => commitTimer.Stop();
             Closed += (_, __) => commitTimer.Stop();
 
             void SelectIndex(int index, bool immediate = false)
@@ -458,6 +459,7 @@ namespace OffWorkWidget.WinUI
                     catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                 });
             };
+            HiddenForReuse += CloseOverlay;
             Closed += (_, __) =>
             {
                 ready = false;

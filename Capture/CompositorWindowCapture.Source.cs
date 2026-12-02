@@ -29,7 +29,8 @@ internal static partial class CompositorWindowCapture
         int verifiedOpaque;
         Region? requestedRegion;
         NativeCaptureCrop? crop;
-        bool cropDisabled, fastCapture;
+        bool cropDisabled;
+        int appliedIntervalMs = -1;
         long contentActiveUntil;
         bool regionRefresh;
         int rateChangeScheduled;
@@ -102,10 +103,10 @@ internal static partial class CompositorWindowCapture
             if (directGpu)
             {
                 Volatile.Write(ref directGpuUntil, now + 1000);
-                if (!Volatile.Read(ref fastCapture) && Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
+                if (Volatile.Read(ref appliedIntervalMs) != 0 && Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
                     _ = Task.Run(() =>
                     {
-                        try { lock (sync) SetCaptureRate(true); }
+                        try { SetCaptureRate(true); }
                         finally { Volatile.Write(ref rateChangeScheduled, 0); }
                     });
             }
@@ -116,30 +117,35 @@ internal static partial class CompositorWindowCapture
                 if (wasDirect) Volatile.Write(ref directGpuUntil, 0);
                 if (wasDirect)
                 {
+                    bool launchReader = false;
                     lock (sync)
                     {
                         if (!disposed && latestGpu != null && !ReferenceEquals(latestGpu, lastCpuReadGpu))
                         {
                             Volatile.Write(ref cpuFallbackStartedAt, now);
-                            // Bypass the 16ms throttle on DirectGPU -> CPU edge-crossing handoff so the
+                            // Bypass the throttle on DirectGPU -> CPU edge-crossing handoff so the
                             // CPU cropped frame arrives in <1ms with zero visible stutter.
                             regionRefresh = true;
                             if (!inFlight)
                             {
                                 inFlight = true;
-                                _ = Task.Run(ReadFramesAsync);
+                                launchReader = true;
                             }
                         }
                     }
+                    if (launchReader) _ = Task.Run(ReadFramesAsync);
                 }
-                if (Volatile.Read(ref fastCapture) && now >= Volatile.Read(ref contentActiveUntil) &&
+                int desiredIdleMs = Math.Clamp(TargetFrameIntervalMs, FrameIntervalMilliseconds, 100);
+                if (Volatile.Read(ref appliedIntervalMs) != desiredIdleMs &&
+                    now >= Volatile.Read(ref contentActiveUntil) &&
                     Interlocked.CompareExchange(ref rateChangeScheduled, 1, 0) == 0)
                     _ = Task.Run(() =>
                     {
                         try
                         {
-                            lock (sync)
-                                if (Environment.TickCount64 >= contentActiveUntil && Environment.TickCount64 >= Volatile.Read(ref directGpuUntil)) SetCaptureRate(false);
+                            if (Environment.TickCount64 >= Volatile.Read(ref contentActiveUntil) &&
+                                Environment.TickCount64 >= Volatile.Read(ref directGpuUntil))
+                                SetCaptureRate(false);
                         }
                         finally { Volatile.Write(ref rateChangeScheduled, 0); }
                     });
@@ -169,6 +175,7 @@ internal static partial class CompositorWindowCapture
             try
             {
                 if (!GetWindowRect(Handle, out var bounds)) return;
+                bool sizeChanged = false;
                 lock (sync)
                 {
                     if (disposed || pool == null) return;
@@ -178,10 +185,13 @@ internal static partial class CompositorWindowCapture
                     // source instead of scaling that stale frame into the new native bounds.
                     Trace("size-change old=" + poolWidth + "x" + poolHeight + " new=" + width + "x" + height);
                     Volatile.Write(ref closed, true);
-                    Dispose("size-change");
+                    sizeChanged = true;
                 }
+                // Dispose OUTSIDE lock (sync) with deferred WinRT release to prevent AB/BA deadlock
+                // with WGC's FrameArrived callback waiting on lock (sync).
+                if (sizeChanged) Dispose("size-change", deferRelease: true);
             }
-            catch (Exception ex) { Fail(ex); }
+            catch (Exception ex) { Fail(ex, deferRelease: true); }
         }
 
         void Fail(Exception error, bool deferRelease = false)
@@ -250,10 +260,11 @@ internal static partial class CompositorWindowCapture
             GraphicsCaptureItem? newItem = null;
             Direct3D11CaptureFramePool? newPool = null;
             GraphicsCaptureSession? newSession = null;
+            bool createdOwnedDevice = false;
+            Interlocked.Increment(ref activeSharedDeviceUsers);
             try
             {
                 if (!IsWindow(Handle) || !GraphicsCaptureSession.IsSupported()) throw new NotSupportedException("Window compositor capture is unavailable.");
-                bool createdOwnedDevice = false;
                 var sharedDev = GetOrCreateSharedDevice();
                 if (sharedDev != null)
                 {
@@ -278,17 +289,12 @@ internal static partial class CompositorWindowCapture
                     newSession.IsCursorCaptureEnabled = false;
 #pragma warning restore CA1416
                 }
-                LimitCaptureRate(newSession);
+                int initInterval = Math.Clamp(TargetFrameIntervalMs, FrameIntervalMilliseconds, 100);
+                LimitCaptureRate(newSession, initInterval);
                 // Windows 10 19041/19045 supports WGC but not this newer border property.
                 // Retain its system-default capture border; never request permission here.
-                if (Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
-                    "Windows.Graphics.Capture.GraphicsCaptureSession", "IsBorderRequired"))
-                {
-                    var border = newSession.As<IGraphicsCaptureSession3>();
-                    try { border.IsBorderRequired = false; }
-                    catch (Exception ex) when (ex is UnauthorizedAccessException || ex is COMException) { }
-                    finally { if (Marshal.IsComObject(border)) Marshal.ReleaseComObject(border); }
-                }
+                TryDisableCaptureBorder(newSession);
+                GraphicsCaptureSession? sessionToStart = null;
                 lock (sync)
                 {
                     if (disposed) return;
@@ -296,27 +302,35 @@ internal static partial class CompositorWindowCapture
                     ownsDevice = createdOwnedDevice;
                     item = newItem; newItem = null;
                     pool = newPool; newPool = null;
-                    session = newSession; newSession = null;
+                    session = newSession; sessionToStart = newSession; newSession = null;
+                    appliedIntervalMs = initInterval;
                     poolWidth = item.Size.Width; poolHeight = item.Size.Height;
                     if (GetWindowRect(Handle, out var bounds))
                     { widthInset = bounds.Right - bounds.Left - poolWidth; heightInset = bounds.Bottom - bounds.Top - poolHeight; }
                     item.Closed += ItemClosed;
                     pool.FrameArrived += FrameArrived;
-                    session.StartCapture();
+                }
+                // Start WGC capture OUTSIDE lock (sync) so synchronous/immediate FrameArrived delivery
+                // can never deadlock against this thread.
+                if (sessionToStart != null && !Volatile.Read(ref disposed))
+                {
+                    sessionToStart.StartCapture();
                     Trace("started");
                 }
                 if (GlassProfile.Enabled) GlassProfile.Event("source-start " + ClassName(Handle));
             }
-            catch (Exception ex) { Fail(ex); }
+            catch (Exception ex) { Fail(ex, deferRelease: true); }
             finally
             {
                 // A window can close while its capture session is being created.
                 // Each WinRT wrapper may already have been closed by that transition.
                 try { newSession?.Dispose(); } catch (ObjectDisposedException) { }
                 try { newPool?.Dispose(); } catch (ObjectDisposedException) { }
-                if (newDevice != null && !ReferenceEquals(newDevice, Volatile.Read(ref sharedCaptureDevice)))
+                // NEVER dispose sharedCaptureDevice here (even if ResetSharedDevice swapped the static ref mid-init).
+                if (newDevice != null && createdOwnedDevice)
                     try { newDevice.Dispose(); } catch (ObjectDisposedException) { }
                 try { if (newItem != null) ((IWinRTObject)newItem).NativeObject.Dispose(); } catch (ObjectDisposedException) { }
+                Interlocked.Decrement(ref activeSharedDeviceUsers);
             }
         }
 
@@ -325,6 +339,8 @@ internal static partial class CompositorWindowCapture
         internal void Dispose(string reason, bool deferRelease = false)
         {
             Action? releaseAction = null;
+            GpuFrameLease? oldGpu = null;
+            Frame? oldLatest = null;
             lock (sync)
             {
                 if (disposed) return;
@@ -332,11 +348,14 @@ internal static partial class CompositorWindowCapture
                 VerifiedOpaque = false;
                 Trace("stop reason=" + reason);
                 lastCpuReadGpu = null;
-                var oldGpu = Interlocked.Exchange(ref latestGpu, null);
-                oldGpu?.Dispose();
-                if (latest != null) { Interlocked.Add(ref cachedPixels, -latest.PixelCount); latest.Dispose(); latest = null; }
+                oldGpu = Interlocked.Exchange(ref latestGpu, null);
+                oldLatest = latest;
+                if (oldLatest != null) { Interlocked.Add(ref cachedPixels, -oldLatest.PixelCount); latest = null; }
                 if (!inFlight) releaseAction = DetachResourcesLocked();
             }
+            // Dispose GPU frame leases and WinRT capture pool OUTSIDE lock (sync) to prevent lock inversion.
+            oldGpu?.Dispose();
+            oldLatest?.Dispose();
             if (releaseAction != null)
             {
                 if (deferRelease) _ = ThreadPool.QueueUserWorkItem(_ => releaseAction());
@@ -369,7 +388,8 @@ internal static partial class CompositorWindowCapture
 
         void ReleaseResources()
         {
-            var releaseAction = DetachResourcesLocked();
+            Action? releaseAction;
+            lock (sync) { releaseAction = DetachResourcesLocked(); }
             if (releaseAction != null)
                 _ = ThreadPool.QueueUserWorkItem(_ => releaseAction());
         }

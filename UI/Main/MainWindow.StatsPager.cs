@@ -135,7 +135,7 @@ public sealed partial class MainWindow
         {
             var wish = wishes[i];
             string fullName = string.IsNullOrWhiteSpace(wish.Name) ? "小心愿" : wish.Name.Trim();
-            string displayName = fullName.Length > 5 ? fullName.Substring(0, 5) + "…" : fullName;
+            string displayName = fullName.Length > 5 ? Logic.TruncateSafe(fullName, 5) + "…" : fullName;
             if (wishPageNames[i].Text != displayName) wishPageNames[i].Text = displayName;
             decimal target = Math.Max(0, wish.Target);
             decimal progress = i < progressByWish.Length ? progressByWish[i] : 0;
@@ -346,7 +346,10 @@ public sealed partial class MainWindow
     void StopStatsPageAnimation()
     {
         statsPageStory?.Stop(); statsPageStory = null;
+        statsDragStory?.Stop(); statsDragStory = null;
         statsPageAnimating = false; statsPageQueued = -1; statsPageQueuedDirection = 0; statsPagePending = -1;
+        statsDragging = false; statsDragSettling = false;
+        statsDragDirection = 0; statsDragAdjacent = -1; statsDragOffset = 0; statsDragMoved = false;
     }
 
     double StatsPagePitch => Math.Max(20, statsPages.ActualHeight) + 8 * PhysicalScale;
@@ -455,10 +458,12 @@ public sealed partial class MainWindow
         story.Completed += (_, __) =>
         {
             statsDragStory = null; statsDragSettling = false;
+            if (disposed || statsPageItems.Count == 0) return;
             foreach (var page in statsPageItems) ResetStatsPageVisual(page);
-            var visible = statsPageItems[commit ? target : statsDragCurrent];
+            int safeIndex = Math.Clamp(commit ? target : statsDragCurrent, 0, statsPageItems.Count - 1);
+            var visible = statsPageItems[safeIndex];
             visible.Opacity = 1; visible.IsHitTestVisible = true;
-            if (commit) { statsPageIndex = target; UpdateStatsDotState(); }
+            if (commit) { statsPageIndex = safeIndex; UpdateStatsDotState(); }
             statsDragDirection = 0; statsDragAdjacent = -1; statsDragOffset = 0; statsDragMoved = false;
         };
         story.Begin();

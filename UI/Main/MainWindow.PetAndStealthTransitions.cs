@@ -144,7 +144,7 @@ public sealed partial class MainWindow
             int finalX = petTransTargetX;
             StopPetTransition();
             if (shifted) settings.X = finalX;
-            bool keepPreviewHost = settingsWindow != null && scalePreviewHostActive;
+            bool keepPreviewHost = settingsShown && scalePreviewHostActive;
             if (!keepPreviewHost)
             {
                 if (!previewScale.HasValue && scalePreviewHostActive) EndScalePreviewHost();
@@ -220,6 +220,7 @@ public sealed partial class MainWindow
 
     void RunStealthTransition(double prevW, bool wakeForSwitch = true)
     {
+        if (isDragging) EndDrag(null);
         if (layoutTransitionActive) CompleteLayoutTransition();
         StopPetTransition();
         StopStealthTransition();

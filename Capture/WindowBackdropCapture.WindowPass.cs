@@ -152,9 +152,9 @@ internal static partial class WindowBackdropCapture
         using var frameLease = frame;
         IntPtr window = layer.Window;
         // WGC publishes premultiplied BGRA in an ArrayPool buffer whose length can exceed
-        // the active frame; only inspect valid pixel bytes so zero/stale tail never forces alpha.
+        // the active frame; cache the SIMD 64-bit scan result lazily on the immutable Frame.
         int validPixelBytes = checked(frame.PixelWidth * frame.PixelHeight * 4);
-        bool hasTransparentPixels = OverlayFilterPolicy.HasTransparentCapturePixels(frame.PixelsBGRA, validPixelBytes);
+        bool hasTransparentPixels = frame.HasTransparentPixels();
         bool layeredAlphaTransparent = IsLayeredAlphaTransparent(window, layer.ExStyle);
         bool solidOccludableApp = OverlayFilterPolicy.ShouldOccludeOnCaptureFailure(
             layer.ExStyle, layer.ClassText, layer.BoundsW, layer.BoundsH, layer.KnownOverlay, blackOverlay: false, layeredAlphaTransparent);
@@ -205,12 +205,14 @@ internal static partial class WindowBackdropCapture
         // an empty pure-black GPU surface even when visually transparent. Full-sized WS_EX_LAYERED
         // application windows are NOT floating balls and must never be skipped as black overlays.
         bool floatingToolOverlay = OverlayFilterPolicy.IsBlackGpuOverlayWindow(layer.ExStyle, layer.BoundsW, layer.BoundsH, layer.KnownOverlay);
-        blackOverlay = floatingToolOverlay &&
-            OverlayFilterPolicy.IsBlackCapture(frame.PixelsBGRA, frame.PixelWidth,
-                0, 0, frame.PixelWidth, frame.PixelHeight, requireOpaque: false);
+        blackOverlay = floatingToolOverlay && frame.IsBlackFrame();
         CompositorWindowCapture.MarkSourceVerifiedOpaque(window,
-            (!requiresAlpha || cornerOnlyTransparent) && !forceOpaqueWgc && !blackOverlay &&
-            !OverlayFilterPolicy.IsFloatingToolOverlayCandidate(layer.ExStyle) && !layer.KnownOverlay);
+            GlassDirectGpuPolicy.CanVerifyOpaqueForDirectGpu(
+                requiresAlpha, cornerOnlyTransparent, forceOpaqueWgc,
+                CompositorWindowCapture.PresenterIgnoresAlpha,
+                blackOverlay,
+                OverlayFilterPolicy.IsFloatingToolOverlayCandidate(layer.ExStyle),
+                layer.KnownOverlay));
         if (blackOverlay) return true;
 
         // A resized HWND can expose PrintWindow's stale black backing.
@@ -266,8 +268,14 @@ internal static partial class WindowBackdropCapture
                         CompositeOpaque(ctx.Output, ctx.Width, ctx.Target, frame.PixelsBGRA, frame.PixelWidth, frameBounds, clipped);
                     else
                         for (int row = clipped.Top; row < clipped.Bottom; row++)
-                            Buffer.BlockCopy(frame.PixelsBGRA, ((row - frameBounds.Top) * frame.PixelWidth + clipped.Left - frameBounds.Left) * 4,
-                                ctx.Output, ((row - ctx.Target.Top) * ctx.Width + clipped.Left - ctx.Target.Left) * 4, (clipped.Right - clipped.Left) * 4);
+                        {
+                            int srcOff = ((row - frameBounds.Top) * frame.PixelWidth + clipped.Left - frameBounds.Left) * 4;
+                            int dstOff = ((row - ctx.Target.Top) * ctx.Width + clipped.Left - ctx.Target.Left) * 4;
+                            int rowCopy = (clipped.Right - clipped.Left) * 4;
+                            if (srcOff >= 0 && dstOff >= 0 && rowCopy > 0 &&
+                                srcOff + rowCopy <= frame.PixelsBGRA.Length && dstOff + rowCopy <= ctx.Output.Length)
+                                Buffer.BlockCopy(frame.PixelsBGRA, srcOff, ctx.Output, dstOff, rowCopy);
+                        }
                     if (!sampledTone && !requiresAlpha)
                     {
                         RecordWindowSampleColor(window, frame.PixelsBGRA, frame.PixelWidth,
@@ -380,8 +388,13 @@ internal static partial class WindowBackdropCapture
             return !ctx.PreservePendingScene;
         }
 
+        // On Win10Fallback (no WGC), refresh async PrintWindow snapshots faster during active motion/video
+        // instead of hard-capping at 5-10 FPS (100-200ms).
+        int refreshMs = !AllowBorderlessWgc
+            ? (ctx.AvoidBlockingSources ? 48 : Math.Clamp(CompositorWindowCapture.TargetFrameIntervalMs * 2, 16, 48))
+            : ((StoreEnvironment.IsPackaged || ctx.AvoidBlockingSources) ? 160 : 80);
         byte[]? slice = CaptureWindowSlice(window, layer.Bounds, ctx.Target, ctx.SliceBuffer, trayCoverage, windowCoverage,
-            minimumRefreshMilliseconds: (StoreEnvironment.IsPackaged || ctx.AvoidBlockingSources) ? 200 : 100);
+            minimumRefreshMilliseconds: refreshMs);
         // PrintWindow supplies BGR pixels, but its alpha byte is undefined.
         if (slice != null && Intersect(ctx.Target, layer.NativeHit, out var screenCrop) &&
             IsBlackCapture(slice, ctx.Width, new Rect(screenCrop.Left - ctx.Target.Left, screenCrop.Top - ctx.Target.Top,

@@ -83,15 +83,16 @@ internal sealed class PetAnimationPlayer : IDisposable
                 return (bytes, w, h, n, rate);
             }, cancellationToken).ConfigureAwait(false);
             var ready = new TaskCompletionSource<PetAnimationPlayer>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var cancelReg = cancellationToken.Register(() => ready.TrySetCanceled(cancellationToken));
             if (!dispatcher.TryEnqueue(() =>
             {
                 try
                 {
                     cancellationToken.ThrowIfCancellationRequested();
-                    ready.SetResult(new PetAnimationPlayer(target, data.bytes, data.w, data.h, data.n, data.rate));
+                    ready.TrySetResult(new PetAnimationPlayer(target, data.bytes, data.w, data.h, data.n, data.rate));
                 }
-                catch (OperationCanceledException) { ready.SetCanceled(cancellationToken); }
-                catch (Exception ex) { ready.SetException(ex); }
+                catch (OperationCanceledException) { ready.TrySetCanceled(cancellationToken); }
+                catch (Exception ex) { ready.TrySetException(ex); }
             })) throw new InvalidOperationException("The pet window is closing.");
             return await ready.Task.ConfigureAwait(false);
         }
@@ -181,8 +182,13 @@ internal sealed class PetAnimationPlayer : IDisposable
     internal void StartTriggeredLoop(byte[] from, byte[] idle, Action completed)
     {
         if (disposed || renderSafety.IsOpen) return;
-        if (from.Length != frameBytes || idle.Length != frameBytes) throw new ArgumentException("Pet transition dimensions differ.");
         Stop();
+        if (from.Length != frameBytes || idle.Length != frameBytes)
+        {
+            // Dimension mismatch between pet assets: play without cross-fade instead of throwing on UI thread.
+            from = PosterFrame();
+            idle = PosterFrame();
+        }
         triggeredLoop = playing = true;
         transitionFrom = from; returnFrame = idle; loopCompleted = completed;
         lastTriggerAt = transitionAt = 0;
@@ -235,7 +241,19 @@ internal sealed class PetAnimationPlayer : IDisposable
     }
 
     long lastBlendTick;
-    internal bool DragPaused { get; set; }
+    bool dragPaused;
+    internal bool DragPaused
+    {
+        get => dragPaused;
+        set
+        {
+            if (dragPaused == value) return;
+            dragPaused = value;
+            if (!playing) return;
+            if (value) clock.Stop();
+            else clock.Start();
+        }
+    }
 
     void Render(object? sender, object args)
     {

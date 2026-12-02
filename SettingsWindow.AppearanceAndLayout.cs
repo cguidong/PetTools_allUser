@@ -171,6 +171,7 @@ namespace OffWorkWidget.WinUI
                 bridge.PreviewPet(id);
             }
             petPreviewTimer.Tick += (_, __) => FlushPetPreview();
+            HiddenForReuse += () => { petPreviewTimer.Stop(); pendingPetPreview = null; };
             Closed += (_, __) => petPreviewTimer.Stop();
 
             void ApplyPet(string id, bool immediate = false)
@@ -368,6 +369,16 @@ namespace OffWorkWidget.WinUI
                     : Microsoft.UI.Xaml.Controls.Primitives.FlyoutPlacementMode.LeftEdgeAlignedBottom;
                 petMenu.ShowAt(petBtn);
             }
+            HiddenForReuse += () =>
+            {
+                wheelOpen = false;
+                if (wheelSpringing)
+                {
+                    wheelSpringing = false;
+                    CompositionTarget.Rendering -= AnimateWheelSpring;
+                }
+                try { if (petMenu.IsOpen) petMenu.Hide(); } catch { }
+            };
             Closed += (_, __) =>
             {
                 wheelOpen = false;

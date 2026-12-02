@@ -64,7 +64,9 @@ public sealed partial class MainWindow : Window
     readonly Grid surface = new Grid();
     readonly Grid hostSurface = new Grid { Opacity = 0 };
     DispatcherQueueTimer? startupRevealTimer;
-    bool startupRevealStarted, startupMaskActive = true;
+    DispatcherQueueTimer? startupRevealFallbackTimer;
+    Storyboard? startupRevealStory;
+    bool startupRevealStarted, startupRevealCompleted, startupMaskActive = true;
     Microsoft.UI.Composition.CompositionRoundedRectangleGeometry? surfaceGeometry;
     readonly Border card = new Border { CornerRadius = new CornerRadius(36), Margin = new Thickness(0) };
     readonly Border backdropCard = new Border();
@@ -249,7 +251,7 @@ public sealed partial class MainWindow : Window
     readonly SolidColorBrush glassFallback = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
     readonly SolidColorBrush headingForeground = new SolidColorBrush(Colors.White);
     readonly SolidColorBrush statsForeground = new SolidColorBrush(Colors.White);
-    readonly LiquidGlassWinUI.LiquidGlassBrush statsGlass = new LiquidGlassWinUI.LiquidGlassBrush
+    LiquidGlassWinUI.LiquidGlassBrush statsGlass = new LiquidGlassWinUI.LiquidGlassBrush
     {
         BlurAmount = 6, RefThickness = 6, RefFactor = 1.012, RefDispersion = .08,
         GlareFactor = 5.5, GlareHardness = 0, RefFresnelFactor = 4.5, RefFresnelHardness = 0, ShapeRoundness = 2,
@@ -274,7 +276,8 @@ public sealed partial class MainWindow : Window
     WelcomeGuideWindow? welcomeGuideWindow;
     System.Collections.Generic.IEnumerator<object?>? settingsBuild;
     DispatcherQueueTimer? settingsBuildTimer;
-    bool settingsOpenRequested, settingsShown;
+    bool settingsOpenRequested, settingsShown, settingsWindowDragging;
+    readonly AuxiliaryDragCoordinator auxDragCoordinator = new();
     Window? reminderPopup;
     Action<int>? refreshReminderPopup;
     Mutex? instance;
@@ -513,7 +516,7 @@ public sealed partial class MainWindow : Window
         {
             if (args.WindowActivationState == WindowActivationState.Deactivated)
             {
-                if (!(isDragging && dragUsesMouse && (GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0))
+                if (!(isDragging && dragUsesMouse && IsPrimaryMouseButtonDown()))
                     EndDrag(null);
                 glass.SetInteraction(0, 0, false);
             }
@@ -558,45 +561,60 @@ public sealed partial class MainWindow : Window
 
         InitializeActivityInput();
 
+        long lastMainTimerFaultAt = -10_000;
         timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromMilliseconds(100);
         timer.Tick += (s, e) =>
         {
-            if (!isDragging)
+            if (disposed || exiting) return;
+            try
             {
-                UpdateWindowSleepState();
-                if (!windowSleepPaused) desktopSource.UpdateRemoteBackdrop();
-                FlushActivityCoins();
+                if (!isDragging && !settingsWindowDragging)
+                {
+                    UpdateWindowSleepState();
+                    if (!windowSleepPaused) desktopSource.UpdateRemoteBackdrop();
+                    FlushActivityCoins();
+                }
+                if (!sessionNotificationRegistered && elapsed.Elapsed.TotalSeconds >= nextSessionRegistrationAttempt) TryRegisterSessionNotifications();
+                if (!smoke && !previewFrozen && elapsed.Elapsed.TotalSeconds > 5 && Environment.GetEnvironmentVariable("OFFWORKWIDGET_TEST_DATA") != null)
+                {
+                    previewFrozen = true;
+                    File.WriteAllText(Path.Combine(dataFolder, "capture-status.txt"),
+                        "Frames=" + desktopSource.FrameCount + "; Ready=" + desktopSource.IsReady + "; Error=" + desktopSource.LastError +
+                        "; Glass=" + glass.LastError + "; Supported=" + glass.IsSupported);
+                }
+                if (smoke && !previewFrozen && elapsed.Elapsed.TotalSeconds > 5 && desktopSource.IsReady)
+                {
+                    desktopSource.FreezeForPreview();
+                    previewFrozen = true;
+                    File.WriteAllText(Path.Combine(dataFolder, "preview-source.txt"), "Frames=" + desktopSource.FrameCount + "; Luminance=" + desktopSource.Luminance + "; TextLuminance=" + desktopSource.TextLuminance + "; LastError=" + desktopSource.LastError);
+                }
+                // Freeze text/appearance churn while either MainWindow or SettingsWindow is being dragged
+                // on the shared UI thread; the very next tick after release catches up cleanly.
+                if (!isDragging && !settingsWindowDragging)
+                {
+                    Refresh();
+                    UpdateAppearance();
+                    CheckKoi3DMidnightHunger();
+                }
+                if (!windowSleepPaused && !isDragging && !settingsWindowDragging && elapsed.ElapsedMilliseconds >= nextAmbientEffectAt)
+                {
+                    nextAmbientEffectAt = elapsed.ElapsedMilliseconds + Random.Shared.Next(2500, 4501);
+                    ShowAmbientShopEffect();
+                }
+                KeepCoinCursor();
+                if (coinScoreHasEvent) coinScoreBadge.Visibility = elapsed.ElapsedMilliseconds - coinScoreLastAt < 10000 ? Visibility.Visible : Visibility.Collapsed;
             }
-            if (!sessionNotificationRegistered && elapsed.Elapsed.TotalSeconds >= nextSessionRegistrationAttempt) TryRegisterSessionNotifications();
-            if (!smoke && !previewFrozen && elapsed.Elapsed.TotalSeconds > 5 && Environment.GetEnvironmentVariable("OFFWORKWIDGET_TEST_DATA") != null)
+            catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
             {
-                previewFrozen = true;
-                File.WriteAllText(Path.Combine(dataFolder, "capture-status.txt"),
-                    "Frames=" + desktopSource.FrameCount + "; Ready=" + desktopSource.IsReady + "; Error=" + desktopSource.LastError +
-                    "; Glass=" + glass.LastError + "; Supported=" + glass.IsSupported);
+                long now = Environment.TickCount64;
+                if (now - lastMainTimerFaultAt >= 10_000)
+                {
+                    lastMainTimerFaultAt = now;
+                    App.RecordFailure(ex);
+                    App.RecordEvent("main-timer-fault " + ex.GetType().Name + " hr=0x" + ex.HResult.ToString("X8"));
+                }
             }
-            if (smoke && !previewFrozen && elapsed.Elapsed.TotalSeconds > 5 && desktopSource.IsReady)
-            {
-                desktopSource.FreezeForPreview();
-                previewFrozen = true;
-                File.WriteAllText(Path.Combine(dataFolder, "preview-source.txt"), "Frames=" + desktopSource.FrameCount + "; Luminance=" + desktopSource.Luminance + "; TextLuminance=" + desktopSource.TextLuminance + "; LastError=" + desktopSource.LastError);
-            }
-            // Freeze text/appearance churn while the HWND is being dragged; the
-            // next tick after release catches up. This keeps fast drags smooth.
-            if (!isDragging)
-            {
-                Refresh();
-                UpdateAppearance();
-                CheckKoi3DMidnightHunger();
-            }
-            if (!windowSleepPaused && !isDragging && elapsed.ElapsedMilliseconds >= nextAmbientEffectAt)
-            {
-                nextAmbientEffectAt = elapsed.ElapsedMilliseconds + Random.Shared.Next(2500, 4501);
-                ShowAmbientShopEffect();
-            }
-            KeepCoinCursor();
-            if (coinScoreHasEvent) coinScoreBadge.Visibility = elapsed.ElapsedMilliseconds - coinScoreLastAt < 10000 ? Visibility.Visible : Visibility.Collapsed;
         };
         walkTimer = DispatcherQueue.CreateTimer();
         walkTimer.Interval = TimeSpan.FromMilliseconds(140);
@@ -695,14 +713,17 @@ public sealed partial class MainWindow : Window
         {
             Spacing = 0,
             VerticalAlignment = VerticalAlignment.Center,
-            ScaleTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(420) }
+            ScaleTransition = uiSettings.AnimationsEnabled ? new Vector3Transition { Duration = TimeSpan.FromMilliseconds(420) } : null
         };
-        captionStream.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
-        countdownStream.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(420) };
-        stats.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
+        if (uiSettings.AnimationsEnabled)
+        {
+            captionStream.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
+            countdownStream.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(420) };
+            stats.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
+            text.TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(420) };
+        }
         text.SizeChanged += (_, __) => text.CenterPoint = new System.Numerics.Vector3((float)(text.ActualWidth * 0.5), (float)(text.ActualHeight * 0.5), 0f);
         textLayer = text;
-        text.TranslationTransition = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(420) };
         text.SizeChanged += (_, __) => UpdateMinimalIdlePresentation();
         card.SizeChanged += (_, __) => UpdateMinimalIdlePresentation();
         countdownBreathHost = new Border { Child = countdownStream };

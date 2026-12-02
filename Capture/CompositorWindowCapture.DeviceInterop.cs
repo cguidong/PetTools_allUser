@@ -11,32 +11,60 @@ namespace OffWorkWidget.WinUI;
 
 internal static partial class CompositorWindowCapture
 {
-    static void LimitCaptureRate(GraphicsCaptureSession capture, int milliseconds = FrameIntervalMilliseconds)
+    static readonly bool SupportsMinUpdateInterval =
+        Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+            "Windows.Graphics.Capture.GraphicsCaptureSession", "MinUpdateInterval");
+    static readonly Guid IidGraphicsCaptureSession5 = new("67c0ea62-1f85-5061-925a-239be0ac09cb");
+    static readonly Guid IidGraphicsCaptureSession3 = new("f2cdd966-22ae-5ea1-9596-3a289344c3be");
+
+    static unsafe void LimitCaptureRate(GraphicsCaptureSession capture, int milliseconds = FrameIntervalMilliseconds)
     {
-        if (!Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
-            "Windows.Graphics.Capture.GraphicsCaptureSession", "MinUpdateInterval")) return;
+        if (!SupportsMinUpdateInterval || capture == null) return;
+        IntPtr session5 = IntPtr.Zero;
         try
         {
-            var timing = capture.As<IGraphicsCaptureSession5>();
-            try { timing.MinUpdateInterval = TimeSpan.FromMilliseconds(milliseconds).Ticks; }
-            finally { if (Marshal.IsComObject(timing)) Marshal.ReleaseComObject(timing); }
+            IntPtr thisPtr = ((IWinRTObject)capture).NativeObject.ThisPtr;
+            if (thisPtr == IntPtr.Zero) return;
+            Guid iid = IidGraphicsCaptureSession5;
+            if (Marshal.QueryInterface(thisPtr, ref iid, out session5) < 0 || session5 == IntPtr.Zero) return;
+            long ticks = milliseconds <= 0 ? 0L : TimeSpan.FromMilliseconds(milliseconds).Ticks;
+            // IGraphicsCaptureSession5: IUnknown(0..2), IInspectable(3..5), get_MinUpdateInterval(6), put_MinUpdateInterval(7)
+            IntPtr putSlot = ((IntPtr*)*(IntPtr*)session5)[7];
+            _ = ((delegate* unmanaged[Stdcall]<IntPtr, long, int>)putSlot)(session5, ticks);
         }
-        catch (Exception error) when (error is COMException || error is UnauthorizedAccessException || error is InvalidCastException || error is NotImplementedException)
+        catch (Exception error) when (error is COMException || error is UnauthorizedAccessException || error is InvalidCastException || error is NotImplementedException || error is ObjectDisposedException)
         { /* Older capture implementations retain the CPU readback limit. */ }
+        finally
+        {
+            if (session5 != IntPtr.Zero) Marshal.Release(session5);
+        }
     }
 
-    static bool IsDeviceLost(Exception error)
+    static unsafe void TryDisableCaptureBorder(GraphicsCaptureSession capture)
     {
-        for (Exception? current = error; current != null; current = current.InnerException)
+        if (!Windows.Foundation.Metadata.ApiInformation.IsPropertyPresent(
+            "Windows.Graphics.Capture.GraphicsCaptureSession", "IsBorderRequired")) return;
+        IntPtr session3 = IntPtr.Zero;
+        try
         {
-            uint hr = unchecked((uint)current.HResult);
-            if (hr is 0x887A0005u /* DXGI_ERROR_DEVICE_REMOVED */
-                or 0x887A0006u /* DXGI_ERROR_DEVICE_HUNG */
-                or 0x887A0007u /* DXGI_ERROR_DEVICE_RESET */)
-                return true;
+            IntPtr thisPtr = ((IWinRTObject)capture).NativeObject.ThisPtr;
+            if (thisPtr == IntPtr.Zero) return;
+            Guid iid = IidGraphicsCaptureSession3;
+            if (Marshal.QueryInterface(thisPtr, ref iid, out session3) < 0 || session3 == IntPtr.Zero) return;
+            // IGraphicsCaptureSession3: put_IsBorderRequired(7)
+            IntPtr putSlot = ((IntPtr*)*(IntPtr*)session3)[7];
+            _ = ((delegate* unmanaged[Stdcall]<IntPtr, byte, int>)putSlot)(session3, 0);
         }
-        return false;
+        catch (Exception ex) when (ex is UnauthorizedAccessException || ex is COMException || ex is ObjectDisposedException) { }
+        finally
+        {
+            if (session3 != IntPtr.Zero) Marshal.Release(session3);
+        }
     }
+
+    static int activeSharedDeviceUsers;
+
+    static bool IsDeviceLost(Exception error) => D3D11Interop.IsDeviceLost(error);
 
     internal static void ResetSharedDevice()
     {
@@ -55,7 +83,19 @@ internal static partial class CompositorWindowCapture
             if (GlassProfile.Enabled) GlassProfile.Event("shared-d3d-reset");
             _ = Task.Run(async () =>
             {
-                try { await Task.Delay(250).ConfigureAwait(false); stale.Dispose(); }
+                try
+                {
+                    // Wait for in-flight WGC readers/initializers to drain (min 150ms settle, max 3000ms ceiling)
+                    // rather than blindly disposing at 250ms while a GPU TDR readback is still unwinding.
+                    await Task.Delay(150).ConfigureAwait(false);
+                    int waitedMs = 150;
+                    while (Volatile.Read(ref activeSharedDeviceUsers) > 0 && waitedMs < 3000)
+                    {
+                        await Task.Delay(50).ConfigureAwait(false);
+                        waitedMs += 50;
+                    }
+                    stale.Dispose();
+                }
                 catch { }
             });
         }
@@ -76,14 +116,9 @@ internal static partial class CompositorWindowCapture
             generation = Volatile.Read(ref sharedDeviceGeneration);
             try
             {
-                var access = dev.As<IDirect3DDxgiInterfaceAccess>();
-                try
-                {
-                    var iid = new Guid("db6f6ddb-ac77-4e88-8253-819df9bbf140"); // IID_ID3D11Device
-                    if (access.GetInterface(ref iid, out IntPtr nativeDev) >= 0 && nativeDev != IntPtr.Zero)
-                        return nativeDev;
-                }
-                finally { if (Marshal.IsComObject(access)) Marshal.ReleaseComObject(access); }
+                var iid = new Guid("db6f6ddb-ac77-4e88-8253-819df9bbf140"); // IID_ID3D11Device
+                if (D3D11Interop.TryGetDxgiInterface(dev, iid, out IntPtr nativeDev) >= 0 && nativeDev != IntPtr.Zero)
+                    return nativeDev;
             }
             catch { }
             return IntPtr.Zero;
@@ -104,23 +139,11 @@ internal static partial class CompositorWindowCapture
 
     static unsafe IDirect3DDevice CreateDevice()
     {
-        IntPtr native = IntPtr.Zero, context = IntPtr.Zero, dxgi = IntPtr.Zero, wrapped = IntPtr.Zero, multithread = IntPtr.Zero;
+        IntPtr native = IntPtr.Zero, context = IntPtr.Zero, dxgi = IntPtr.Zero, wrapped = IntPtr.Zero;
         try
         {
-            int hr = D3D11CreateDevice(IntPtr.Zero, 1 /* HARDWARE */, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out native, out _, out context);
-            if (hr < 0)
-            {
-                if (context != IntPtr.Zero) { Marshal.Release(context); context = IntPtr.Zero; }
-                if (native != IntPtr.Zero) { Marshal.Release(native); native = IntPtr.Zero; }
-                hr = D3D11CreateDevice(IntPtr.Zero, 5 /* WARP */, IntPtr.Zero, 0x20, IntPtr.Zero, 0, 7, out native, out _, out context);
-            }
-            Marshal.ThrowExceptionForHR(hr);
-            var mtIid = new Guid("9b7e4e00-342c-4106-a19f-4f2704f689f0");
-            if (Marshal.QueryInterface(context, ref mtIid, out multithread) >= 0 && multithread != IntPtr.Zero)
-            {
-                IntPtr slot = ((IntPtr*)*(IntPtr*)multithread)[5];
-                ((delegate* unmanaged[Stdcall]<IntPtr, int, int>)slot)(multithread, 1);
-            }
+            Marshal.ThrowExceptionForHR(D3D11Interop.CreateHardwareOrWarpDevice(out native, out context));
+            D3D11Interop.EnableMultithreadProtection(context);
             var iid = new Guid("54ec77fa-1377-44e6-8c32-88fd5f44c84c");
             Marshal.ThrowExceptionForHR(Marshal.QueryInterface(native, ref iid, out dxgi));
             Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi, out wrapped));
@@ -128,11 +151,10 @@ internal static partial class CompositorWindowCapture
         }
         finally
         {
-            if (multithread != IntPtr.Zero) Marshal.Release(multithread);
-            if (wrapped != IntPtr.Zero) Marshal.Release(wrapped);
-            if (dxgi != IntPtr.Zero) Marshal.Release(dxgi);
-            if (context != IntPtr.Zero) Marshal.Release(context);
-            if (native != IntPtr.Zero) Marshal.Release(native);
+            D3D11Interop.SafeRelease(ref wrapped);
+            D3D11Interop.SafeRelease(ref dxgi);
+            D3D11Interop.SafeRelease(ref context);
+            D3D11Interop.SafeRelease(ref native);
         }
     }
 
@@ -218,11 +240,7 @@ internal static partial class CompositorWindowCapture
         bool IsBorderRequired { [return: MarshalAs(UnmanagedType.U1)] get; [param: MarshalAs(UnmanagedType.U1)] set; }
     }
 
-    [ComImport, Guid("a9b3d012-3df2-4ee3-b8d1-8695f457d3c1"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IDirect3DDxgiInterfaceAccess
-    {
-        [PreserveSig] int GetInterface(ref Guid iid, out IntPtr result);
-    }
+    // IDirect3DDxgiInterfaceAccess centralized in D3D11Interop.
 
     [ComImport, Guid("3628E81B-3CAC-4C60-B7F4-23CE0E0C3356"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IGraphicsCaptureItemInterop
@@ -243,7 +261,6 @@ internal static partial class CompositorWindowCapture
         return text.ToString();
     }
 
-    [DllImport("d3d11.dll")] static extern int D3D11CreateDevice(IntPtr adapter, uint driver, IntPtr software, uint flags, IntPtr levels, uint levelCount, uint sdk, out IntPtr device, out uint chosen, out IntPtr context);
     [DllImport("d3d11.dll")] static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgi, out IntPtr device);
     [DllImport("combase.dll")] static extern int WindowsCreateString([MarshalAs(UnmanagedType.LPWStr)] string text, uint length, out IntPtr value);
     [DllImport("combase.dll")] static extern int WindowsDeleteString(IntPtr value);

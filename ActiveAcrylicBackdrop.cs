@@ -1,71 +1,37 @@
 ﻿using System;
-using Microsoft.UI.Composition;
 using Microsoft.UI.Composition.SystemBackdrops;
-using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
-using Windows.UI;
+
 namespace OffWorkWidget.WinUI;
-internal sealed class ActiveAcrylicBackdrop : SystemBackdrop
+
+/// <summary>
+/// Hardware capability gate and factory for native <see cref="DesktopAcrylicBackdrop"/>
+/// attached to <see cref="Microsoft.UI.Xaml.Controls.SystemBackdropElement"/>.
+///
+/// IMPORTANT (Windows App SDK 2.2.1): Never attach a custom managed subclass of
+/// <see cref="SystemBackdrop"/> to <see cref="Microsoft.UI.Xaml.Controls.SystemBackdropElement"/>
+/// on secondary windows. When the window closes and the managed CCW is collected on the GC
+/// finalizer thread, native <c>Microsoft.UI.Input.dll</c> triggers a fatal <c>0xC0000409</c>
+/// (<c>FAST_FAIL_FATAL_APP_EXIT</c>) crash. The built-in WinRT <see cref="DesktopAcrylicBackdrop"/>
+/// avoids this CCW teardown bug completely.
+/// </summary>
+internal static class ActiveAcrylicBackdrop
 {
-    DesktopAcrylicController? controller;
-    SystemBackdropConfiguration? configuration;
-    bool isDark;
-    internal void UpdateTheme(bool dark)
+    internal static bool CanUseHardwareAcrylic()
     {
-        isDark = dark;
-        if (configuration != null)
-            configuration.Theme = dark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light;
-        ApplyFallbackPalette();
-    }
-    void ApplyFallbackPalette()
-    {
-        if (controller == null) return;
         try
         {
-            controller.FallbackColor = isDark
-                ? Color.FromArgb(245, 32, 34, 39)
-                : Color.FromArgb(245, 245, 247, 250);
+            if (!DesktopAcrylicController.IsSupported()) return false;
+            if (!HardwareCapabilityProbe.Current.HasHardwareGpu) return false;
+            return new Windows.UI.ViewManagement.UISettings().AdvancedEffectsEnabled;
         }
-        catch { }
+        catch { return false; }
     }
-    protected override void OnTargetConnected(ICompositionSupportsSystemBackdrop target, XamlRoot root)
+
+    internal static DesktopAcrylicBackdrop? CreateSafeAcrylic()
     {
-        base.OnTargetConnected(target, root);
-        if (!DesktopAcrylicController.IsSupported()) return;
-        try
-        {
-            configuration = new SystemBackdropConfiguration { IsInputActive = true, Theme = isDark ? SystemBackdropTheme.Dark : SystemBackdropTheme.Light };
-            SyncSystemAccessibility(target, root);
-            controller = new DesktopAcrylicController();
-            ApplyFallbackPalette();
-            controller.AddSystemBackdropTarget(target);
-            controller.SetSystemBackdropConfiguration(configuration);
-        }
-        catch
-        {
-            try { controller?.Dispose(); } catch { }
-            controller = null;
-            configuration = null;
-        }
-    }
-    protected override void OnDefaultSystemBackdropConfigurationChanged(ICompositionSupportsSystemBackdrop target, XamlRoot root)
-    {
-        base.OnDefaultSystemBackdropConfigurationChanged(target, root);
-        try { SyncSystemAccessibility(target, root); } catch { }
-    }
-    void SyncSystemAccessibility(ICompositionSupportsSystemBackdrop target, XamlRoot root)
-    {
-        if (configuration == null) return;
-        var system = GetDefaultSystemBackdropConfiguration(target, root);
-        configuration.HighContrastBackgroundColor = system.HighContrastBackgroundColor;
-        configuration.IsHighContrast = system.IsHighContrast;
-    }
-    protected override void OnTargetDisconnected(ICompositionSupportsSystemBackdrop target)
-    {
-        base.OnTargetDisconnected(target);
-        try { controller?.RemoveSystemBackdropTarget(target); } catch { }
-        try { controller?.Dispose(); } catch { }
-        controller = null;
-        configuration = null;
+        if (!CanUseHardwareAcrylic()) return null;
+        try { return new DesktopAcrylicBackdrop(); }
+        catch { return null; }
     }
 }

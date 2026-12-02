@@ -15,8 +15,8 @@ public sealed partial class MainWindow
     const int FishShopEffect = 16;
     const double FishFrameInterval = 1d / 60;
     readonly List<SwimmingFish> shopFish = new();
-    readonly List<(Ellipse Shape, Point Origin, double Age, double Reach)> fishRipples = new();
-    readonly Stack<Ellipse> fishRipplePool = new();
+    readonly List<(Ellipse Shape, CompositeTransform Transform, Point Origin, double Age, double Reach)> fishRipples = new();
+    readonly Stack<(Ellipse Shape, CompositeTransform Transform)> fishRipplePool = new();
     SolidColorBrush? fishRippleLightBrush, fishRippleDarkBrush;
     EffectParameters fishParameters;
     double lastFishFrame, nextFishFrame, fishRippleDelay, fishStartle, fishHuntDelay;
@@ -113,6 +113,7 @@ public sealed partial class MainWindow
         CompositionTarget.Rendering -= ProtectEffectFrame(AnimateFishEffect);
         shopFish.Clear();
         fishRipples.Clear();
+        fishRipplePool.Clear();
         fishPrey = null;
     }
 
@@ -129,14 +130,15 @@ public sealed partial class MainWindow
             lastFishFrame = elapsed.Elapsed.TotalSeconds;
             return;
         }
+        if (shopFish.Count == 0) return;
         double now = elapsed.Elapsed.TotalSeconds;
-        if (now + 0.0015 < nextFishFrame) return;
-        double dt = Math.Min(now - lastFishFrame, .05);
+        bool activeDrag = isDragging && dragMoved;
+        double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
+        if (now + GetAdaptiveEffectPacingTolerance(frameInterval) < nextFishFrame) return;
+        double dt = EffectFrameRatePolicy.ComputeSafeDeltaTime(now - lastFishFrame, desktopSource?.ExactDisplayRefreshHz ?? 60.0, .05);
         lastFishFrame = now;
         // Carry the deadline forward so slightly early frames do not repeatedly halve the update rate,
         // and adapt 60-120fps to hardware tier + monitor Hz (dropping to 30fps during active drags/battery saver).
-        bool activeDrag = isDragging && dragMoved;
-        double frameInterval = GetAdaptiveEffectFrameInterval(isHeavySoftware3D: false, activeDrag, out int targetFps);
         nextFishFrame = Math.Max(nextFishFrame + frameInterval, now + frameInterval / 2);
         long frameWorkStart = StartAdaptiveEffectFrameSample();
         double speed = fishParameters.Speed, size = fishParameters.Size;
@@ -144,7 +146,7 @@ public sealed partial class MainWindow
         if (width < 32 || height < 32) return;
         var hero = shopFish[^1];
         Point pointer = default;
-        bool hasPointer = !isDragging && TryGetHoverPoint(out pointer);
+        bool hasPointer = !isDragging && !settingsWindowDragging && TryGetHoverPoint(out pointer);
         double cursorX = hasPointer ? pointer.X / PhysicalScale : -1000;
         double cursorY = hasPointer ? pointer.Y / PhysicalScale : -1000;
         if (cursorX >= 0 && cursorX <= width && cursorY >= 0 && cursorY <= height &&
@@ -239,18 +241,27 @@ public sealed partial class MainWindow
             ripple.Age += dt * speed;
             if (ripple.Age >= .85)
             {
-                ambientEffects.Children.Remove(ripple.Shape);
-                if (fishRipplePool.Count < 16) fishRipplePool.Push(ripple.Shape);
+                if (fishRipplePool.Count < 16)
+                {
+                    ripple.Shape.Visibility = Visibility.Collapsed;
+                    ripple.Shape.Opacity = 0;
+                    fishRipplePool.Push((ripple.Shape, ripple.Transform));
+                }
+                else
+                {
+                    ambientEffects.Children.Remove(ripple.Shape);
+                }
                 fishRipples.RemoveAt(i);
                 continue;
             }
             double progress = ripple.Age / .85;
             double diameter = ripple.Reach * (.2 + .8 * progress);
-            ripple.Shape.Width = diameter;
-            ripple.Shape.Height = diameter * .56;
+            double scale = diameter / 50.0;
+            ripple.Transform.ScaleX = scale;
+            ripple.Transform.ScaleY = scale;
+            ripple.Transform.TranslateX = ripple.Origin.X - 25.0;
+            ripple.Transform.TranslateY = ripple.Origin.Y - 14.0;
             ripple.Shape.Opacity = .60 * (1 - progress) * fishParameters.Opacity / 100;
-            Canvas.SetLeft(ripple.Shape, ripple.Origin.X - diameter / 2);
-            Canvas.SetTop(ripple.Shape, ripple.Origin.Y - ripple.Shape.Height / 2);
             fishRipples[i] = ripple;
         }
         RecordAdaptiveEffectFrameCost(frameWorkStart, isHeavySoftware3D: false, targetFps, activeDrag);
@@ -269,13 +280,34 @@ public sealed partial class MainWindow
         var brush = day
             ? (fishRippleLightBrush ??= new SolidColorBrush(Windows.UI.Color.FromArgb(255, 2, 132, 199)))
             : (fishRippleDarkBrush ??= new SolidColorBrush(Windows.UI.Color.FromArgb(255, 169, 225, 250)));
-        var ring = fishRipplePool.Count > 0
-            ? fishRipplePool.Pop()
-            : new Ellipse { StrokeThickness = .8, IsHitTestVisible = false };
-        ring.Stroke = brush;
-        ring.Opacity = 0;
-        ambientEffects.Children.Insert(0, ring);
-        fishRipples.Add((ring, new Point(x, y), 0, reach));
+        Ellipse ring;
+        CompositeTransform tx;
+        if (fishRipplePool.Count > 0)
+        {
+            (ring, tx) = fishRipplePool.Pop();
+            ring.Stroke = brush;
+            ring.Opacity = 0;
+            ring.Visibility = Visibility.Visible;
+        }
+        else
+        {
+            tx = new CompositeTransform();
+            ring = new Ellipse
+            {
+                Width = 50, Height = 28,
+                StrokeThickness = .8,
+                RenderTransformOrigin = new Point(.5, .5),
+                RenderTransform = tx,
+                IsHitTestVisible = false
+            };
+            ring.Stroke = brush;
+            ring.Opacity = 0;
+            ambientEffects.Children.Insert(0, ring);
+        }
+        tx.TranslateX = x - 25.0;
+        tx.TranslateY = y - 14.0;
+        tx.ScaleX = tx.ScaleY = (reach * 0.2) / 50.0;
+        fishRipples.Add((ring, tx, new Point(x, y), 0, reach));
     }
 
     static double DistanceSquared(double x, double y, double otherX, double otherY) =>

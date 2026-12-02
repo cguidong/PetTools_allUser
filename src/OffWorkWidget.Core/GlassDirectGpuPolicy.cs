@@ -35,6 +35,53 @@ public static class GlassDirectGpuPolicy
                innerBottom > innerTop;
     }
 
+    /// <summary>
+    /// Checks whether the target rect stays strictly inside a window's opaque interior while
+    /// avoiding only its four Win11 rounded-corner squares (rather than banning the entire 12px
+    /// border strip, which previously disqualified edge-snapped widgets over maximized apps).
+    /// Maximized windows have square corners (cornerInset = 0) and always qualify right up to the edge.
+    /// </summary>
+    public static bool IsInsideOpaqueCornerSafeBounds(
+        int winLeft, int winTop, int winRight, int winBottom,
+        int targetLeft, int targetTop, int targetRight, int targetBottom,
+        bool isMaximized,
+        int cornerInset = 12)
+    {
+        if (!RectContains(winLeft, winTop, winRight, winBottom, targetLeft, targetTop, targetRight, targetBottom))
+            return false;
+        if (isMaximized || cornerInset <= 0)
+            return true;
+
+        int inset = Math.Min(cornerInset, Math.Min((winRight - winLeft) / 2, (winBottom - winTop) / 2));
+        bool nearLeft = targetLeft < winLeft + inset;
+        bool nearRight = targetRight > winRight - inset;
+        bool nearTop = targetTop < winTop + inset;
+        bool nearBottom = targetBottom > winBottom - inset;
+
+        // Reject ONLY if target intersects one of the four corner squares.
+        return !((nearLeft && nearTop) || (nearRight && nearTop) || (nearLeft && nearBottom) || (nearRight && nearBottom));
+    }
+
+    /// <summary>
+    /// Determines whether a solid non-layered WGC window whose GPU backbuffer writes valid RGB with A=0
+    /// (Win32/GDI/Electron/Chromium/Qt/Skia) may use the zero-readback DirectGPU VRAM fast path.
+    /// Safe ONLY when the presenter's CompositionDrawingSurface uses DirectXAlphaMode.Ignore (so DComp
+    /// forces alpha=1.0 in VRAM); Premultiplied fallback MUST stay on the CPU alpha-forcing path.
+    /// </summary>
+    public static bool CanVerifyOpaqueForDirectGpu(
+        bool requiresAlpha,
+        bool cornerOnlyTransparent,
+        bool forceOpaqueWgc,
+        bool presenterIgnoresAlpha,
+        bool blackOverlay,
+        bool isFloatingToolOverlay,
+        bool isKnownOverlay)
+    {
+        if (blackOverlay || isFloatingToolOverlay || isKnownOverlay) return false;
+        if (forceOpaqueWgc && !presenterIgnoresAlpha) return false;
+        return !requiresAlpha || cornerOnlyTransparent;
+    }
+
     public static bool TryComputeSourceCrop(
         int frameOriginX, int frameOriginY, int surfaceWidth, int surfaceHeight,
         int targetLeft, int targetTop, int targetWidth, int targetHeight,
@@ -75,5 +122,18 @@ public static class GlassDirectGpuPolicy
                previousSrcX == candidateSrcX &&
                previousSrcY == candidateSrcY &&
                previousLayoutStamp == candidateLayoutStamp;
+    }
+
+    // DirectGPU must verify its first frame once for empty-surface safety, then throttle
+    // CPU luminance readbacks to MetricsRefreshMilliseconds (or layout transitions) so
+    // stationary 60-144Hz video/scroll never degrades into per-frame D3D11_MAP_READ stalls.
+    public static bool ShouldReadbackDirectGpuMetrics(
+        bool sampleMetricsRequested,
+        bool isFirstDirectGpuFrame,
+        bool metricsIntervalElapsed,
+        bool layoutChanged)
+    {
+        if (isFirstDirectGpuFrame) return true;
+        return sampleMetricsRequested && (metricsIntervalElapsed || layoutChanged);
     }
 }

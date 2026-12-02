@@ -339,6 +339,7 @@ namespace OffWorkWidget.WinUI
 
         void AnimateDayTimeReveal(object? sender, object args)
         {
+            if (windowClosed) { FinishDayTimeReveal(); return; }
             double position = animationSettings.AnimationsEnabled ? Math.Clamp(dayTimeRevealClock.Elapsed.TotalMilliseconds / 260, 0, 1) : 1;
             double inv = 1 - position;
             double eased = 1 - inv * inv * inv;
@@ -354,13 +355,17 @@ namespace OffWorkWidget.WinUI
             dayTimeReveal.Margin = new Thickness(0, 10 * opacity, 0, 0);
             dayTimeRevealClip.Rect = new Windows.Foundation.Rect(0, 0, Math.Max(1, form.ActualWidth - 32), Math.Max(0, dayTimeRevealHeight));
             dayTimeReveal.Clip = dayTimeRevealClip;
-            dayTimeChevron.RenderTransform = new RotateTransform { Angle = dayTimeArrowStart + (dayTimeArrowTarget - dayTimeArrowStart) * eased };
+            if (dayTimeChevron.RenderTransform is RotateTransform rt)
+                rt.Angle = dayTimeArrowStart + (dayTimeArrowTarget - dayTimeArrowStart) * eased;
+            else
+                dayTimeChevron.RenderTransform = new RotateTransform { Angle = dayTimeArrowStart + (dayTimeArrowTarget - dayTimeArrowStart) * eased };
             if (position >= 1) FinishDayTimeReveal();
         }
 
         void FinishDayTimeReveal()
         {
             CompositionTarget.Rendering -= AnimateDayTimeReveal; animatingDayTimeReveal = false; dayTimeRevealClock.Stop();
+            if (windowClosed) return;
             dayTimeReveal.Visibility = dayTimeRevealTargetOpacity > 0 ? Visibility.Visible : Visibility.Collapsed;
             dayTimeReveal.Opacity = dayTimeRevealTargetOpacity; dayTimeReveal.Height = double.NaN;
             dayTimeReveal.Margin = new Thickness(0, 10 * dayTimeRevealTargetOpacity, 0, 0); dayTimeReveal.Clip = null; dayTimeSection.Height = double.NaN;
@@ -369,7 +374,8 @@ namespace OffWorkWidget.WinUI
             dayTimeTimesReveal.Opacity = dayTimeTimesTo > 0 ? 1 : 0;
             dayTimeEditor.Opacity = dayTimeEditorTargetOpacity;
             dayTimeEditor.Visibility = dayTimeEditorTargetOpacity > 0 ? Visibility.Visible : Visibility.Collapsed;
-            dayTimeChevron.RenderTransform = new RotateTransform { Angle = dayTimeArrowTarget };
+            if (dayTimeChevron.RenderTransform is RotateTransform rt) rt.Angle = dayTimeArrowTarget;
+            else dayTimeChevron.RenderTransform = new RotateTransform { Angle = dayTimeArrowTarget };
         }
 
         void LoadSchedule(string mode)
@@ -592,8 +598,15 @@ namespace OffWorkWidget.WinUI
             adjustmentSummary.Text = ordered.Count == 0 ? "按需设置" : $"{ordered.Count} 天已调整";
             for (int i = 0; i < ordered.Count;)
             {
-                int j = i; DateTime first = DateTime.ParseExact(ordered[i].Date, "yyyy-MM-dd", CultureInfo.InvariantCulture), last = first;
-                while (j + 1 < ordered.Count && ordered[j + 1].IsWorkday == ordered[i].IsWorkday && DateTime.ParseExact(ordered[j + 1].Date, "yyyy-MM-dd", CultureInfo.InvariantCulture) == last.AddDays(1)) { j++; last = last.AddDays(1); }
+                if (!DateTime.TryParseExact(ordered[i].Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime first))
+                {
+                    i++;
+                    continue;
+                }
+                int j = i; DateTime last = first;
+                while (j + 1 < ordered.Count && ordered[j + 1].IsWorkday == ordered[i].IsWorkday &&
+                       DateTime.TryParseExact(ordered[j + 1].Date, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out DateTime nextDay) &&
+                       nextDay == last.AddDays(1)) { j++; last = last.AddDays(1); }
                 string low = ordered[i].Date, high = ordered[j].Date;
                 var row = new Grid { Margin = new Thickness(0, 2, 0, 2) };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
