@@ -512,7 +512,6 @@ public sealed partial class MainWindow : Window
         desktopSource.GpuDeviceRecovered = () => ScheduleDwmTransparencyRecovery(recreateGlassBrush: true);
         desktopSource.BeforeRender = () => { UpdateDragFrame(); UpdateScalePreviewBounds(rendering: true); UpdateStatsTransition(); UpdateTextTransition(); UpdateGlassTransition(); };
         surface.Loaded += (_, __) => UpdateRenderViewport();
-        surface.Loaded += (_, __) => WarmWidgetMenu();
         hostSurface.Loaded += (_, __) => BeginStartupReveal();
         surface.LayoutUpdated += (_, __) => analysisRegionsDirty = true;
         caption.SizeChanged += (_, __) => analysisRegionsDirty = true;
@@ -571,6 +570,7 @@ public sealed partial class MainWindow : Window
         sessionMonitor = new WinUIEx.Messaging.WindowMessageMonitor(this);
         sessionMonitor.WindowMessageReceived += OnSessionChanged;
         sessionMonitor.WindowMessageReceived += OnLayoutHitTest;
+        sessionMonitor.WindowMessageReceived += OnStartupMouseMessage;
         sessionMonitor.WindowMessageReceived += OnEraseBackground;
         sessionMonitor.WindowMessageReceived += OnActivityMessage;
         sessionMonitor.WindowMessageReceived += OnStealthHotkeyMessage;
@@ -725,12 +725,6 @@ public sealed partial class MainWindow : Window
         return widgetMenu;
     }
 
-    void WarmWidgetMenu()
-    {
-        if (disposed || exiting) return;
-        try { EnsureWidgetMenu(); }
-        catch (Exception ex) { Debug.WriteLine("右键菜单预热失败：" + ex.Message); }
-    }
     void BuildCard()
     {
         var body = new Grid { Margin = new Thickness(24, 18, 12, 18), ColumnSpacing = 20 };

@@ -148,7 +148,7 @@ namespace OffWorkWidget
             get
             {
                 string? raw = ReadMeta("koi3d_last_feed_utc");
-                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long unix) && unix > 0)
+                if (long.TryParse(raw, NumberStyles.Integer, CultureInfo.InvariantCulture, out long unix) && unix > 0 && unix <= DateTimeOffset.MaxValue.ToUnixTimeSeconds())
                     return DateTimeOffset.FromUnixTimeSeconds(unix);
                 // First run / upgrade without timestamp: initialize to now so users aren't ambushed immediately
                 var now = DateTimeOffset.UtcNow;

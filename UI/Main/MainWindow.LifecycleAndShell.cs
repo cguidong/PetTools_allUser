@@ -25,6 +25,8 @@ namespace OffWorkWidget.WinUI;
 
 public sealed partial class MainWindow
 {
+    long startupAmbientEffectEarliest = long.MaxValue;
+
     void BeginStartupReveal()
     {
         if (startupRevealStarted || disposed) return;
@@ -78,6 +80,9 @@ public sealed partial class MainWindow
             {
                 if (startupRevealCompleted || disposed) return;
                 startupRevealCompleted = true;
+                // Allow the just-revealed widget to accept input before constructing animation resources.
+                startupAmbientEffectEarliest = elapsed.ElapsedMilliseconds + 500;
+                nextAmbientEffectAt = Math.Min(nextAmbientEffectAt, startupAmbientEffectEarliest);
                 startupRevealFallbackTimer?.Stop();
                 startupRevealFallbackTimer = null;
                 if (startupRevealStory != null)
@@ -864,6 +869,7 @@ public sealed partial class MainWindow
         StopPetTransition();
         HideHoverEffect();
         hoverDragTimer?.Stop();
+        StopWatchingStartupPress();
         StopPausedDragRendering();
         dragReleaseTimer?.Stop();
         CloseCoinLayer();

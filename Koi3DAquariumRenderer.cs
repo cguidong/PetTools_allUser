@@ -206,18 +206,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         // so switching into 3D Koi never stalls the UI thread.
 
         floorMesh = BuildFloorMesh();
-        BuildRockeryAndHardware();
-        BuildWaterPlants();
         bigKoi = BuildBigKoi();
         bigKois.Add(bigKoi);
 
         miniBodyMesh = BuildKoiBodyMesh(0.44f, 0.135f, 0.112f, 12, 8);
         miniTailMesh = BuildVeilTailMesh(0.26f, 0.23f, 4, 4);
         miniDorsalMesh = BuildDorsalMesh(0.21f, 0.095f);
-        InitSmallFish();
-        SeedInitialBubbles();
-        UpdateCameraMatrix(0f, 0f, false, 0.016f);
-
         // Single persistent low-priority background thread: zero GC, never preempts UI or DWM.
         workerThread = new Thread(WorkerLoop)
         {
@@ -330,7 +324,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         {
             bigKois.RemoveRange(targetCount, bigKois.Count - targetCount);
             int validMask = targetCount >= 30 ? int.MaxValue : ((1 << targetCount) - 1);
-            extraAwayFishMask &= validMask;
+            Interlocked.And(ref extraAwayFishMask, validMask);
             for (int i = targetCount; i < fishLaunches.Length; i++)
                 fishLaunches[i].Ready = false;
             if (activeBreachFishIndex >= targetCount)
@@ -484,6 +478,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
     {
         try
         {
+            if (disposed) return;
+            BuildRockeryAndHardware();
+            BuildWaterPlants();
+            InitSmallFish();
+            SeedInitialBubbles();
+            UpdateCameraMatrix(0f, 0f, false, 0.016f);
             EnsureAquariumTexturesBuilt();
             while (!disposed)
             {

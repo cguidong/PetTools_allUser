@@ -83,11 +83,6 @@ public sealed partial class MainWindow
             Math.Clamp(normY, 0, 65535), 0, IntPtr.Zero);
     }
 
-    // Never initialize WinRT/XAML FontFamily in a static field: background Save() touches
-    // MainWindow.saveLock on a ThreadPool thread and would poison MainWindow..cctor with RPC_E_WRONG_THREAD.
-    FontFamily? matrixFont;
-    FontFamily MatrixFont => matrixFont ??= new FontFamily("Consolas");
-
     void ClearAmbientShopEffects()
     {
         StopKoi3DEffect();
@@ -393,6 +388,12 @@ public sealed partial class MainWindow
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
         if (!celebration && (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused || (startupSafeModeActive && !shopEffectPreview.HasValue))) return;
         int selectedEffect = celebration ? 17 : shopEffectPreview ?? privacy.SelectedEffect;
+        if (!celebration && !shopEffectPreview.HasValue && selectedEffect != 0 &&
+            elapsed.ElapsedMilliseconds < startupAmbientEffectEarliest)
+        {
+            nextAmbientEffectAt = startupAmbientEffectEarliest;
+            return;
+        }
         bool selectionChanged = ambientEffectKind != selectedEffect;
         bool preview = !celebration && ambientPreviewPending && ambientEffectKind == selectedEffect;
         if (!celebration)
@@ -511,44 +512,6 @@ public sealed partial class MainWindow
             for (int i = 0; i < particleCount; i++)
             {
                 double kind = Random.Shared.NextDouble();
-                if (selectedEffect == 15)
-                {
-                    const string glyphs = "01アイウエオカキクケコサシスセソ∑∆Ω79";
-                    double fontSize = (8 + kind * 3) * parameters.Size;
-                    int chars = Random.Shared.Next(4, 8);
-                    var flow = new TranslateTransform();
-                    var stream = new TextBlock { FontFamily = MatrixFont, FontSize = fontSize,
-                        IsTextScaleFactorEnabled = false, LineHeight = fontSize * 1.15, Opacity = 0, IsHitTestVisible = false,
-                        TextAlignment = TextAlignment.Center, RenderTransform = flow };
-                    var green = lightEffectBackground ? Windows.UI.Color.FromArgb(255, 6, 101, 80) : Windows.UI.Color.FromArgb(255, 52, 211, 153);
-                    int appear = Delay(i), finish = appear + Random.Shared.Next(1800, 2701);
-                    for (int k = 0; k < chars; k++)
-                    {
-                        if (k > 0) stream.Inlines.Add(new Microsoft.UI.Xaml.Documents.LineBreak());
-                        bool head = k == chars - 1;
-                        var tint = head ? (lightEffectBackground ? Windows.UI.Color.FromArgb(255, 0, 105, 75) : Windows.UI.Color.FromArgb(255, 236, 253, 245)) :
-                            Windows.UI.Color.FromArgb((byte)(190 * (k + 1) / chars), green.R, green.G, green.B);
-                        var rune = new Microsoft.UI.Xaml.Documents.Run { Text = glyphs[Random.Shared.Next(glyphs.Length)].ToString(), Foreground = new SolidColorBrush(tint) };
-                        stream.Inlines.Add(rune);
-                        if (head)
-                        {
-                            var swap = new ObjectAnimationUsingKeyFrames();
-                            for (int tick = appear + 420; tick < finish; tick += 520)
-                                swap.KeyFrames.Add(new DiscreteObjectKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(tick / parameters.Speed)),
-                                    Value = glyphs[Random.Shared.Next(glyphs.Length)].ToString() });
-                            Storyboard.SetTarget(swap, rune); Storyboard.SetTargetProperty(swap, "Text"); storyboard.Children.Add(swap);
-                        }
-                    }
-                    double x = 4 + Random.Shared.NextDouble() * (cardWidth - fontSize - 6);
-                    double y = Random.Shared.NextDouble() * cardHeight * .5 - chars * stream.LineHeight;
-                    Canvas.SetLeft(stream, x); Canvas.SetTop(stream, y);
-                    ambientEffects.Children.Add(stream); effectVisuals.Add(stream);
-                    Motion(flow, "X", (appear, 0, null), (finish, wind * .45, null));
-                    Motion(flow, "Y", (appear, 0, null), (finish, cardHeight - y, null));
-                    Motion(stream, "Opacity", (appear, 0, null), (appear + 200, peakOpacity, null),
-                        (finish - 240, holdOpacity, null), (finish, 0, null));
-                    continue;
-                }
                 // #8 萤火微光
                 string sprite = (kind < .65 ? "firefly-lime" : "firefly-amber") + daySuffix;
                 double size = (14 + Random.Shared.NextDouble() * 6) * parameters.Size;

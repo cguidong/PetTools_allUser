@@ -106,6 +106,7 @@ internal sealed partial class Koi3DHungryFishWindow
         overlayThread = new Thread(OverlayThreadMain)
         {
             Name = "YouPan.Koi3DHungryOverlay",
+            Priority = ThreadPriority.BelowNormal,
             IsBackground = true
         };
         overlayThread.Start();
@@ -165,17 +166,13 @@ internal sealed partial class Koi3DHungryFishWindow
                 }
                 currentUiDragging = draggingNow;
 
-                if (doSuspend)
-                {
-                    SuspendOnWorker();
-                }
-                else
-                {
-                    if (doReturn)
-                        BeginReturnToTankOnWorker();
-                    if (snap.HasInput)
-                        TickOnWorker(snap.DesiredMode, snap.Variant, snap.TankFishIndex, snap.FishGrowthScale, snap.WidgetRect, snap.LightTheme, snap.Tank);
-                }
+                // A resume may already be queued. Reset the old movement before applying the new input.
+                if (doSuspend) SuspendOnWorker();
+                if (doReturn) BeginReturnToTankOnWorker();
+                double tickStarted = clock.Elapsed.TotalSeconds;
+                bool tickDue = snap.HasInput && (doSuspend || doReturn || !isShown || tickStarted >= nextTickSec);
+                if (tickDue)
+                    TickOnWorker(snap.DesiredMode, snap.Variant, snap.TankFishIndex, snap.FishGrowthScale, snap.WidgetRect, snap.LightTheme, snap.Tank);
 
                 PumpThreadMessages();
                 if (shutdown) break;
@@ -185,11 +182,9 @@ internal sealed partial class Koi3DHungryFishWindow
                 {
                     SetHighResTimer(true);
                     int moveFps = Math.Clamp(snap.TargetMoveFps > 0 ? snap.TargetMoveFps : 60, 30, 120);
-                    double stepSec = 1.0 / moveFps;
-                    double nowSec = clock.Elapsed.TotalSeconds;
-                    if (nextTickSec <= nowSec - stepSec * 2.0) nextTickSec = nowSec + stepSec;
-                    else nextTickSec += stepSec;
-                    double remMs = (nextTickSec - nowSec) * 1000.0;
+                    // A Win32 message can wake the loop early. It must not speed up rendering or advance the deadline.
+                    if (tickDue) nextTickSec = tickStarted + 1.0 / moveFps;
+                    double remMs = (nextTickSec - clock.Elapsed.TotalSeconds) * 1000.0;
                     waitMs = remMs <= 1.0 ? 1u : (uint)Math.Min(33, Math.Floor(remMs));
                 }
                 else if (approachRequested || followLaunchRequested || isReturningToTank)
@@ -202,7 +197,7 @@ internal sealed partial class Koi3DHungryFishWindow
                 {
                     SetHighResTimer(false);
                     nextTickSec = clock.Elapsed.TotalSeconds;
-                    waitMs = 180u;
+                    waitMs = snap.HasInput ? 180u : uint.MaxValue;
                 }
 
                 WaitForWakeOrMessage(waitMs);

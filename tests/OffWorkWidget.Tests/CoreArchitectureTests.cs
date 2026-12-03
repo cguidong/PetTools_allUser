@@ -12,7 +12,7 @@ public sealed class CoreArchitectureTests
     public void EffectCatalog_HasUniqueIdsValidDefaultsAndExpectedSpecialEffects()
     {
         var all = EffectCatalog.All;
-        Assert.True(all.Count >= 24);
+        Assert.Equal(new[] { 0, 1, 2, 3, 5, 7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 20, 21, 22, 23, 24, 25, 26 }, all.Select(e => e.Id));
         Assert.Equal(all.Count, all.Select(e => e.Id).Distinct().Count());
 
         foreach (var e in all)

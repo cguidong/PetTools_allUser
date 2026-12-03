@@ -503,7 +503,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
         this.surface = surface;
         // The opt-in experiment excludes the widget from screen capture. Normal runs remain visible.
         if (ScreenCaptureExperiment.PreferScreenCapture && !ScreenCaptureExperiment.ForceTest && !ScreenCaptureExperiment.Win10BlackBoxDetected)
-            ScreenCaptureExperiment.Win10RemoteVisible = WindowBackdropCapture.HasActiveRemoteControlSession();
+            // Start with per-window capture until the background probe resolves the remote session.
+            ScreenCaptureExperiment.Win10RemoteVisible = true;
         if (ScreenCaptureExperiment.Enabled)
         {
             ScreenCaptureExperiment.AffinityReady = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041) &&
@@ -543,26 +544,23 @@ internal sealed partial class DesktopGlassSource : IDisposable
     internal void UpdateRemoteBackdrop(bool triggerCapture = true)
     {
         if (disposed || !IsActive || Environment.TickCount64 < nextOverlayCheck) return;
-        // Packaged apps stay visible to screenshots. On Win10 standalone, UserAllowScreenCapture also keeps DXGI off.
-        if (StoreEnvironment.IsPackaged && !ScreenCaptureExperiment.ForceTest) return;
+        if (ScreenCaptureExperiment.UserAllowScreenCapture || (StoreEnvironment.IsPackaged && !ScreenCaptureExperiment.ForceTest)) return;
         // On Windows 10: automatically switch to borderless visible mode while Sunlogin/ToDesk/RDP is active,
         // and switch back to ultra-fast GPU DXGI when remote control disconnects.
         // Probe off the UI thread so EnumWindows/process queries never hitch the UI message pump.
         if (ScreenCaptureExperiment.PreferScreenCapture && !ScreenCaptureExperiment.ForceTest && !ScreenCaptureExperiment.Win10BlackBoxDetected)
         {
-            if (ScreenCaptureExperiment.UserAllowScreenCapture) return;
             nextOverlayCheck = Environment.TickCount64 + 600;
             if (Interlocked.Exchange(ref remoteCheckInFlight, 1) != 0) return;
             _ = Task.Run(() =>
             {
                 bool remoteNow = false;
                 try { remoteNow = WindowBackdropCapture.HasActiveRemoteControlSession(); }
-                catch { }
-                finally { Volatile.Write(ref remoteCheckInFlight, 0); }
-                if (disposed) return;
-                dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                catch { remoteNow = true; }
+                if (!dispatcher.TryEnqueue(DispatcherQueuePriority.Low, () =>
                 {
-                    if (disposed || !IsActive) return;
+                    Volatile.Write(ref remoteCheckInFlight, 0);
+                    if (disposed || !IsActive || !ScreenCaptureExperiment.PreferScreenCapture || ScreenCaptureExperiment.Win10BlackBoxDetected) return;
                     if (remoteNow == ScreenCaptureExperiment.Win10RemoteVisible) return;
                     lock (ScreenCaptureExperiment.RemoteGate)
                     {
@@ -584,7 +582,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
                     hasCapturedSceneStamp = false;
                     if (triggerCapture && !inFlight && !paused)
                         Capture();
-                });
+                })) Volatile.Write(ref remoteCheckInFlight, 0);
             });
             return;
         }
@@ -633,7 +631,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
 
     internal void TryPromoteWin11AutoDxgi(IntPtr culpritWindow, string? reason)
     {
-        if (disposed || !IsActive || StoreEnvironment.IsPackaged || ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled) return;
+        if (disposed || !IsActive || StoreEnvironment.IsPackaged || ScreenCaptureExperiment.UserAllowScreenCapture ||
+            ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled) return;
         if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
         if (culpritWindow == IntPtr.Zero || culpritWindow == handle) return;
         long now = Environment.TickCount64;

@@ -66,15 +66,8 @@ internal static unsafe class DxgiDesktopCapture
 
     internal static bool IsActive => Volatile.Read(ref hasValidDesktopFrame);
     internal static void Release() { lock (gate) ReleaseAllLocked(0); }
-    internal static void InvalidateCropCache()
-    {
-        lock (gate)
-        {
-            lastCropX = int.MinValue;
-            lastCropY = int.MinValue;
-            lastDesktopTexCurrent = false;
-        }
-    }
+    private static int invalidateCrop;
+    internal static void InvalidateCropCache() => Volatile.Write(ref invalidateCrop, 1);
     internal static bool IsLiveActive => Environment.TickCount64 < Volatile.Read(ref liveUntilTick);
 
     internal static bool TryCapture(int x, int y, int width, int height, byte[] destination, out bool liveUpdates)
@@ -91,6 +84,11 @@ internal static unsafe class DxgiDesktopCapture
         {
             now = Environment.TickCount64;
             if (now < retryAfterTick) return false;
+            if (Interlocked.Exchange(ref invalidateCrop, 0) != 0)
+            {
+                lastCropBytes = 0;
+                lastDesktopTexCurrent = false;
+            }
 
             try
             {

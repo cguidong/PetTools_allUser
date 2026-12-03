@@ -294,11 +294,14 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
         long requiredBytes = (long)sourceWidth * sourceHeight * 4;
         if (bgraPixels.Length < requiredBytes) return false;
 
-        lock (gpuGate)
+        // A drag transition can also upload on the UI thread. Leave the previous frame intact on contention.
+        if (!Monitor.TryEnter(gpuGate)) return false;
+        try
         {
             return StagePixelsLocked(bgraPixels, sourceWidth, sourceHeight, srcX, srcY,
                 copyWidth, copyHeight, minBackingWidth, minBackingHeight, passId);
         }
+        finally { Monitor.Exit(gpuGate); }
     }
 
     bool StagePixelsLocked(byte[] bgraPixels, int sourceWidth, int sourceHeight,
@@ -358,13 +361,12 @@ internal sealed unsafe partial class CompositionSwapChainPresenter : IGlassPrese
         bool presentedNow = false;
         if (presentStagedFrame)
         {
-            // Bounded 10ms lock wait on UI thread: if a GPU driver TDR stalls the worker inside gpuGate,
-            // skip presenting this single frame and keep gliding with TransformMatrix so the UI never freezes.
+            // Keep transforming the published surface while the worker owns the next frame.
             // Callers check LastCommitPresentedStaged so a skipped present NEVER advances uploadedVersion.
             bool lockTaken = false;
             try
             {
-                Monitor.TryEnter(gpuGate, 10, ref lockTaken);
+                Monitor.TryEnter(gpuGate, 0, ref lockTaken);
                 if (!lockTaken)
                 {
                     if (!hasPresentedFrame) return false;

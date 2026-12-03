@@ -75,6 +75,7 @@ internal sealed partial class DesktopGlassSource
             }
             // Transitioning between stationary/drag or shifted crop on an already-captured atlas:
             // stage directly into the GPU texture before the atomic BeginDraw/EndDraw.
+            bool staged;
             if (visualDrag)
             {
                 int fullMargin = ScreenCaptureExperiment.Enabled ? Win10DxgiMovingMargin : MovingCaptureMargin;
@@ -82,12 +83,13 @@ internal sealed partial class DesktopGlassSource
                 int screenH = Math.Max(atlas.Height, GetSystemMetrics(79));
                 int targetW = Math.Min(screenW, w + fullMargin * 2);
                 int targetH = Math.Min(screenH, h + fullMargin * 2);
-                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, 0, 0, atlas.Width, atlas.Height, targetW, targetH, atlasPassId);
+                staged = presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, 0, 0, atlas.Width, atlas.Height, targetW, targetH, atlasPassId);
             }
             else
             {
-                presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, offsetX, offsetY, w, h, w, h, atlasPassId);
+                staged = presenter.StagePixels(atlas.PixelsBGRA, atlas.Width, atlas.Height, offsetX, offsetY, w, h, w, h, atlasPassId);
             }
+            if (!staged) return false;
         }
 
         bool committed = presenter.Commit(offsetX, offsetY, cachedDpi, w, h,

@@ -34,9 +34,81 @@ public sealed partial class MainWindow
     bool restoreDoubleTapPosition;
     long lastDoubleClickSettingsAt = -1000;
 
+    bool routedMousePressSeen, watchingStartupPress;
+    Win32Point startupPressCursor;
+    Point startupPressPoint;
+
+    void OnStartupMouseMessage(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
+    {
+        if (routedMousePressSeen || disposed || exiting || startupMaskActive ||
+            settings.MouseClickThrough || layoutHostActive || scalePreviewHostActive) return;
+        if (args.Message.MessageId == 0x0202 /* WM_LBUTTONUP */ || args.Message.MessageId == 0x001F /* WM_CANCELMODE */)
+        {
+            StopWatchingStartupPress();
+            return;
+        }
+        if (args.Message.MessageId != 0x0201 /* WM_LBUTTONDOWN */ || watchingStartupPress || isDragging) return;
+        // Promoted pen/touch mouse messages belong exclusively to their XAML pointer.
+        if ((GetMessageExtraInfo().ToInt64() & 0xffffff00L) == 0xff515700L) return;
+        long client = args.Message.LParam.ToInt64();
+        var press = new Win32Point { X = (short)client, Y = (short)(client >> 16) };
+        var origin = new Win32Point();
+        if (!ClientToScreen(args.Message.Hwnd, ref press) || !ClientToScreen(hwnd, ref origin)) return;
+        double dpi = Math.Max(96u, GetDpiForWindow(hwnd)) / 96.0;
+        var point = new Point((press.X - origin.X) / dpi, (press.Y - origin.Y) / dpi);
+        if (!IsPointInside(card, point) || IsPointInside(earningsEye, point) || IsPointInside(coinBankButton, point) ||
+            (statsWishMode && IsPointInside(stats, point)) || (planetRenderer != null && (GetAsyncKeyState(0x12) & 0x8000) != 0)) return;
+        startupPressCursor = press;
+        startupPressPoint = point;
+        watchingStartupPress = true;
+        CompositionTarget.Rendering += OnStartupPressFrame;
+    }
+
+    void StopWatchingStartupPress()
+    {
+        if (!watchingStartupPress) return;
+        watchingStartupPress = false;
+        CompositionTarget.Rendering -= OnStartupPressFrame;
+    }
+
+    void OnStartupPressFrame(object? sender, object args)
+    {
+        if (!watchingStartupPress) return;
+        if (disposed || exiting || settings.MouseClickThrough || layoutHostActive || scalePreviewHostActive ||
+            isDragging || !IsWindowVisible(hwnd) || GetForegroundWindow() != hwnd || !IsPrimaryMouseButtonDown())
+        {
+            StopWatchingStartupPress();
+            return;
+        }
+        if (!GetCursorPos(out var cursor) ||
+            (Math.Abs((long)cursor.X - startupPressCursor.X) < GetSystemMetrics(68) &&
+             Math.Abs((long)cursor.Y - startupPressCursor.Y) < GetSystemMetrics(69))) return;
+
+        // WinUI can receive the native down before routing any XAML press. Only
+        // recover a real drag; clicks and control gestures stay with their owners.
+        StopWatchingStartupPress();
+        HideHoverEffect();
+        StopPetTransition();
+        StopStealthTransition();
+        dragStartedOnPet = IsPointInside(pet, startupPressPoint);
+        if (BeginCardDrag(startupPressCursor, startupPressPoint, null))
+        {
+            GlassProfile.Event("startup-mouse-drag-recovered");
+            UpdateDragFrame();
+        }
+    }
+
     void OnCardPointerPressed(object sender, PointerRoutedEventArgs e)
     {
         var point = e.GetCurrentPoint(surface);
+        Win32Point? nativePressCursor = null;
+        if (e.Pointer.PointerDeviceType == PointerDeviceType.Mouse && point.Properties.IsLeftButtonPressed)
+        {
+            if (watchingStartupPress) nativePressCursor = startupPressCursor;
+            routedMousePressSeen = true;
+            StopWatchingStartupPress();
+            if (isDragging) { e.Handled = true; return; }
+        }
         bool altDown = (GetAsyncKeyState(0x12) & 0x8000) != 0;
         if (planetRenderer != null && (point.Properties.IsMiddleButtonPressed || (point.Properties.IsLeftButtonPressed && altDown)))
         {
@@ -79,11 +151,18 @@ public sealed partial class MainWindow
             return;
         }
 
-        // Use the same physical coordinate source as the move/release paths.
-        if (!GetCursorPos(out Win32Point pressCursor)) return;
+        // On startup, a delayed routed press must use the physical position of the original mouse-down.
+        Win32Point pressCursor;
+        if (nativePressCursor is { } originalPress) pressCursor = originalPress;
+        else if (!GetCursorPos(out pressCursor)) return;
 
+        if (BeginCardDrag(pressCursor, point.Position, e.Pointer)) e.Handled = true;
+    }
+
+    bool BeginCardDrag(Win32Point pressCursor, Point point, Pointer? pointer)
+    {
         long tapAt = elapsed.ElapsedMilliseconds;
-        bool sameTapSequence = tapAt - previousTapAt <= GetDoubleClickTime() &&
+        bool sameTapSequence = pointer != null && tapAt - previousTapAt <= GetDoubleClickTime() &&
             Math.Abs(pressCursor.X - previousTapCursor.X) <= GetSystemMetrics(36) &&
             Math.Abs(pressCursor.Y - previousTapCursor.Y) <= GetSystemMetrics(37);
         if (!sameTapSequence) doubleTapStartWindow = native.Position;
@@ -91,10 +170,10 @@ public sealed partial class MainWindow
         if (sameTapSequence) CancelPendingKoi3DClick();
         previousTapCursor = pressCursor; previousTapAt = tapAt;
 
-        dragUsesMouse = e.Pointer.PointerDeviceType == PointerDeviceType.Mouse;
+        dragUsesMouse = pointer == null || pointer.PointerDeviceType == PointerDeviceType.Mouse;
         dragReleasePending = false;
         isDragging = true;
-        if (!card.CapturePointer(e.Pointer)) { isDragging = false; dragUsesMouse = false; return; }
+        if (pointer != null && !card.CapturePointer(pointer)) { isDragging = false; dragUsesMouse = false; return false; }
         if (elapsed.ElapsedMilliseconds - lastPriorityCheckAt >= 60000)
         {
             lastPriorityCheckAt = elapsed.ElapsedMilliseconds;
@@ -130,21 +209,23 @@ public sealed partial class MainWindow
         }
         dragLastMonitor = IntPtr.Zero;
         dragVelX = dragVelY = 0;
-        dragAnchorX = point.Position.X / PhysicalScale;
-        dragAnchorY = point.Position.Y / PhysicalScale;
+        dragAnchorX = point.X / PhysicalScale;
+        dragAnchorY = point.Y / PhysicalScale;
         lastDragVelSampleAt = elapsed.ElapsedMilliseconds;
         lastDragVelSampleSec = elapsed.Elapsed.TotalSeconds;
         lastDragPosition = initialWindowPos;
         initialCursor = pressCursor;
-        e.Handled = true;
+        return true;
     }
 
     void OnCardPointerMoved(object sender, PointerRoutedEventArgs e)
     {
         if (isDragging)
         {
-            // Trigger first-move immediately on pointer move instead of waiting up to 16ms for the next VSync tick.
-            if (!dragMoved) UpdateDragFrame();
+            // Large pointer deltas can arrive between composition frames. Cap input-driven
+            // moves at 200 Hz, and let Rendering catch the last sample between notifications.
+            if (!dragMoved || elapsed.Elapsed.TotalSeconds - lastDragVelSampleSec >= .005)
+                UpdateDragFrame();
             e.Handled = true;
             return;
         }
@@ -382,6 +463,7 @@ public sealed partial class MainWindow
         eraseRenderHandle = render;
         renderEraseMonitor = new WinUIEx.Messaging.WindowMessageMonitor(render);
         renderEraseMonitor.WindowMessageReceived += OnEraseBackground;
+        renderEraseMonitor.WindowMessageReceived += OnStartupMouseMessage;
         renderEraseMonitor.WindowMessageReceived += OnLayoutHitTest;
         renderEraseMonitor.WindowMessageReceived += OnPetEnterKeyMessage;
     }

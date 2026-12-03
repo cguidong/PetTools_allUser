@@ -66,7 +66,6 @@ namespace OffWorkWidget
             new(12, "流沙星河", "preview-stardust-river.svg", 300, new(28, 1, 1, 90, .2),   6, 35),
             new(13, "炽岩陨环", "preview-magma-ring.svg",    2000, new(26, 1, 1, 90, 0),    6, 35),
             new(14, "鎏金碎箔", "gold-flake.png",            300,  new(22, .8, 1, 86, .3),  6, 35, HasWindSlider: true),
-            new(15, "赛博数雨", "preview-matrix.svg",        300,  new(18, 1, 1, 72, 0),    4, 26, HasWindSlider: true),
             new(16, "游鱼水纹", "fish-koi-0.png",            1000, new(9, .9, 1, 92, 0),    3, 16),
             new(17, "锦簇烟火", "preview-firework.svg",      260,  new(18, 1, 1, 90, 0),    4, 26),
             new(19, "引力旋涡", "preview-vortex.svg",        520,  new(24, 1, 1, 90, 0),    6, 35),

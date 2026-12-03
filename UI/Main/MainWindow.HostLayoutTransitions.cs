@@ -327,6 +327,7 @@ public sealed partial class MainWindow
         sessionMonitor = new WinUIEx.Messaging.WindowMessageMonitor(this);
         sessionMonitor.WindowMessageReceived += OnSessionChanged;
         sessionMonitor.WindowMessageReceived += OnLayoutHitTest;
+        sessionMonitor.WindowMessageReceived += OnStartupMouseMessage;
         sessionMonitor.WindowMessageReceived += OnEraseBackground;
         sessionMonitor.WindowMessageReceived += OnActivityMessage;
         sessionMonitor.WindowMessageReceived += OnStealthHotkeyMessage;

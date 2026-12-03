@@ -8,7 +8,7 @@
 
 - **技术栈**：.NET 8 + WinUI 3（Windows App SDK 2.2，x64 自包含），同时发布 **Inno Setup 独立安装包** 与 **Microsoft Store MSIX 商店包**。
 - **三工程解决方案**（`OffWorkWidget.slnx`）：
-  1. `src/OffWorkWidget.Core/`：纯 `net8.0` 领域核心类库，**严禁引入任何 `Microsoft.UI.Xaml` 或 Win32 依赖**。包含排班/节假日算法（`Core.cs`、`ChinaHolidays.cs`）、24 个特效单一事实源（`EffectCatalog.cs`）、防穿透策略（`OverlayFilterPolicy.cs`）、慢窗熔断器（`SourceCircuitBreaker.cs`）、布局过渡互斥协调器（`WidgetTransitionCoordinator.cs`）、薪资隐私状态机（`SalaryPrivacyController.cs`）与原子备份引擎（`DataBackupService.cs`）。
+  1. `src/OffWorkWidget.Core/`：纯 `net8.0` 领域核心类库，**严禁引入任何 `Microsoft.UI.Xaml` 或 Win32 依赖**。包含排班/节假日算法（`Core.cs`、`ChinaHolidays.cs`）、特效目录（含默认项）的单一事实源（`EffectCatalog.cs`）、防穿透策略（`OverlayFilterPolicy.cs`）、慢窗熔断器（`SourceCircuitBreaker.cs`）、布局过渡互斥协调器（`WidgetTransitionCoordinator.cs`）、薪资隐私状态机（`SalaryPrivacyController.cs`）与原子备份引擎（`DataBackupService.cs`）。
   2. `OffWorkWidget.WinUI.csproj`：WinUI 3 桌面壳层，按 `UI/Main/`、`UI/Settings/`、`Capture/`、`Effects/Koi3D/`、`Storage/`、`Interop/`、`Core/` 模块化组织。
   3. `tests/OffWorkWidget.Tests/`：xUnit 自动化回归测试套件（当前 68 条单测，~400ms 全跑完）。
 

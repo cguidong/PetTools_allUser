@@ -53,6 +53,7 @@ public sealed partial class MainWindow
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
     [DllImport("user32.dll")] static extern uint GetDoubleClickTime();
+    [DllImport("user32.dll")] static extern IntPtr GetMessageExtraInfo();
     [DllImport("user32.dll")] static extern uint GetDpiForWindow(IntPtr window);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out Win32Point lpPoint);
     [DllImport("user32.dll")] static extern short GetAsyncKeyState(int vKey);

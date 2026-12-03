@@ -53,7 +53,7 @@ public sealed class StressAndConcurrencyTests
     }
 
     [Fact]
-    public void All24ShopEffects_UnlockSelectAndBoundaryParameters_FullMatrix()
+    public void AllShopEffects_UnlockSelectAndBoundaryParameters_FullMatrix()
     {
         string dir = CreateTempDir("all-effects");
         string dbPath = Path.Combine(dir, "privacy.db");

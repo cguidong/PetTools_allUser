@@ -36,10 +36,11 @@ internal static class ScreenCaptureExperiment
 
     internal static bool IsLiveActive => DxgiDesktopCapture.IsLiveActive || Environment.TickCount64 < Volatile.Read(ref liveUntilTick);
     internal static void Release() { DxgiDesktopCapture.Release(); lock (dibGate) ReleaseDibLocked(); }
+    private static int invalidateDib;
     internal static void InvalidateCache()
     {
         DxgiDesktopCapture.InvalidateCropCache();
-        lock (dibGate) { lastHashX = int.MinValue; lastHashY = int.MinValue; }
+        Volatile.Write(ref invalidateDib, 1);
     }
 
     internal static double ProbeOuterRingNonBlackRatio(int cardX, int cardY, int cardW, int cardH)
@@ -110,6 +111,7 @@ internal static class ScreenCaptureExperiment
 
         lock (dibGate)
         {
+            if (Interlocked.Exchange(ref invalidateDib, 0) != 0) lastHashW = 0;
             IntPtr screen = GetDC(IntPtr.Zero);
             if (screen == IntPtr.Zero) throw new Win32Exception(Marshal.GetLastWin32Error());
             try

@@ -19,7 +19,8 @@ internal sealed partial class Koi3DHungryFishWindow
         if (shutdown) return;
         lock (stateLock)
         {
-            if (shutdown) return;
+            if (shutdown || !pendingInput.HasInput) return;
+            pendingInput = default;
             suspendRequested = true;
             returnRequested = false;
             isReturningToTank = false;
@@ -35,6 +36,7 @@ internal sealed partial class Koi3DHungryFishWindow
     {
         // A canceled tank approach cannot produce a launch; request a fresh one after resuming.
         state.Reset();
+        returnDelayRemaining = 0f;
         approachRequested = false;
         followLaunchRequested = false;
         followInitialized = false;
@@ -64,7 +66,6 @@ internal sealed partial class Koi3DHungryFishWindow
                 TargetMoveFps = Math.Clamp(targetMoveFps, 30, 120),
                 HasInput = true
             };
-            suspendRequested = false;
             shouldWake = modeChanged || !isShown;
         }
         if (shouldWake) SignalWake();

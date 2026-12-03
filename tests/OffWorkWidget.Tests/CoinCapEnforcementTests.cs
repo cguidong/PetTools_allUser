@@ -60,7 +60,7 @@ public sealed class CoinCapEnforcementTests
             using (var store = new PrivacyStore(dbPath, 0m))
             {
                 Assert.Equal(PrivacyStore.CoinBalanceLimit, store.CoinBalance);
-                // Spending 100 must deduct from 9999 -> 9899 (pending refund clamped <= 1000 only refills capped balance, not 9999999)
+                // Pending refunds can refill only the available space after a purchase.
                 Assert.True(store.UnlockEffect(1));
                 Assert.True(store.CoinBalance <= PrivacyStore.CoinBalanceLimit);
             }
@@ -72,6 +72,47 @@ public sealed class CoinCapEnforcementTests
                 reopened.AddCoins(50000);
                 Assert.Equal(PrivacyStore.CoinBalanceLimit, reopened.CoinBalance);
             }
+        }
+        finally
+        {
+            try { Directory.Delete(temp, true); } catch { }
+        }
+    }
+
+    [Theory]
+    [InlineData("1", "15", 0, 9299)]
+    [InlineData("1", "16", 16, 9299)]
+    [InlineData("0", "15", 0, 8999)]
+    public void RetiredMatrixEffect_UpgradesSelectionAndRefundsPaidCoinsOnce(
+        string wasUnlocked, string selection, int expectedSelection, int balanceAfterPurchase)
+    {
+        string temp = Path.Combine(Path.GetTempPath(), "YouPan-RetiredEffect-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            string dbPath = Path.Combine(temp, "privacy.db");
+            CreateLegacyPlaintextDb(dbPath, ("coins_balance", "9999"), ("coins_total", "12500"),
+                ("retired_effect_refund_pending", "1000"), ("effect_selected", selection),
+                ("effect_unlocked_15", wasUnlocked), ("effect_unlocked_16", "1"));
+
+            using (var store = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.Equal(expectedSelection, store.SelectedEffect);
+                Assert.False(store.EffectUnlocked(15));
+                Assert.True(store.EffectUnlocked(16));
+                Assert.Throws<InvalidOperationException>(() => store.SelectEffect(15));
+                Assert.Throws<ArgumentOutOfRangeException>(() => store.UnlockEffect(15));
+                Assert.Equal(9999, store.CoinBalance);
+            }
+
+            using (var reopened = new PrivacyStore(dbPath, 0m))
+            {
+                Assert.True(reopened.UnlockEffect(13)); // Spend 2000, leaving room for pending refunds.
+                Assert.Equal(balanceAfterPurchase, reopened.CoinBalance);
+            }
+
+            using var final = new PrivacyStore(dbPath, 0m);
+            Assert.Equal(balanceAfterPurchase, final.CoinBalance);
+            Assert.Equal(12500, final.CoinCount);
         }
         finally
         {

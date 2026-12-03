@@ -17,7 +17,7 @@ public sealed partial class MainWindow
     Task<int>? activityBatch;
 
     bool EarnsFromGlobalActivity => !activitySessionLocked && !hiddenForFullscreen && !fullscreenAppActive && !activityShopComplete && activityInput?.Listening == true;
-    static bool SupportsTypingBreath(int id) => id is 2 or 8 or 12 or 13 or 15 or 19 or MusicNoteShopEffect;
+    static bool SupportsTypingBreath(int id) => id is 2 or 8 or 12 or 13 or 19 or MusicNoteShopEffect;
 
     void InitializeActivityInput()
     {

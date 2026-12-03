@@ -649,3 +649,4 @@ try {
     if ($canRestoreCursor) { [void][YouPanStressNative]::SetCursorPos($previousCursor.X, $previousCursor.Y) }
     if ($previousDpi -ne [IntPtr]::Zero) { [void][YouPanStressNative]::SetThreadDpiAwarenessContext($previousDpi) }
 }
+exit 0

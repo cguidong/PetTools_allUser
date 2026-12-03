@@ -72,21 +72,24 @@ internal sealed unsafe partial class CompositionSwapChainPresenter
             // Only reset the shared WGC D3D11 device if CompositorWindowCapture has NOT already
             // advanced to a newer generation; otherwise adopt the already-fresh shared device
             // instead of bouncing SharedDeviceGeneration in a self-triggering recovery loop.
-            bool needSharedReset;
-            lock (gpuGate)
+            if (!Monitor.TryEnter(gpuGate))
             {
-                needSharedReset = sharedDeviceGen < 0 || sharedDeviceGen == CompositorWindowCapture.SharedDeviceGeneration;
+                recoveryFailureCount++;
+                nextRecoveryAllowedAt = now + 500;
+                return false;
             }
-            if (needSharedReset) CompositorWindowCapture.ResetSharedDevice();
-            lock (gpuGate)
+            try
             {
+                if (sharedDeviceGen < 0 || sharedDeviceGen == CompositorWindowCapture.SharedDeviceGeneration)
+                    CompositorWindowCapture.ResetSharedDevice();
                 ReleaseGpuResourcesLocked();
-                deviceLost = false;
                 hasStagedFrame = false;
                 hasPresentedFrame = false;
                 CreateDevicesLocked();
             }
+            finally { Monitor.Exit(gpuGate); }
             CreateCompositionSurfaceOnUiThread(Math.Max(64, surfaceW), Math.Max(64, surfaceH));
+            deviceLost = false;
             hasLastTransform = false;
             recoveryFailureCount = 0;
             nextRecoveryAllowedAt = 0;

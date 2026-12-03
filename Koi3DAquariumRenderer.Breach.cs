@@ -1,6 +1,7 @@
 #nullable enable
 using System;
 using System.Numerics;
+using System.Threading;
 
 namespace OffWorkWidget.WinUI;
 
@@ -167,8 +168,8 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         }
         if (fishIndex < 30)
         {
-            if (away) extraAwayFishMask |= (1 << fishIndex);
-            else extraAwayFishMask &= ~(1 << fishIndex);
+            if (away) Interlocked.Or(ref extraAwayFishMask, 1 << fishIndex);
+            else Interlocked.And(ref extraAwayFishMask, ~(1 << fishIndex));
         }
     }
 
@@ -275,7 +276,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                     Z = koi.Pos.Z
                 };
                 if (koiIndex == HungryFishIndex) hungryFishAway = true;
-                else extraAwayFishMask |= (1 << koiIndex);
+                else Interlocked.Or(ref extraAwayFishMask, 1 << koiIndex);
             }
             breachApproachActive = false;
             activeBreachFishIndex = -1;
@@ -455,7 +456,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         koi.ProgressAnchor = koi.OrbitAnchor = koi.Pos;
         if (ReferenceEquals(curiousKoi, koi)) curiousKoi = null;
         if (resolvedIndex == HungryFishIndex) hungryFishAway = false;
-        if (resolvedIndex >= 0 && resolvedIndex < 30) extraAwayFishMask &= ~(1 << resolvedIndex);
+        if (resolvedIndex >= 0 && resolvedIndex < 30) Interlocked.And(ref extraAwayFishMask, ~(1 << resolvedIndex));
         // The entry disturbance belongs to the water surface, not the airborne overlay.
         SpawnRipple(worldX, z, 1.85f, 0.88f);
         pendingRipples.Add(new PendingRipple { X = worldX, Z = z, Delay = 0.14f, MaxScale = 1.35f, Opacity = 0.64f });

@@ -16,8 +16,8 @@ namespace OffWorkWidget
         public int CoinBalance => Math.Clamp(ReadMetaInt("coins_balance"), 0, CoinBalanceLimit);
         internal const int CoinBalanceLimit = 9999;
         internal const int FirstInstallStarterCoins = 500;
-        // Maximum legitimate retired-effect refund (effects #4=200, #6=500, #18=300).
-        internal const int MaxRetiredEffectRefund = 1000;
+        // Maximum legitimate retired-effect refund (effects #4=200, #6=500, #15=300, #18=300).
+        internal const int MaxRetiredEffectRefund = 1300;
 
         static string ClampMetaIntString(string? raw, int max)
         {
@@ -110,15 +110,17 @@ namespace OffWorkWidget
             Execute("BEGIN IMMEDIATE");
             try
             {
-                int refund = (ReadMetaInt("effect_unlocked_4") == 1 ? 200 : 0) + (ReadMetaInt("effect_unlocked_6") == 1 ? 500 : 0) + (ReadMetaInt("effect_unlocked_18") == 1 ? 300 : 0);
+                int refund = (ReadMetaInt("effect_unlocked_4") == 1 ? 200 : 0) + (ReadMetaInt("effect_unlocked_6") == 1 ? 500 : 0)
+                    + (ReadMetaInt("effect_unlocked_15") == 1 ? 300 : 0) + (ReadMetaInt("effect_unlocked_18") == 1 ? 300 : 0);
                 if (refund > 0)
                 {
-                    WriteMetaInt("effect_unlocked_4", 0); WriteMetaInt("effect_unlocked_6", 0); WriteMetaInt("effect_unlocked_18", 0);
-                    int pending = ReadMetaInt("retired_effect_refund_pending");
-                    WriteMetaInt("retired_effect_refund_pending", checked(pending + refund));
+                    WriteMetaInt("effect_unlocked_4", 0); WriteMetaInt("effect_unlocked_6", 0);
+                    WriteMetaInt("effect_unlocked_15", 0); WriteMetaInt("effect_unlocked_18", 0);
+                    int pending = Math.Clamp(ReadMetaInt("retired_effect_refund_pending"), 0, MaxRetiredEffectRefund);
+                    WriteMetaInt("retired_effect_refund_pending", Math.Min(MaxRetiredEffectRefund, pending + refund));
                 }
                 int selected = ReadMetaInt("effect_selected");
-                if (selected == 4 || selected == 6 || selected == 18) WriteMetaInt("effect_selected", 0);
+                if (selected is 4 or 6 or 15 or 18) WriteMetaInt("effect_selected", 0);
                 ApplyPendingEffectRefund();
                 Execute("COMMIT");
             }

@@ -585,7 +585,7 @@ public sealed partial class MainWindow
         var rect = new Windows.Graphics.RectInt32(pos.X, pos.Y, size.Width, size.Height);
         if (GetCursorPos(out Win32Point curPt))
         {
-            if (Math.Abs(curPt.X - koi3DLastCursorX) > 2 || Math.Abs(curPt.Y - koi3DLastCursorY) > 2)
+            if (Math.Abs((long)curPt.X - koi3DLastCursorX) > 2 || Math.Abs((long)curPt.Y - koi3DLastCursorY) > 2)
             {
                 koi3DLastCursorX = curPt.X;
                 koi3DLastCursorY = curPt.Y;

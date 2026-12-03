@@ -41,7 +41,8 @@ public sealed partial class MainWindow
     static readonly double[] FwHues = { 36, 332, 195, 278 };
 
     // #9 Aurora Curtains
-    readonly List<Polygon> auroraRibbons = new();
+    const int AuroraRibbonSteps = 16;
+    readonly List<(Polygon Shape, PointCollection BackBuffer)> auroraRibbons = new();
 
     // #11 Meteor Shower
     sealed class MeteorItem { public double X, Y, Len, Speed; public required Line Tail; public required Polygon Head; public required TranslateTransform HeadMove; }
@@ -307,8 +308,15 @@ public sealed partial class MainWindow
             grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, cols[i].R, cols[i].G, cols[i].B), Offset = 0 });
             grad.GradientStops.Add(new GradientStop { Color = cols[i], Offset = 0.58 });
             grad.GradientStops.Add(new GradientStop { Color = Color.FromArgb(0, cols[i].R, cols[i].G, cols[i].B), Offset = 1 });
-            var poly = new Polygon { Fill = grad };
-            auroraRibbons.Add(poly);
+            var front = new PointCollection();
+            var back = new PointCollection();
+            for (int point = 0; point < AuroraRibbonSteps + 3; point++)
+            {
+                front.Add(default);
+                back.Add(default);
+            }
+            var poly = new Polygon { Fill = grad, Points = front };
+            auroraRibbons.Add((poly, back));
             AddRedesigned(poly);
         }
     }
@@ -602,15 +610,8 @@ public sealed partial class MainWindow
     {
         for (int i = 0; i < auroraRibbons.Count; i++)
         {
-            const int steps = 16;
-            const int total = steps + 3;
-            var pts = auroraRibbons[i].Points;
-            if (pts == null || pts.Count != total)
-            {
-                pts = new PointCollection();
-                for (int k = 0; k < total; k++) pts.Add(default);
-                auroraRibbons[i].Points = pts;
-            }
+            const int steps = AuroraRibbonSteps;
+            var (ribbon, pts) = auroraRibbons[i];
             double baseY = h * AuroraBaseRatios[i];
             double spd = AuroraSpeeds[i];
             double amp = AuroraAmps[i];
@@ -622,7 +623,11 @@ public sealed partial class MainWindow
             }
             pts[steps + 1] = new Point(w, 0);
             pts[steps + 2] = new Point(0, 0);
-            auroraRibbons[i].Opacity = op;
+            // Mutate only the detached collection so XAML invalidates the shape once per frame.
+            var previous = ribbon.Points;
+            ribbon.Points = pts;
+            auroraRibbons[i] = (ribbon, previous);
+            if (ribbon.Opacity != op) ribbon.Opacity = op;
         }
     }
 
