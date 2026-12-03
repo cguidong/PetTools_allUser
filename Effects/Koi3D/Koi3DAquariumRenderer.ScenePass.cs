@@ -127,7 +127,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
 
         for (int ki = 0; ki < bigKois.Count; ki++)
         {
-            if (ki == HungryFishIndex && hungryFishAway) continue;
+            if (IsBigKoiAway(ki)) continue;
             var koi = bigKois[ki];
             float kScale = koi.Scale > 0.01f ? koi.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
             DeformBigKoiMeshes(koi.WagPhase, koi.WagAmp, koi.BodyBend, koi.SwimEffort, koi.MouthOpen);
@@ -274,7 +274,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
     {
         for (int ki = 0; ki < bigKois.Count; ki++)
         {
-            if (ki == HungryFishIndex && hungryFishAway) continue;
+            if (IsBigKoiAway(ki)) continue;
             DrawSingleKoiFloorShadow(bigKois[ki], light);
         }
     }

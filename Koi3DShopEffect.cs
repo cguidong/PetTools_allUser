@@ -22,6 +22,8 @@ public sealed partial class MainWindow
 
     Koi3DAquariumRenderer? koi3DRenderer;
     Koi3DHungryFishWindow? koi3DHungryWindow;
+    readonly Koi3DHungryFishWindow?[] koi3DExtraHungryWindows = new Koi3DHungryFishWindow?[Koi3DHungerPolicy.MaxSimultaneousFollowFish - 1];
+    (double Scale, int Variant, int Gender)[] koi3DCachedColony = Array.Empty<(double Scale, int Variant, int Gender)>();
     DateTimeOffset koi3DLastFeedUtcCached = DateTimeOffset.MinValue;
     long koi3DLastFeedCheckedAt;
     int koi3DFeedWritesPending;
@@ -253,6 +255,7 @@ public sealed partial class MainWindow
         }
         koi3DHungryWindow?.Shutdown();
         koi3DHungryWindow = null;
+        ShutdownExtraHungryWindows();
         koi3DRenderer?.Dispose();
         koi3DRenderer = null;
         nextAmbientEffectAt = 0;
@@ -286,6 +289,7 @@ public sealed partial class MainWindow
                 if (koi3DHungryWindow?.IsReturningToTank != true)
                 {
                     renderer.CancelBreachApproach();
+                    BeginReturnExtraHungryWindows();
                     if (koi3DHungryWindow?.BeginReturnToTank() == true)
                         renderer.SetHungryFishAway(true);
                     else
@@ -293,6 +297,7 @@ public sealed partial class MainWindow
                         renderer.SetHungryFishAway(false);
                         koi3DHungryWindow?.Shutdown();
                         koi3DHungryWindow = null;
+                        ShutdownExtraHungryWindows();
                     }
                 }
                 QueueKoi3DFeed(renderer, needDailyFeed);
@@ -347,6 +352,8 @@ public sealed partial class MainWindow
                 koi3DRenderer?.CancelBreachApproach();
                 koi3DRenderer?.SetHungryFishAway(false);
                 koi3DHungryWindow?.Suspend();
+            SuspendExtraHungryWindows();
+                SuspendExtraHungryWindows();
             }
             return;
         }
@@ -379,22 +386,14 @@ public sealed partial class MainWindow
         long frameWorkStart = StartAdaptiveEffectFrameSample();
 
         // Stagger the 1.27MB Koi3D WriteableBitmap upload when DesktopGlassSource just uploaded
-        // a drag atlas in the same UI frame, and pause aquarium UI uploads during SettingsWindow /
-        // ReminderPreview / WelcomeGuide dragging (matching Planet3D & MagmaRing3D) so the shared
-        // UI thread stays 100% smooth for dragging while the dedicated-thread following koi keeps swimming.
-        if ((!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging)
+        // a drag atlas in the same UI frame so dragging stays silky smooth without freezing 3D Koi.
+        if ((!isDragging && !settingsWindowDragging) || !desktopSource.UploadedAtlasThisFrame)
             koi3DRenderer.TryPresentOnUiThread();
 
         if (!readyForNextStep) return;
         float dt = (float)EffectFrameRatePolicy.ComputeSafeDeltaTime(now - koi3DLastFrame, desktopSource?.ExactDisplayRefreshHz ?? 60.0, 0.05);
         koi3DLastFrame = now;
         koi3DNextFrame = Math.Max(koi3DNextFrame + frameInterval, now + frameInterval * 0.5);
-
-        if (settingsWindowDragging)
-        {
-            UpdateKoi3DHungryOverlay();
-            return;
-        }
 
         double width = surface.Width / PhysicalScale;
         double height = surface.Height / PhysicalScale;
@@ -453,15 +452,18 @@ public sealed partial class MainWindow
             {
                 koi3DHungryWindow.Shutdown();
                 koi3DHungryWindow = null;
+                ShutdownExtraHungryWindows();
             }
             return;
         }
-        // Pause & hide cleanly during stealth mode, dragging, shop preview, or fullscreen games/videos.
-        if (EffectiveStealthMode || isDragging || shopEffectPreview.HasValue || fullscreenAppActive)
+        // Pause & hide cleanly during dragging, shop preview, or fullscreen games/videos.
+        // Stealth Clock mode no longer disables 3D Koi hungry interaction so users can run Stealth + Idle as a clean clock + koi tank.
+        if ((isDragging && dragMoved) || shopEffectPreview.HasValue || fullscreenAppActive)
         {
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
             koi3DHungryWindow?.Suspend();
+            SuspendExtraHungryWindows();
             return;
         }
         long nowMs = elapsed.ElapsedMilliseconds;
@@ -486,15 +488,27 @@ public sealed partial class MainWindow
             : (float)Math.Clamp((hungryHours - reminderHours * 0.5) / Math.Max(0.25, reminderHours * 0.5), 0.0, 1.0);
         koi3DRenderer?.SetHungerAnticipation(anticipation);
         var mode = Koi3DHungerPolicy.ModeAt(hungryHours, followHours);
-        if (mode == Koi3DHungryMode.None || koi3DHungryWindow?.IsReturningToTank == true)
+        if (mode == Koi3DHungryMode.None || koi3DHungryWindow?.IsReturningToTank == true || HasExtraReturningHungryWindows())
         {
-            if (koi3DHungryWindow?.BeginReturnToTank() == true)
+            bool leadReturning = koi3DHungryWindow?.BeginReturnToTank() == true;
+            bool extraReturning = BeginReturnExtraHungryWindows();
+            if (leadReturning || extraReturning)
             {
                 var returnPos = native.Position;
                 var returnSize = native.Size;
-                koi3DHungryWindow.Update(Koi3DHungryMode.None, koi3DHungryVariant, koi3DHungryScale,
-                    new Windows.Graphics.RectInt32(returnPos.X, returnPos.Y, returnSize.Width, returnSize.Height),
-                    UsesDayEffectPalette(), koi3DRenderer);
+                var retRect = new Windows.Graphics.RectInt32(returnPos.X, returnPos.Y, returnSize.Width, returnSize.Height);
+                bool retLight = UsesDayEffectPalette();
+                int retFps = Math.Clamp(desktopSource?.DisplayRefreshHz ?? 60, 30, 60);
+                if (leadReturning && koi3DHungryWindow != null)
+                    koi3DHungryWindow.Update(Koi3DHungryMode.None, koi3DHungryVariant, koi3DHungryScale, retRect, retLight, koi3DRenderer, retFps);
+                else if (koi3DHungryWindow != null)
+                {
+                    koi3DRenderer?.CancelBreachApproach();
+                    koi3DRenderer?.SetHungryFishAway(false);
+                    koi3DHungryWindow.Shutdown();
+                    koi3DHungryWindow = null;
+                }
+                UpdateExtraHungryFishSchool(0, followHours, retRect, retLight, retFps);
                 return;
             }
             koi3DRenderer?.CancelBreachApproach();
@@ -504,6 +518,7 @@ public sealed partial class MainWindow
                 koi3DHungryWindow.Shutdown();
                 koi3DHungryWindow = null;
             }
+            ShutdownExtraHungryWindows();
             return;
         }
         if (!settingsWindowDragging && nowMs - koi3DHungryVariantCheckedAt >= 1500)
@@ -512,6 +527,7 @@ public sealed partial class MainWindow
             try
             {
                 var activeColony = ApplyCompactColonyScale(privacy.GetKoi3DActiveColony());
+                koi3DCachedColony = activeColony;
                 if (activeColony.Length > 0)
                 {
                     koi3DHungryVariant = activeColony[0].Variant;
@@ -540,6 +556,118 @@ public sealed partial class MainWindow
         var size = native.Size;
         var rect = new Windows.Graphics.RectInt32(pos.X, pos.Y, size.Width, size.Height);
         int moveFps = Math.Clamp(desktopSource?.DisplayRefreshHz ?? 60, 60, 120);
-        koi3DHungryWindow.Update(mode, koi3DHungryVariant, koi3DHungryScale, rect, UsesDayEffectPalette(), koi3DRenderer, moveFps);
+        bool lightTheme = UsesDayEffectPalette();
+        koi3DHungryWindow.Update(mode, koi3DHungryVariant, koi3DHungryScale, rect, lightTheme, koi3DRenderer, moveFps);
+        UpdateExtraHungryFishSchool(hungryHours, followHours, rect, lightTheme, moveFps);
+    }
+
+    void UpdateExtraHungryFishSchool(double hungryHours, double followHours, Windows.Graphics.RectInt32 rect, bool lightTheme, int moveFps)
+    {
+        if (koi3DRenderer == null) return;
+        int colonyCount = koi3DCachedColony.Length;
+        int maxExtra = Math.Clamp(colonyCount - 1, 0, koi3DExtraHungryWindows.Length);
+        int primaryTankIdx = koi3DRenderer.CurrentHungryFishIndex;
+
+        Span<int> candidateIndices = stackalloc int[Math.Max(1, colonyCount)];
+        int candCount = 0;
+        for (int i = 0; i < colonyCount; i++)
+        {
+            if (i == primaryTankIdx) continue;
+            candidateIndices[candCount++] = i;
+        }
+        int seed = unchecked((int)(koi3DLastFeedUtcCached.Ticks ^ (koi3DLastFeedUtcCached.Ticks >> 32)));
+        for (int i = candCount - 1; i > 0; i--)
+        {
+            seed = unchecked(seed * 1103515245 + 12345);
+            int j = (int)((uint)seed % (uint)(i + 1));
+            (candidateIndices[i], candidateIndices[j]) = (candidateIndices[j], candidateIndices[i]);
+        }
+
+        int activeSlots = Koi3DHungerPolicy.ActiveSlotCount(hungryHours, followHours, colonyCount);
+        int extraFps = activeSlots >= 4 ? Math.Min(moveFps, 45) : Math.Min(moveFps, 60);
+        int awayMask = 0;
+        for (int idx = 0; idx < koi3DExtraHungryWindows.Length; idx++)
+        {
+            int slot = idx + 1;
+            var slotMode = idx < maxExtra && idx < candCount
+                ? Koi3DHungerPolicy.SlotModeAt(slot, hungryHours, followHours)
+                : Koi3DHungryMode.None;
+            var win = koi3DExtraHungryWindows[idx];
+            if (slotMode == Koi3DHungryMode.None)
+            {
+                if (win != null)
+                {
+                    if (win.BeginReturnToTank())
+                    {
+                        int tankIdx = idx < candCount ? candidateIndices[idx] : -1;
+                        int v = tankIdx >= 0 && tankIdx < colonyCount ? koi3DCachedColony[tankIdx].Variant : koi3DHungryVariant;
+                        float s = tankIdx >= 0 && tankIdx < colonyCount ? (float)Math.Clamp(koi3DCachedColony[tankIdx].Scale, 0.42, 1.65) : koi3DHungryScale;
+                        win.Update(Koi3DHungryMode.None, v, s, rect, lightTheme, koi3DRenderer, moveFps);
+                        if (tankIdx >= 0 && tankIdx < 30 && win.IsVisuallyOut) awayMask |= (1 << tankIdx);
+                    }
+                    else
+                    {
+                        win.Shutdown();
+                        koi3DExtraHungryWindows[idx] = null;
+                    }
+                }
+                continue;
+            }
+            int fishIdx = candidateIndices[idx];
+            var fish = koi3DCachedColony[fishIdx];
+            if (win == null)
+            {
+                win = new Koi3DHungryFishWindow(slot);
+                win.SetUiDragging(auxDragCoordinator.IsAnyDragActive);
+                koi3DExtraHungryWindows[idx] = win;
+            }
+            win.Update(slotMode, fish.Variant, (float)Math.Clamp(fish.Scale, 0.42, 1.65), rect, lightTheme, koi3DRenderer, extraFps);
+            if (fishIdx >= 0 && fishIdx < 30 && win.IsVisuallyOut)
+                awayMask |= (1 << fishIdx);
+        }
+        koi3DRenderer.SetExtraAwayFishMask(awayMask);
+    }
+
+    internal void ShutdownExtraHungryWindows()
+    {
+        for (int i = 0; i < koi3DExtraHungryWindows.Length; i++)
+        {
+            koi3DExtraHungryWindows[i]?.Shutdown();
+            koi3DExtraHungryWindows[i] = null;
+        }
+        koi3DRenderer?.SetExtraAwayFishMask(0);
+    }
+
+    internal void SuspendExtraHungryWindows()
+    {
+        for (int i = 0; i < koi3DExtraHungryWindows.Length; i++)
+            koi3DExtraHungryWindows[i]?.Suspend();
+        koi3DRenderer?.SetExtraAwayFishMask(0);
+    }
+
+    internal void SetExtraHungryWindowsUiDragging(bool dragging)
+    {
+        for (int i = 0; i < koi3DExtraHungryWindows.Length; i++)
+            koi3DExtraHungryWindows[i]?.SetUiDragging(dragging);
+    }
+
+    internal bool HasExtraReturningHungryWindows()
+    {
+        for (int i = 0; i < koi3DExtraHungryWindows.Length; i++)
+            if (koi3DExtraHungryWindows[i]?.IsReturningToTank == true) return true;
+        return false;
+    }
+
+    internal bool BeginReturnExtraHungryWindows()
+    {
+        bool anyReturning = false;
+        for (int i = 0; i < koi3DExtraHungryWindows.Length; i++)
+        {
+            var win = koi3DExtraHungryWindows[i];
+            if (win == null) continue;
+            if (win.BeginReturnToTank()) anyReturning = true;
+            else { win.Shutdown(); koi3DExtraHungryWindows[i] = null; }
+        }
+        return anyReturning;
     }
 }

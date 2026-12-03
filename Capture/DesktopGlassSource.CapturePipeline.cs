@@ -35,8 +35,9 @@ internal sealed partial class DesktopGlassSource
             if (ElapsedMsSince(lastCaptureStamp) >= PacedMotionIntervalMs) RequestFrame();
             return;
         }
+        double baseIdle = ScreenCaptureExperiment.Enabled && DxgiDesktopCapture.IsActive ? 33.0 : CaptureInterval;
         double idleInterval = visualDrag || preparingWindowMove ||
-            (ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive) ? PacedMotionIntervalMs : CaptureInterval;
+            (ScreenCaptureExperiment.Enabled && ScreenCaptureExperiment.IsLiveActive) ? PacedMotionIntervalMs : baseIdle;
         if (ElapsedMsSince(lastCaptureStamp) >= idleInterval) RequestFrame();
     }
 
@@ -148,7 +149,7 @@ internal sealed partial class DesktopGlassSource
                 bool comfortablyInside = GlassDragPrefetchPolicy.IsComfortablyInside(
                     x, y, w, h, atlasX, atlasY, atlas.Width, atlas.Height,
                     screenLeft, screenTop, screenRight, screenBottom, edgeGuard);
-                int dragReuseMs = ScreenCaptureExperiment.IsLiveActive ? 120 : 250;
+                int dragReuseMs = ScreenCaptureExperiment.IsLiveActive ? (dxgiWin10 ? 33 : 80) : 250;
                 if (comfortablyInside && Volatile.Read(ref windowMotionDirty) == 0 &&
                     MotionClock - lastCaptureAt < dragReuseMs)
                     return false;
@@ -519,7 +520,7 @@ internal sealed partial class DesktopGlassSource
         else if (!rendering)
         {
             var interval = TimeSpan.FromMilliseconds(ScreenCaptureExperiment.Enabled
-                ? CaptureInterval
+                ? (DxgiDesktopCapture.IsActive ? 33 : CaptureInterval)
                 : (frame.LiveUpdates ? LiveIdleInterval : CaptureInterval));
             if (timer.Interval != interval) timer.Interval = interval;
         }

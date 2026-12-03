@@ -34,9 +34,9 @@ public sealed partial class MainWindow
         settings.StealthClockMode = nextStealth;
         if (EffectiveStealthMode)
         {
-            koi3DRenderer?.CancelBreachApproach();
-            koi3DRenderer?.SetHungryFishAway(false);
-            koi3DHungryWindow?.Suspend();
+            BeginReturnExtraHungryWindows();
+            if (koi3DHungryWindow?.BeginReturnToTank() != true)
+                koi3DRenderer?.CancelBreachApproach();
         }
         RunStealthTransition(prevW);
         if (settingsBuild == null) settingsWindow?.RefreshStealthClockMode(settings.StealthClockMode);
@@ -138,6 +138,8 @@ public sealed partial class MainWindow
         ResetHoverHold();
         ApplyMouseClickThrough();
         UpdateHoverDragMonitor();
+        if (settings.MouseClickThrough) ShowClickThroughHintToast();
+        else DismissClickThroughHintToast();
         if (settingsBuild == null) settingsWindow?.RefreshMouseClickThrough(settings.MouseClickThrough);
         Save(false);
     }
@@ -194,6 +196,9 @@ public sealed partial class MainWindow
             PayDay = s.PayDay,
             Topmost = s.Topmost,
             MouseClickThrough = s.MouseClickThrough,
+            AllowScreenCapture = s.AllowScreenCapture,
+            DisplayPositions = s.DisplayPositions?.Where(e => e != null && !string.IsNullOrWhiteSpace(e.TopologyKey))
+                .Select(e => new DisplayPositionEntry { TopologyKey = e.TopologyKey, X = e.X, Y = e.Y }).ToList() ?? new(),
             StealthClockMode = s.StealthClockMode,
             StealthHotkey = s.StealthHotkey,
             CustomGoalEnabled = s.CustomGoalEnabled,
@@ -318,6 +323,29 @@ public sealed partial class MainWindow
     }
 
     bool restartAfterExit;
+    internal async Task ExportDiagnosticsBundleAsync(string destinationZipPath)
+    {
+        if (exiting || disposed) throw new InvalidOperationException("应用正在退出。");
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.86";
+        string displaySummary = GetCurrentDisplayTopologyKey();
+        var hw = HardwareCapabilityProbe.Current;
+        string gpuSummary = $"HasHardwareGpu={hw.HasHardwareGpu}, Discrete={hw.IsDiscreteGpu}, Tier={hw.Tier}, RamMb={hw.TotalRamMb}";
+        int effectId = 0;
+        try { effectId = privacy.SelectedEffect; } catch { }
+        var snap = new DiagnosticSystemSnapshot(
+            ver,
+            StoreEnvironment.IsPackaged,
+            Environment.OSVersion.VersionString,
+            Environment.ProcessorCount,
+            string.IsNullOrEmpty(displaySummary) ? "unknown" : displaySummary,
+            gpuSummary,
+            effectId,
+            settings.ShowCoinJar,
+            settings.AllowScreenCapture,
+            startupSafeModeActive);
+        await Task.Run(() => DiagnosticBundleService.ExportBundle(dataFolder, destinationZipPath, snap));
+    }
+
     internal async Task ExportDataBackupAsync(string destinationZipPath)
     {
         if (exiting || disposed) throw new InvalidOperationException("应用正在退出。");
@@ -329,7 +357,7 @@ public sealed partial class MainWindow
         try
         {
             await privacy.CreatePortableBackupDbAsync(tempPortableDb);
-            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.85";
+            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.86";
             await Task.Run(() => DataBackupService.ExportBackup(dataFolder, destinationZipPath, ver, overridePrivacyDbPath: tempPortableDb));
         }
         finally
@@ -348,7 +376,7 @@ public sealed partial class MainWindow
         await Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, rev));
         await FlushActivityCoinsForExitAsync();
         await privacy.CheckpointForBackupAsync();
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.85";
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.86";
         var result = await Task.Run(() => DataBackupService.StageRestore(sourceZipPath, dataFolder, ver));
         if (result.Valid)
         {

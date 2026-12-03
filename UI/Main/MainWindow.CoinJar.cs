@@ -30,9 +30,11 @@ public sealed partial class MainWindow
         var jarImage = new Image
         {
             Width = 32, Height = 36, Stretch = Stretch.Uniform,
-            Source = new BitmapImage(new Uri("ms-appx:///assets/coin-jar.png")),
             IsHitTestVisible = false
         };
+        jarImage.ImageFailed += (_, __) => { };
+        try { jarImage.Source = new BitmapImage(new Uri("ms-appx:///assets/coin-jar.png")); }
+        catch { }
         var jarLift = new TranslateTransform();
         var floatStory = new Storyboard();
         var lift = new DoubleAnimation
@@ -63,10 +65,11 @@ public sealed partial class MainWindow
         });
         jarHost.Children.Add(jarFloat);
 
+        // Defer ScalarTransition until after first visual-tree Load to avoid WinUI 3 E_UNEXPECTED (0x8000FFFF)
+        // when ShowCoinJar=true triggers Opacity updates during MainWindow construction.
         coinJarVisualHost = new Viewbox
         {
-            Width = 19, Height = 21, Stretch = Stretch.Uniform, Child = jarHost,
-            OpacityTransition = uiSettings.AnimationsEnabled ? new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) } : null
+            Width = 19, Height = 21, Stretch = Stretch.Uniform, Child = jarHost
         };
         coinBankButton.Content = coinJarVisualHost;
         coinBankButton.Padding = new Thickness(0); coinBankButton.MinWidth = coinBankButton.MinHeight = 0;
@@ -80,7 +83,6 @@ public sealed partial class MainWindow
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(coinBankButton, "查看可用金币");
         coinBankButton.DoubleTapped += (_, e) => e.Handled = true;
         coinBankButton.RenderTransform = coinJarPosition;
-        coinBankBalance.OpacityTransition = uiSettings.AnimationsEnabled ? new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) } : null;
         coinBankBalance.Opacity = 0;
         coinBankButton.PointerEntered += (_, __) => { coinJarHovered = true; ShowCoinBankBalance(fromHover: true); };
         coinBankButton.PointerExited += (_, __) => { coinJarHovered = false; if (!coinJarClickPinned) HideCoinBankBalance(); };
@@ -90,10 +92,49 @@ public sealed partial class MainWindow
         coinBankButton.AddHandler(UIElement.PointerCaptureLostEvent, new PointerEventHandler(CoinJarPointerCaptureLost), true);
         coinBankButton.Click += (_, __) => { if (!coinJarMoved && !suppressCoinJarClick) ShowCoinBankBalance(fromHover: false); };
         surface.SizeChanged += (_, __) => ApplyCoinJarPosition();
+        coinJarFloatStory = floatStory;
         coinBankButton.Loaded += (_, __) =>
         {
-            if (uiSettings.AnimationsEnabled) floatStory.Begin();
-            else jarLift.Y = -1;
+            if (startupSafeModeActive) return;
+            if (uiSettings.AnimationsEnabled)
+            {
+                try
+                {
+                    if (coinJarVisualHost != null && coinJarVisualHost.OpacityTransition == null)
+                        coinJarVisualHost.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(360) };
+                    if (coinBankBalance.OpacityTransition == null)
+                        coinBankBalance.OpacityTransition = new ScalarTransition { Duration = TimeSpan.FromMilliseconds(180) };
+                }
+                catch { }
+            }
+            // Start the floating Storyboard asynchronously after the initial Loaded pass completes
+            // and guard against WinUI 3 E_UNEXPECTED (0x8000FFFF) on packaged/Win10 startup.
+            DispatcherQueue.TryEnqueue(Microsoft.UI.Dispatching.DispatcherQueuePriority.Low, () =>
+            {
+                if (disposed || exiting || !coinBankButton.IsLoaded) return;
+                if (uiSettings.AnimationsEnabled)
+                {
+                    try
+                    {
+                        floatStory.Stop();
+                        floatStory.Begin();
+                    }
+                    catch (Exception ex)
+                    {
+                        jarLift.Y = -1;
+                        try { App.RecordEvent("coin-jar-float-fallback: " + ex.HResult.ToString("X8")); } catch { }
+                    }
+                }
+                else
+                {
+                    try { floatStory.Stop(); } catch { }
+                    jarLift.Y = -1;
+                }
+            });
+        };
+        coinBankButton.Unloaded += (_, __) =>
+        {
+            try { floatStory.Stop(); } catch { }
         };
         coinBankBalance.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(225, 35, 35, 40));
         coinBankBalance.CornerRadius = new CornerRadius(10);
@@ -238,6 +279,7 @@ public sealed partial class MainWindow
 
 
     UIElement? coinJarVisualHost;
+    Storyboard? coinJarFloatStory;
     bool coinJarHovered, coinJarClickPinned;
 
     void HideCoinBankBalance(bool immediate = false)

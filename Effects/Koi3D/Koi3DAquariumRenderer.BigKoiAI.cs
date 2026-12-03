@@ -20,7 +20,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
 
         for (int i = 0; i < bigKois.Count; i++)
         {
-            if (i == HungryFishIndex && hungryFishAway) continue;
+            if (IsBigKoiAway(i)) continue;
             var k = bigKois[i];
             float ksScale = k.Scale > 0.01f ? k.Scale : fishScale;
             if (RaySphereIntersect(rayOrigin, rayDir, k.Pos, 1.25f * ksScale))
@@ -424,7 +424,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         imitationCooldown = MathF.Max(0f, imitationCooldown - dt);
         for (int i = 0; i < bigKois.Count; i++)
         {
-            if (i == HungryFishIndex && hungryFishAway) continue;
+            if (IsBigKoiAway(i)) continue;
             var koi = bigKois[i];
             if (koi.TargetScale > 0.01f && MathF.Abs(koi.Scale - koi.TargetScale) > 0.002f)
                 koi.Scale += (koi.TargetScale - koi.Scale) * MathF.Min(1f, dt * 3.4f);
@@ -443,12 +443,12 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         {
             for (int i = 0; i < count; i++)
             {
-                if (i == HungryFishIndex && hungryFishAway) continue;
+                if (IsBigKoiAway(i)) continue;
                 var a = bigKois[i];
                 float sA = a.Scale > 0.01f ? a.Scale : 0.5f;
                 for (int j = i + 1; j < count; j++)
                 {
-                    if (j == HungryFishIndex && hungryFishAway) continue;
+                    if (IsBigKoiAway(j)) continue;
                     var b = bigKois[j];
                     float sB = b.Scale > 0.01f ? b.Scale : 0.5f;
                     Vector3 delta = a.Pos - b.Pos;
@@ -485,7 +485,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         // Pair separation can push a fish upward after its individual update.
         foreach (var koi in bigKois)
         {
-            if (hungryFishAway && ReferenceEquals(koi, bigKois[HungryFishIndex])) continue;
+            if (IsBigKoiAway(bigKois.IndexOf(koi))) continue;
             float scale = koi.Scale > 0.01f ? koi.Scale : 0.5f;
             ClampPositionToTank(ref koi.Pos, ref koi.Vel, koi.SmoothDir, koi.BodyLen * 0.5f * scale,
                 koi.TailLen * scale, 0.38f * scale);
@@ -758,7 +758,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                 float bestParentDist = float.PositiveInfinity;
                 for (int pi = 0; pi < bigKois.Count; pi++)
                 {
-                    if (pi == koiIndex || (pi == HungryFishIndex && hungryFishAway)) continue;
+                    if (pi == koiIndex || IsBigKoiAway(pi)) continue;
                     var cand = bigKois[pi];
                     float cScale = cand.Scale > 0.01f ? cand.Scale : 0.5f;
                     if (cScale < koiScale + 0.14f) continue;
@@ -830,7 +830,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             desired = Vector3.Normalize(desired) * targetSpeed;
         for (int j = 0; j < bigKois.Count; j++)
         {
-            if (j == HungryFishIndex && hungryFishAway) continue;
+            if (IsBigKoiAway(j)) continue;
             if (j == koiIndex) continue;
             var sib = bigKois[j];
             float sibScale = sib.Scale > 0.01f ? sib.Scale : 0.5f;

@@ -206,12 +206,15 @@ namespace OffWorkWidget.WinUI
             RectInt32 headerDragOuter = default;
             int headerDragWinWidth = 344;
             EventHandler<object>? headerDragTick = null;
-            void StopHeaderDrag(bool fromRenderTick = false)
+            void StopHeaderDrag(bool fromRenderTick = false, bool sampleFinalPosition = false)
             {
                 if (!headerDragging) return;
                 headerDragging = false;
-                headerDragMoved = false;
                 if (headerDragTick != null) CompositionTarget.Rendering -= headerDragTick;
+                // A press and release can both land between Rendering callbacks.
+                if (sampleFinalPosition && !windowClosed && GetCursorPos(out var finalPoint))
+                    MoveHeaderToCursor(finalPoint);
+                headerDragMoved = false;
                 // The VSync callback can observe mouse-up before PointerReleased arrives.
                 // Releasing capture or invoking UI-mutating drag listeners synchronously while
                 // WinUI is rendering can trigger CXcpDispatcher::CheckReentrancy fail-fast.
@@ -249,43 +252,44 @@ namespace OffWorkWidget.WinUI
                     }
                     catch { }
             }
+            void MoveHeaderToCursor(ScreenPoint pt)
+            {
+                int dx = pt.X - headerDragStart.X;
+                int dy = pt.Y - headerDragStart.Y;
+                if (!headerDragMoved)
+                {
+                    if (Math.Abs(dx) < 4 && Math.Abs(dy) < 4) return;
+                    headerDragMoved = true;
+                }
+                // Include the taskbar so crossing it does not trigger a WinRT monitor query on each tick.
+                if (headerDragOuter.Width <= 0 || pt.X < headerDragOuter.X || pt.X >= headerDragOuter.X + headerDragOuter.Width ||
+                    pt.Y < headerDragOuter.Y || pt.Y >= headerDragOuter.Y + headerDragOuter.Height)
+                {
+                    var da = DisplayArea.GetFromPoint(new PointInt32(pt.X, pt.Y), DisplayAreaFallback.Nearest);
+                    headerDragArea = da.WorkArea;
+                    headerDragOuter = da.OuterBounds;
+                    headerDragWinWidth = Math.Max(120, native.Size.Width);
+                }
+                int minX = headerDragArea.X - headerDragWinWidth + 80;
+                int maxX = headerDragArea.X + headerDragArea.Width - 80;
+                int maxY = headerDragArea.Y + headerDragArea.Height - 48;
+                int nx = Math.Clamp(headerWindowStart.X + dx, minX, Math.Max(minX, maxX));
+                int ny = Math.Clamp(headerWindowStart.Y + dy, headerDragArea.Y, Math.Max(headerDragArea.Y, maxY));
+                if (nx != headerLastPos.X || ny != headerLastPos.Y)
+                {
+                    headerLastPos = new PointInt32(nx, ny);
+                    SetWindowPos(hwnd, IntPtr.Zero, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
+                }
+            }
             headerDragTick = (_, __) =>
             {
                 if (windowClosed || !headerDragging) { StopHeaderDrag(fromRenderTick: true); return; }
-                if (!MainWindow.IsPrimaryMouseButtonDown()) { StopHeaderDrag(fromRenderTick: true); return; }
-                if (GetCursorPos(out var pt))
+                if (!MainWindow.IsPrimaryMouseButtonDown())
                 {
-                    int dx = pt.X - headerDragStart.X;
-                    int dy = pt.Y - headerDragStart.Y;
-                    if (!headerDragMoved)
-                    {
-                        if (Math.Abs(dx) < 4 && Math.Abs(dy) < 4) return;
-                        headerDragMoved = true;
-                    }
-                    int nx = headerWindowStart.X + dx;
-                    int ny = headerWindowStart.Y + dy;
-                    // Test against OuterBounds (includes taskbar) so hovering over the taskbar does
-                    // not call WinRT DisplayArea.GetFromPoint on every 144-200Hz VSync tick.
-                    if (headerDragOuter.Width <= 0 || pt.X < headerDragOuter.X || pt.X >= headerDragOuter.X + headerDragOuter.Width ||
-                        pt.Y < headerDragOuter.Y || pt.Y >= headerDragOuter.Y + headerDragOuter.Height)
-                    {
-                        var da = DisplayArea.GetFromPoint(new PointInt32(pt.X, pt.Y), DisplayAreaFallback.Nearest);
-                        headerDragArea = da.WorkArea;
-                        headerDragOuter = da.OuterBounds;
-                        headerDragWinWidth = Math.Max(120, native.Size.Width);
-                    }
-                    int winW = headerDragWinWidth;
-                    int minX = headerDragArea.X - winW + 80;
-                    int maxX = headerDragArea.X + headerDragArea.Width - 80;
-                    int maxY = headerDragArea.Y + headerDragArea.Height - 48;
-                    nx = Math.Clamp(nx, minX, Math.Max(minX, maxX));
-                    ny = Math.Clamp(ny, headerDragArea.Y, Math.Max(headerDragArea.Y, maxY));
-                    if (nx != headerLastPos.X || ny != headerLastPos.Y)
-                    {
-                        headerLastPos = new PointInt32(nx, ny);
-                        SetWindowPos(hwnd, IntPtr.Zero, nx, ny, 0, 0, 0x0015 /* SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE */);
-                    }
+                    StopHeaderDrag(fromRenderTick: true, sampleFinalPosition: true);
+                    return;
                 }
+                if (GetCursorPos(out var pt)) MoveHeaderToCursor(pt);
             };
             header.PointerPressed += (_, e) =>
             {
@@ -308,11 +312,11 @@ namespace OffWorkWidget.WinUI
                 }
                 e.Handled = true;
             };
-            header.PointerReleased += (_, __) => StopHeaderDrag();
+            header.PointerReleased += (_, __) => StopHeaderDrag(sampleFinalPosition: true);
             header.PointerCanceled += (_, __) => StopHeaderDrag();
             header.PointerCaptureLost += (_, __) =>
             {
-                if (headerDragging && !MainWindow.IsPrimaryMouseButtonDown()) StopHeaderDrag();
+                if (headerDragging && !MainWindow.IsPrimaryMouseButtonDown()) StopHeaderDrag(sampleFinalPosition: true);
             };
             Activated += (_, a) => { if (a.WindowActivationState == WindowActivationState.Deactivated) StopHeaderDrag(); };
             HiddenForReuse += () => StopHeaderDrag();

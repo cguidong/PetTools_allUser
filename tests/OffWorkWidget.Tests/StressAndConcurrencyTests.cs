@@ -128,11 +128,10 @@ public sealed class StressAndConcurrencyTests
             };
             state.AppearancePreviewWakeActive = wakeActive;
 
-            // Invariant 1: Stealth mode ALWAYS exempts HideAllText and suppresses CoinJar
+            // Invariant 1: Stealth mode suppresses CoinJar while honoring pure-ornament HideAllText
             if (stealth)
             {
-                Assert.False(state.GetEffectiveHideAllText(s));
-                Assert.False(state.IsTextAlwaysHidden(s));
+                Assert.Equal(idleDim && hideAll, state.GetEffectiveHideAllText(s));
                 Assert.False(state.GetEffectiveShowCoinJar(s));
             }
 

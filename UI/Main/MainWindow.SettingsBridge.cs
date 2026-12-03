@@ -30,6 +30,7 @@ public sealed partial class MainWindow
             if (owner.exiting || owner.disposed) return;
             bool petChanged = NormalizePet(next.PetId) != NormalizePet(owner.settings.PetId) || owner.previewPetId != null;
             int prevAmountVisibleSeconds = owner.settings.AmountVisibleSeconds;
+            bool clickThroughJustEnabled = !owner.settings.MouseClickThrough && next.MouseClickThrough;
             AppUpdateService.CopyUpdateState(owner.settings, next);
             owner.settings = next;
             owner.salaryPrivacy.OnSettingsSaved(owner.settings, prevAmountVisibleSeconds, DateTime.Now);
@@ -39,6 +40,8 @@ public sealed partial class MainWindow
             owner.previewCustomGoal = null;
             owner.previewWishes = null;
             owner.ApplySettings(reloadPet: petChanged);
+            if (clickThroughJustEnabled) owner.ShowClickThroughHintToast();
+            else if (!owner.settings.MouseClickThrough) owner.DismissClickThroughHintToast();
             owner.Save();
         }
 
@@ -73,6 +76,9 @@ public sealed partial class MainWindow
 
         public System.Threading.Tasks.Task ExportBackupAsync(string destinationZipPath) =>
             owner.ExportDataBackupAsync(destinationZipPath);
+
+        public System.Threading.Tasks.Task ExportDiagnosticsAsync(string destinationZipPath) =>
+            owner.ExportDiagnosticsBundleAsync(destinationZipPath);
 
         public System.Threading.Tasks.Task<BackupValidationResult> RestoreBackupAndRestartAsync(string sourceZipPath) =>
             owner.RestoreDataBackupAndRestartAsync(sourceZipPath);

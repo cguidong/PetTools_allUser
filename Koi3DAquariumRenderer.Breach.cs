@@ -8,6 +8,7 @@ namespace OffWorkWidget.WinUI;
 internal sealed unsafe partial class Koi3DAquariumRenderer
 {
     volatile bool hungryFishAway;
+    volatile int extraAwayFishMask;
     volatile bool breachApproachActive;
     volatile bool breachLaunchReady;
     float breachLaunchNormX = 0.5f;
@@ -29,6 +30,11 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
     float returnMinNormX = 0.20f, returnMaxNormX = 0.80f, returnCenterNormY = 0.22f, returnWaterNormY = 0.13f;
 
     public bool HungryFishAway => hungryFishAway;
+    internal int CurrentHungryFishIndex => HungryFishIndex;
+    internal void SetExtraAwayFishMask(int mask) => extraAwayFishMask = mask;
+    internal bool IsBigKoiAway(int index)
+        => (hungryFishAway && index == HungryFishIndex)
+        || (index >= 0 && index < 30 && (extraAwayFishMask & (1 << index)) != 0);
 
     public void GetHungryFishAppearance(out int variant, out float scale)
     {
@@ -91,7 +97,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         }
     }
 
-    public void SetHungryFishAway(bool away) => hungryFishAway = away;
+    public void SetHungryFishAway(bool away) { hungryFishAway = away; if (!away) extraAwayFishMask = 0; }
 
     public void RequestBreachApproach(Koi3DExitIntent intent = Koi3DExitIntent.BreachJump)
     {

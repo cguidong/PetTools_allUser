@@ -597,11 +597,28 @@ namespace OffWorkWidget.WinUI
             stealthKeyRow.Children.Add(stealthKeyLabels);
             Grid.SetColumn(stealthHotkeyButton, 1); stealthKeyRow.Children.Add(stealthHotkeyButton);
             behavior.Children.Add(stealthKeyRow);
+            if (ScreenCaptureExperiment.IsWin10 && !StoreEnvironment.IsPackaged)
+            {
+                behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
+                var captureRow = new Grid { ColumnSpacing = 12 };
+                captureRow.ColumnDefinitions.Add(new ColumnDefinition());
+                captureRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                var captureLabels = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+                captureLabels.Children.Add(new TextBlock { Text = "允许截图 / 录屏", FontSize = 14, Foreground = inkBrush, TextWrapping = TextWrapping.Wrap });
+                captureLabels.Children.Add(new TextBlock { Text = "截图与录屏可见桌角组件", FontSize = 12, Foreground = subInkBrush, TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis });
+                allowScreenCapture = CreateGreenSwitch(current.AllowScreenCapture);
+                allowScreenCapture.VerticalAlignment = VerticalAlignment.Center;
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(allowScreenCapture, "允许截图或录屏");
+                captureRow.Children.Add(captureLabels);
+                Grid.SetColumn(allowScreenCapture, 1); captureRow.Children.Add(allowScreenCapture);
+                behavior.Children.Add(captureRow);
+            }
             behavior.Children.Add(new Border { Height = 1, Background = dividerBrush });
             behavior.Children.Add(BuildStartupRow());
             prefSummaryText = new TextBlock { FontSize = 12, Foreground = subInkBrush, TextTrimming = TextTrimming.CharacterEllipsis, Height = 18 };
             topmost.Toggled += (_, __) => UpdatePrefSummary();
             mouseClickThrough.Toggled += (_, __) => UpdatePrefSummary();
+            if (allowScreenCapture != null) allowScreenCapture.Toggled += (_, __) => UpdatePrefSummary();
             stealthClock.Toggled += (_, __) =>
             {
                 UpdatePrefSummary();

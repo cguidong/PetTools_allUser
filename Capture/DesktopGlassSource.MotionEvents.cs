@@ -97,10 +97,17 @@ internal sealed partial class DesktopGlassSource
         WakeRendering();
         // Always mark a pending frame so an in-flight pass chains immediately on completion with zero idle gap.
         Volatile.Write(ref backgroundFrameWanted, 1);
-        // Fire immediately when waking from idle, and pace continuous 1000Hz mouse location storms to the
-        // display's native refresh cadence so redundant EnumWindows/DWM probes never choke the dragged app.
-        double paceMs = auxWindowDragging ? Math.Max(66.0, PacedMotionIntervalMs) : PacedMotionIntervalMs;
-        if (!inFlight && ElapsedMsSince(lastPassStamp) >= paceMs) KickBackgroundFrame();
+        // Fire immediately on UI thread without an extra DispatcherQueue hop for minimum stationary
+        // background-window crossing latency, while keeping low-priority throttling for aux Settings drags.
+        if (auxWindowDragging)
+        {
+            double auxPaceMs = Math.Max(66.0, PacedMotionIntervalMs);
+            if (!inFlight && ElapsedMsSince(lastPassStamp) >= auxPaceMs) KickBackgroundFrame();
+        }
+        else if (!inFlight && ElapsedMsSince(lastPassStamp) >= PacedMotionIntervalMs)
+        {
+            RequestFrame();
+        }
     }
 
     void KickBackgroundFrame()
@@ -263,11 +270,29 @@ internal sealed partial class DesktopGlassSource
         if (renderImmediately) RenderLatest();
     }
 
+    internal void PrepareWindowMove()
+    {
+        if (disposed || frozen || paused || !IsActive || visualDrag || followMovingHost || preparingWindowMove) return;
+        preparingWindowMove = true;
+        WakeRendering();
+        if (!inFlight) RequestFrame();
+    }
+
     internal void BeginWindowMove()
     {
         if (!TryGetHostRenderBounds(out int x, out int y, out int width, out int height)) return;
+        bool hasPrewarmedWideAtlas = preparingWindowMove && atlas != null && !atlas.PendingRegion &&
+            atlas.Width > width && atlas.Height > height && AtlasCovers(x, y, width, height);
+        int prevUploadedVersion = uploadedVersion;
+        bool prevUploadedFull = uploadedIsFullAtlas;
+        preparingWindowMove = false;
         // OnRendering publishes once after the native window has moved.
         BeginVisualDrag(x, y, width, height, renderImmediately: false);
+        if (hasPrewarmedWideAtlas && prevUploadedVersion == atlasVersion && prevUploadedFull)
+        {
+            uploadedVersion = prevUploadedVersion;
+            uploadedIsFullAtlas = true;
+        }
         // Keep native drag sizing unchanged; sample the live child-window origin.
         RefreshDisplayMetrics();
         fastDragLatched = false; fastDragHoldUntil = 0;

@@ -42,27 +42,20 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(dimSwitch, 1); header.Children.Add(dimSwitch);
             panel.Children.Add(header);
 
-            // Compact mode selector ([ 移开淡隐 | 完全隐藏 ]) with GPU sliding thumb + smooth reveal opacity bar
-            var idleInnerStack = new StackPanel { Spacing = 0, Padding = new Thickness(12, 9, 12, 9) };
-            var modeRow = new Grid { ColumnSpacing = 8 };
-            modeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            modeRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            modeRow.Children.Add(new TextBlock
-            {
-                Text = "显示方式", FontSize = 12, Foreground = subInkBrush,
-                VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
-            });
+            // Unified 3-way segmented mode selector ([ 移开淡隐 | 纯享摆件 | 极简专注 ]) with GPU sliding thumb
+            var idleInnerStack = new StackPanel { Spacing = 0, Padding = new Thickness(12, 10, 12, 10) };
             var modeTransparent = new SolidColorBrush(Microsoft.UI.Colors.Transparent);
             var modeCapsule = new Border
             {
                 CornerRadius = new CornerRadius(9), Padding = new Thickness(2),
                 Background = inputBackgroundBrush, BorderBrush = dividerBrush, BorderThickness = new Thickness(1),
-                VerticalAlignment = VerticalAlignment.Center
+                HorizontalAlignment = HorizontalAlignment.Stretch
             };
             var modeGrid = new Grid { ColumnSpacing = 2 };
             modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            var modeThumbSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(200) };
+            modeGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            var modeThumbSlide = new Vector3Transition { Duration = TimeSpan.FromMilliseconds(125) };
             var modeThumb = new Border
             {
                 CornerRadius = new CornerRadius(7),
@@ -73,50 +66,59 @@ namespace OffWorkWidget.WinUI
                 IsHitTestVisible = false
             };
             Grid.SetColumn(modeThumb, 0);
-            Grid.SetColumnSpan(modeThumb, 2);
+            Grid.SetColumnSpan(modeThumb, 3);
             modeGrid.Children.Add(modeThumb);
             (Button Btn, TextBlock Label) MakeModeItem(string text)
             {
                 var lbl = new TextBlock
                 {
-                    Text = text, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                    Text = text, FontSize = 11.5, FontWeight = Microsoft.UI.Text.FontWeights.Normal,
                     HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
-                    IsTextScaleFactorEnabled = false
+                    TextWrapping = TextWrapping.NoWrap, IsTextScaleFactorEnabled = false
                 };
                 var btn = new Button
                 {
-                    Content = lbl, Padding = new Thickness(9, 3.5, 9, 3.5), MinHeight = 0, MinWidth = 0,
+                    Content = lbl, Padding = new Thickness(6, 4.5, 6, 4.5), MinHeight = 0, MinWidth = 0,
                     Background = modeTransparent, BorderThickness = new Thickness(0),
-                    CornerRadius = new CornerRadius(7), HorizontalAlignment = HorizontalAlignment.Stretch
+                    CornerRadius = new CornerRadius(7), HorizontalAlignment = HorizontalAlignment.Stretch,
+                    UseSystemFocusVisuals = false
                 };
-                ApplySegmentHover(btn);
+                btn.Resources.SetResource("ButtonBackgroundPointerOver", modeTransparent);
+                btn.Resources.SetResource("ButtonBackgroundPressed", modeTransparent);
                 return (btn, lbl);
             }
             var modeDim = MakeModeItem("移开淡隐");
-            var modeHide = MakeModeItem("完全隐藏");
+            var modeHide = MakeModeItem("纯享摆件");
+            var modeMinimal = MakeModeItem("极简专注");
             Grid.SetColumn(modeDim.Btn, 0); modeGrid.Children.Add(modeDim.Btn);
             Grid.SetColumn(modeHide.Btn, 1); modeGrid.Children.Add(modeHide.Btn);
+            Grid.SetColumn(modeMinimal.Btn, 2); modeGrid.Children.Add(modeMinimal.Btn);
+            var modeHost = new Grid();
+            var modeInput = new Grid
+            {
+                Background = modeTransparent,
+                ManipulationMode = ManipulationModes.None
+            };
+            modeHost.Children.Add(modeGrid);
+            modeHost.Children.Add(modeInput);
+            int GetIdleModeIndex() => hideAllText ? 1 : (idleMinimalMode ? 2 : 0);
             void SyncModeThumb(bool animate)
             {
-                double lw = modeDim.Btn.ActualWidth;
-                double rw = modeHide.Btn.ActualWidth;
-                if (lw <= 1 || rw <= 1) return;
-                if (Math.Abs(lw - rw) > 0.5)
-                {
-                    double eqW = Math.Ceiling(Math.Max(lw, rw));
-                    if (modeDim.Btn.MinWidth < eqW) modeDim.Btn.MinWidth = eqW;
-                    if (modeHide.Btn.MinWidth < eqW) modeHide.Btn.MinWidth = eqW;
-                }
-                modeThumb.Width = hideAllText ? rw : lw;
+                double w0 = modeDim.Btn.ActualWidth;
+                double w1 = modeHide.Btn.ActualWidth;
+                double w2 = modeMinimal.Btn.ActualWidth;
+                if (w0 <= 1 || w1 <= 1 || w2 <= 1) return;
+                int idx = GetIdleModeIndex();
+                modeThumb.Width = idx == 0 ? w0 : (idx == 1 ? w1 : w2);
                 modeThumb.TranslationTransition = animate && animationSettings.AnimationsEnabled ? modeThumbSlide : null;
-                float tx = hideAllText ? (float)(lw + 2.0) : 0f;
+                float tx = idx == 0 ? 0f : (idx == 1 ? (float)(w0 + 2.0) : (float)(w0 + w1 + 4.0));
                 modeThumb.Translation = new System.Numerics.Vector3(tx, 0f, 0f);
             }
             modeDim.Btn.SizeChanged += (_, __) => SyncModeThumb(animate: false);
             modeHide.Btn.SizeChanged += (_, __) => SyncModeThumb(animate: false);
-            modeCapsule.Child = modeGrid;
-            Grid.SetColumn(modeCapsule, 1); modeRow.Children.Add(modeCapsule);
-            idleInnerStack.Children.Add(modeRow);
+            modeMinimal.Btn.SizeChanged += (_, __) => SyncModeThumb(animate: false);
+            modeCapsule.Child = modeHost;
+            idleInnerStack.Children.Add(modeCapsule);
 
             var controlRow = new Grid { ColumnSpacing = 10, Margin = new Thickness(0, 8, 0, 0) };
             controlRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -144,7 +146,7 @@ namespace OffWorkWidget.WinUI
             void AnimateCtrlReveal(object? sender, object args)
             {
                 if (windowClosed) { FinishCtrlReveal(); return; }
-                double p = animationSettings.AnimationsEnabled ? Math.Clamp(ctrlRevealClock.Elapsed.TotalMilliseconds / 210.0, 0, 1) : 1;
+                double p = animationSettings.AnimationsEnabled ? Math.Clamp(ctrlRevealClock.Elapsed.TotalMilliseconds / 130.0, 0, 1) : 1;
                 double eased = p * p * (3.0 - 2.0 * p);
                 ctrlH = ctrlFrom + (ctrlTarget - ctrlFrom) * eased;
                 controlRevealHost.Height = Math.Max(0, ctrlH);
@@ -248,15 +250,27 @@ namespace OffWorkWidget.WinUI
             string FormatIdleLabel(int v) => v == 0 ? "全隐" : $"{v}%";
             void SyncIdleVisuals(bool emitPreview)
             {
+                int modeIdx = GetIdleModeIndex();
+                bool emptyGlassOrnament = false;
+                if (idleTextDimEnabled && modeIdx == 1)
+                {
+                    int curEffect = 0;
+                    try { curEffect = privacy.SelectedEffect; } catch { }
+                    emptyGlassOrnament = string.Equals(petId, "none", StringComparison.OrdinalIgnoreCase) && curEffect == 0;
+                }
                 summaryText.Text = !idleTextDimEnabled
                     ? "移开鼠标保持文字常亮"
-                    : (hideAllText
-                        ? "始终隐藏全部文字，悬停不显示"
-                        : (idleTextOpacity == 0
-                            ? "移开鼠标隐藏文字，悬停恢复"
-                            : (idleTextOpacity >= 100 ? "移开鼠标保持主文字常亮，悬停恢复" : $"移开鼠标淡隐至 {idleTextOpacity}%，悬停恢复")));
-                modeDim.Label.Foreground = !hideAllText ? inkBrush : subInkBrush;
-                modeHide.Label.Foreground = hideAllText ? inkBrush : subInkBrush;
+                    : (modeIdx == 1
+                        ? (emptyGlassOrnament ? "当前无桌宠与特效，卡片将仅留玻璃" : "隐藏全部文字，仅留特效与桌宠")
+                        : (modeIdx == 2
+                            ? "仅留居中时间，淡出桌宠与特效"
+                            : (idleTextOpacity == 0
+                                ? "移开鼠标隐藏文字，悬停恢复"
+                                : (idleTextOpacity >= 100 ? "移开鼠标保持主文字常亮" : $"移开淡隐至 {idleTextOpacity}%，悬停恢复"))));
+                summaryText.Foreground = emptyGlassOrnament ? accentBlue : subInkBrush;
+                modeDim.Label.Foreground = modeIdx == 0 ? inkBrush : subInkBrush;
+                modeHide.Label.Foreground = modeIdx == 1 ? inkBrush : subInkBrush;
+                modeMinimal.Label.Foreground = modeIdx == 2 ? inkBrush : subInkBrush;
                 SyncModeThumb(animate: emitPreview);
 
                 if (!editingReadout) readoutBox.Text = FormatIdleLabel(idleTextOpacity);
@@ -390,44 +404,83 @@ namespace OffWorkWidget.WinUI
             Grid.SetColumn(readoutBadge, 1); controlRow.Children.Add(readoutBadge);
             idleInnerStack.Children.Add(controlRevealHost);
 
-            var minimalRow = new Grid { Margin = new Thickness(0, 12, 0, 2), ColumnSpacing = 8 };
-            minimalRow.ColumnDefinitions.Add(new ColumnDefinition());
-            minimalRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            var minimalLabels = new StackPanel { Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
-            minimalLabels.Children.Add(new TextBlock { Text = "简约息屏", FontSize = 12, Foreground = inkBrush });
-            minimalLabels.Children.Add(new TextBlock
+            void SelectIdleMode(int choice)
             {
-                Text = "主文字居中，淡出桌宠与特效",
-                FontSize = 11, Foreground = subInkBrush, TextWrapping = TextWrapping.Wrap
-            });
-            minimalRow.Children.Add(minimalLabels);
-            var minimalSwitch = CreateGreenSwitch(idleMinimalMode);
-            minimalSwitch.VerticalAlignment = VerticalAlignment.Center;
-            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(minimalSwitch, "简约息屏，主文字居中并淡出桌宠与特效");
-            minimalSwitch.Toggled += (_, __) =>
-            {
-                idleMinimalMode = minimalSwitch.IsOn;
+                bool nextHide = choice == 1;
+                bool nextMinimal = choice == 2;
+                if (hideAllText == nextHide && idleMinimalMode == nextMinimal) return;
+                hideAllText = nextHide;
+                idleMinimalMode = nextMinimal;
+                SetCtrlReveal(!nextHide);
                 SyncIdleVisuals(emitPreview: true);
-            };
-            Grid.SetColumn(minimalSwitch, 1);
-            minimalRow.Children.Add(minimalSwitch);
-            idleInnerStack.Children.Add(minimalRow);
+                UpdatePrefSummary();
+            }
+            modeDim.Btn.Click += (_, __) => SelectIdleMode(0);
+            modeHide.Btn.Click += (_, __) => SelectIdleMode(1);
+            modeMinimal.Btn.Click += (_, __) => SelectIdleMode(2);
 
-            modeDim.Btn.Click += (_, __) =>
+            uint? idleModePointer = null;
+            Windows.Foundation.Point idleModePress = default;
+            int idleModeAxis = 0, idleModePressedChoice = -1, idleModeLastSlideChoice = -1;
+            int IdleModeChoiceAt(double x) => modeHost.ActualWidth > 0
+                ? Math.Clamp((int)(x / modeHost.ActualWidth * 3), 0, 2) : -1;
+            void SlideIdleModeTo(double x)
             {
-                if (!hideAllText) return;
-                hideAllText = false;
-                SetCtrlReveal(true);
-                SyncIdleVisuals(emitPreview: true);
-                UpdatePrefSummary();
+                int choice = IdleModeChoiceAt(x);
+                if (choice >= 0 && choice != idleModeLastSlideChoice)
+                {
+                    idleModeLastSlideChoice = choice;
+                    SelectIdleMode(choice);
+                }
+            }
+            modeInput.PointerPressed += (_, e) =>
+            {
+                var pt = e.GetCurrentPoint(modeInput);
+                if (idleModePointer.HasValue || (e.Pointer.PointerDeviceType == Microsoft.UI.Input.PointerDeviceType.Mouse && !pt.Properties.IsLeftButtonPressed)) return;
+                if (!modeInput.CapturePointer(e.Pointer)) return;
+                idleModePointer = e.Pointer.PointerId;
+                idleModePress = e.GetCurrentPoint(windowSurface).Position;
+                idleModeAxis = 0;
+                idleModeLastSlideChoice = -1;
+                idleModePressedChoice = IdleModeChoiceAt(pt.Position.X);
+                e.Handled = true;
             };
-            modeHide.Btn.Click += (_, __) =>
+            modeInput.PointerMoved += (_, e) =>
             {
-                if (hideAllText) return;
-                hideAllText = true;
-                SetCtrlReveal(false);
-                SyncIdleVisuals(emitPreview: true);
-                UpdatePrefSummary();
+                if (idleModePointer != e.Pointer.PointerId) return;
+                var pt = e.GetCurrentPoint(modeInput).Position;
+                var gPt = e.GetCurrentPoint(windowSurface).Position;
+                double dx = gPt.X - idleModePress.X, dy = gPt.Y - idleModePress.Y;
+                if (idleModeAxis == 0 && Math.Max(Math.Abs(dx), Math.Abs(dy)) > 5)
+                    idleModeAxis = Math.Abs(dx) >= Math.Abs(dy) ? 1 : 2;
+                if (idleModeAxis == 1) SlideIdleModeTo(pt.X);
+                e.Handled = true;
+            };
+            modeInput.PointerReleased += (_, e) =>
+            {
+                if (idleModePointer != e.Pointer.PointerId) return;
+                var pt = e.GetCurrentPoint(modeInput).Position;
+                if (idleModeAxis == 1) SlideIdleModeTo(pt.X);
+                else if (idleModeAxis == 0 && pt.X >= 0 && pt.X <= modeInput.ActualWidth && pt.Y >= 0 && pt.Y <= modeInput.ActualHeight && IdleModeChoiceAt(pt.X) == idleModePressedChoice)
+                    SelectIdleMode(idleModePressedChoice);
+                idleModePointer = null;
+                try { modeInput.ReleasePointerCapture(e.Pointer); } catch { }
+                e.Handled = true;
+            };
+            modeInput.PointerCanceled += (_, e) =>
+            {
+                if (idleModePointer != e.Pointer.PointerId) return;
+                idleModePointer = null;
+                try { modeInput.ReleasePointerCapture(e.Pointer); } catch { }
+                SyncModeThumb(animate: false);
+            };
+            modeInput.PointerCaptureLost += (_, e) =>
+            {
+                if (idleModePointer == e.Pointer.PointerId)
+                {
+                    idleModePointer = null;
+                    SyncModeThumb(animate: false);
+                }
             };
 
             var detailsCard = new Border
@@ -498,6 +551,7 @@ namespace OffWorkWidget.WinUI
             panel.Children.Add(detailsHost);
 
             bool syncingIdleDim = false;
+            syncIdleEmptyWarning = () => SyncIdleVisuals(emitPreview: false);
             syncIdleTextDimFromExternal = (enabled, fallbackOpacity) =>
             {
                 syncingIdleDim = true;

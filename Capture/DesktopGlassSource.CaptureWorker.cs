@@ -358,6 +358,7 @@ internal sealed partial class DesktopGlassSource
 
         var previous = req.Previous;
         bool unchanged = !blackBoxCutout && req.CompareScene && fresh.Success && previous != null && !previous.IsDirectGpu &&
+            fresh.LayoutStamp == previous.LayoutStamp &&
             fresh.Width == previous.Width && fresh.Height == previous.Height &&
             fresh.PixelsBGRA.Length >= byteCount && previous.PixelsBGRA.Length >= byteCount &&
             PixelsEqualFast(fresh.PixelsBGRA.AsSpan(0, byteCount), previous.PixelsBGRA.AsSpan(0, byteCount));

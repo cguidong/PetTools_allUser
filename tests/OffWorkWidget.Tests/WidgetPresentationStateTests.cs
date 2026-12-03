@@ -31,8 +31,8 @@ public sealed class WidgetPresentationStateTests
         var state = new WidgetPresentationState();
 
         Assert.True(state.GetEffectiveStealthMode(s));
-        Assert.False(state.GetEffectiveHideAllText(s));
-        Assert.False(state.IsTextAlwaysHidden(s));
+        Assert.True(state.GetEffectiveHideAllText(s));
+        Assert.True(state.IsTextAlwaysHidden(s));
         Assert.False(state.GetEffectiveShowCoinJar(s));
     }
 
@@ -57,8 +57,8 @@ public sealed class WidgetPresentationStateTests
         Assert.True(state.UseCompactPetlessCard(s));
         Assert.False(state.GetEffectiveShowStatsCard(s));
         Assert.True(state.GetEffectiveStealthMode(s));
-        // Stealth mode overrides hide-all-text preview and suppresses coin jar
-        Assert.False(state.GetEffectiveHideAllText(s));
+        // Pure-ornament hide-all-text preview stays active while Stealth mode suppresses coin jar
+        Assert.True(state.GetEffectiveHideAllText(s));
         Assert.False(state.GetEffectiveShowCoinJar(s));
 
         state.ClearAllPreviews();

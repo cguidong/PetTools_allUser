@@ -278,6 +278,9 @@ namespace OffWorkWidget.WinUI
                 WalkMinutes = walkVal,
                 Topmost = topmost.IsOn,
                 MouseClickThrough = mouseClickThrough.IsOn,
+                AllowScreenCapture = allowScreenCapture?.IsOn ?? current.AllowScreenCapture,
+                DisplayPositions = current.DisplayPositions?.Where(e => e != null && !string.IsNullOrWhiteSpace(e.TopologyKey))
+                    .Select(e => new DisplayPositionEntry { TopologyKey = e.TopologyKey, X = e.X, Y = e.Y }).ToList() ?? new(),
                 StealthClockMode = stealthClock.IsOn,
                 StealthHotkey = stealthHotkeyValue,
                 WelcomeHintDismissed = current.WelcomeHintDismissed,

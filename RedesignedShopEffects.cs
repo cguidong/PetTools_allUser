@@ -441,7 +441,7 @@ public sealed partial class MainWindow
         }
 
         // Present ready background frames immediately on VSync (zero-latency upload, <0.1ms)
-        if ((!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging)
+        if ((!isDragging && !settingsWindowDragging) || !desktopSource.UploadedAtlasThisFrame)
         {
             if (redesignedEffect == 13) magmaRenderer?.TryPresentOnUiThread();
             else if (redesignedEffect is 25 or 26) planetRenderer?.TryPresentOnUiThread();
@@ -1028,7 +1028,7 @@ public sealed partial class MainWindow
             magmaImage.Width = w;
             magmaImage.Height = h;
         }
-        bool allowPresent = (!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging;
+        bool allowPresent = (!isDragging && !settingsWindowDragging) || !desktopSource.UploadedAtlasThisFrame;
         magmaRenderer.StepAndPresent(now, dt, w, h, speed, op, pointer, inside, allowPresent);
     }
 
@@ -1071,7 +1071,7 @@ public sealed partial class MainWindow
                     planetImage.Source = planetRenderer.Bitmap;
             }
         }
-        bool allowPresent = (!isDragging || !desktopSource.UploadedAtlasThisFrame) && !settingsWindowDragging;
+        bool allowPresent = (!isDragging && !settingsWindowDragging) || !desktopSource.UploadedAtlasThisFrame;
         planetRenderer.StepAndRender(now, dt, speed, op, isDragging && dragMoved, allowPresent);
     }
 }

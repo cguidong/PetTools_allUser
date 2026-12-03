@@ -37,6 +37,7 @@ internal interface IWidgetSettingsBridge
     void PingKoi3DFish(int index);
     void OpenWelcomeGuide();
     System.Threading.Tasks.Task ExportBackupAsync(string destinationZipPath);
+    System.Threading.Tasks.Task ExportDiagnosticsAsync(string destinationZipPath);
     System.Threading.Tasks.Task<BackupValidationResult> RestoreBackupAndRestartAsync(string sourceZipPath);
 
     /// <summary>

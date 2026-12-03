@@ -63,7 +63,7 @@ internal sealed partial class Koi3DHungryFishWindow
     IntPtr oldBmp;
     IntPtr dibBits;
     Koi3DAquariumRenderer? soloRenderer;
-    bool isShown;
+    volatile bool isShown;
     bool highResTimerActive;
     bool currentUiDragging;
     double returnLandedAtSec = -1;
@@ -91,8 +91,12 @@ internal sealed partial class Koi3DHungryFishWindow
     readonly SplashDrop[] drops = new SplashDrop[22];
     byte[]? edgeMask;
 
-    internal Koi3DHungryFishWindow()
+    readonly int formationSlot;
+    internal bool IsVisuallyOut => isShown || isFollowActive || isReturningToTank;
+
+    internal Koi3DHungryFishWindow(int formationSlot = 0)
     {
+        this.formationSlot = Math.Clamp(formationSlot, 0, Koi3DHungerPolicy.MaxSimultaneousFollowFish - 1);
         lastTickSec = clock.Elapsed.TotalSeconds;
         overlayThread = new Thread(OverlayThreadMain)
         {
@@ -173,7 +177,7 @@ internal sealed partial class Koi3DHungryFishWindow
                 if (isShown)
                 {
                     SetHighResTimer(true);
-                    int moveFps = Math.Clamp(snap.TargetMoveFps > 0 ? snap.TargetMoveFps : 60, 60, 120);
+                    int moveFps = Math.Clamp(snap.TargetMoveFps > 0 ? snap.TargetMoveFps : 60, 30, 120);
                     double stepSec = 1.0 / moveFps;
                     double nowSec = clock.Elapsed.TotalSeconds;
                     if (nextTickSec <= nowSec - stepSec * 2.0) nextTickSec = nowSec + stepSec;
@@ -275,6 +279,7 @@ internal sealed partial class Koi3DHungryFishWindow
             IntPtr.Zero, IntPtr.Zero, hInst, IntPtr.Zero);
 
         if (hwnd == IntPtr.Zero) return;
+        SyncCaptureExclusionOnWorker();
 
         memDc = CreateCompatibleDC(IntPtr.Zero);
         var bmi = new BITMAPINFOHEADER
@@ -313,6 +318,8 @@ internal sealed partial class Koi3DHungryFishWindow
         // SetWindowPos while pacing full 180KB GDI->DWM ULW_ALPHA bitmap commits to 30fps to avoid
         // layered-over-Acrylic DWM surface contention.
         double rasterInterval = currentUiDragging ? (1.0 / 30.0) : (1.0 / 60.0);
+        SyncCaptureExclusionOnWorker();
+
         bool needPixels = !hasUploadedBitmap || (now - lastRasterSec) >= rasterInterval;
         bool posChanged = dstX != lastPresentedX || dstY != lastPresentedY;
 
@@ -517,11 +524,27 @@ internal sealed partial class Koi3DHungryFishWindow
         if (h != IntPtr.Zero) ShowWindowAsync(h, 0 /* SW_HIDE */);
     }
 
+    bool excludeFromCaptureApplied;
+
+    void SyncCaptureExclusionOnWorker()
+    {
+        if (hwnd == IntPtr.Zero) return;
+        // On Windows 10 full-screen DXGI/GDI capture, MainWindow excludes itself via WDA_EXCLUDEFROMCAPTURE
+        // (0x11) so the glass backdrop sees behind it. Exclude this floating koi overlay as well so DXGI/GDI
+        // never bakes the leaping/returning koi into MainWindow's glass texture as a ghost afterimage.
+        bool wantExclude = (ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled) &&
+            OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041);
+        if (wantExclude == excludeFromCaptureApplied) return;
+        if (SetWindowDisplayAffinity(hwnd, wantExclude ? 0x11u : 0u))
+            excludeFromCaptureApplied = wantExclude;
+    }
+
     void HideOverlayOnWorker()
     {
         if (shutdown || !isShown || hwnd == IntPtr.Zero) return;
         ShowWindow(hwnd, 0 /* SW_HIDE */);
         isShown = false;
+        hasUploadedBitmap = false;
         lastPresentedX = int.MinValue;
         lastPresentedY = int.MinValue;
         SetHighResTimer(false);
@@ -541,6 +564,8 @@ internal sealed partial class Koi3DHungryFishWindow
     void CleanupNativeResourcesOnWorker()
     {
         isShown = false;
+        hasUploadedBitmap = false;
+        excludeFromCaptureApplied = false;
         isReturningToTank = false;
         isFollowActive = false;
         IntPtr h = hwnd;
@@ -632,6 +657,7 @@ internal sealed partial class Koi3DHungryFishWindow
     [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+    [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr hWnd, uint dwAffinity);
     [DllImport("user32.dll")] static extern bool GetCursorPos(out POINT lpPoint);
     [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern IntPtr GetWindow(IntPtr hwnd, uint command);

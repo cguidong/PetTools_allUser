@@ -59,12 +59,12 @@ internal sealed class WidgetPresentationState
     public bool GetEffectiveShowStatsCard(Settings settings) => PreviewShowStatsCard ?? settings.ShowStatsCard;
 
     /// <summary>
-    /// Stealth clock mode always exempts full-text hiding so the clock stays readable.
+    /// Pure-ornament mode ("纯享摆件") hides all text consistently, even when Stealth Clock mode is enabled.
     /// </summary>
     public bool GetEffectiveHideAllText(Settings settings) =>
-        !GetEffectiveStealthMode(settings) && (PreviewIdleTextOpacity.HasValue
+        PreviewIdleTextOpacity.HasValue
             ? PreviewIdleTextOpacity.Value < 0
-            : (settings.IdleTextDimEnabled && settings.HideAllText));
+            : (settings.IdleTextDimEnabled && settings.HideAllText);
 
     public int GetEffectiveIdleTextOpacity(Settings settings) => Math.Clamp(
         (PreviewIdleTextOpacity.HasValue && PreviewIdleTextOpacity.Value >= 0)

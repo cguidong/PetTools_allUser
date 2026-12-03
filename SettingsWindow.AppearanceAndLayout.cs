@@ -184,6 +184,7 @@ namespace OffWorkWidget.WinUI
                     petNoneText.Visibility = isNone ? Visibility.Visible : Visibility.Collapsed;
                     if (!isNone) petThumb.Source = petImages[id];
                     UpdateAppearanceSummary(markDirty: true);
+                    syncIdleEmptyWarning?.Invoke();
                     petThumbShift.TranslateX = IconShift(id);
                     Microsoft.UI.Xaml.Automation.AutomationProperties.SetHelpText(petBtn, "当前：" + PetName(id));
                     pendingPetPreview = id;

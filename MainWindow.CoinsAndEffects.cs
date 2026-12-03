@@ -262,7 +262,7 @@ public sealed partial class MainWindow
             if (!hiddenForFullscreen && IsWindowVisible(hwnd))
             {
                 hiddenForFullscreen = true;
-                koi3DHungryWindow?.Suspend();
+                koi3DHungryWindow?.Suspend(); SuspendExtraHungryWindows();
                 native.Hide();
                 Diag("fullscreen-auto-hide");
             }
@@ -286,7 +286,7 @@ public sealed partial class MainWindow
         effectOnAcPower = acOnline;
         batterySaverLowFps = onBatterySaver || fullscreenBusy;
         if (fullscreenChanged) UpdateActivityRegistration();
-        bool shouldSleep = activitySessionLocked || fullscreenBusy;
+        bool shouldSleep = activitySessionLocked || displayPowerOff || fullscreenBusy;
         if (shouldSleep == windowSleepPaused) return;
         windowSleepPaused = shouldSleep;
         bool pauseWork = shouldSleep || minimalIdleActive;
@@ -297,7 +297,7 @@ public sealed partial class MainWindow
         {
             koi3DRenderer?.CancelBreachApproach();
             koi3DRenderer?.SetHungryFishAway(false);
-            koi3DHungryWindow?.Suspend();
+            koi3DHungryWindow?.Suspend(); SuspendExtraHungryWindows();
             if (!isDragging) desktopSource.Pause();
         }
         else if (!koi3DPausedGlass && IsWindowVisible(hwnd))
@@ -342,7 +342,7 @@ public sealed partial class MainWindow
             throttledDrag,
             pacer.StepDown);
         if (settingsWindowDragging)
-            fps = Math.Min(fps, isHeavySoftware3D ? 15 : 30);
+            fps = Math.Min(fps, isHeavySoftware3D ? 24 : 30);
         if (!effectTierLogged && GlassProfile.Enabled)
         {
             effectTierLogged = true;
@@ -391,7 +391,7 @@ public sealed partial class MainWindow
     void ShowAmbientShopEffectCore(bool celebration)
     {
         if (disposed || exiting || !uiSettings.AnimationsEnabled || !IsWindowVisible(hwnd) || IsIconic(hwnd)) return;
-        if (!celebration && (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused)) return;
+        if (!celebration && (layoutTransitionActive || IsScalePreviewAnimating || windowSleepPaused || (startupSafeModeActive && !shopEffectPreview.HasValue))) return;
         int selectedEffect = celebration ? 17 : shopEffectPreview ?? privacy.SelectedEffect;
         bool selectionChanged = ambientEffectKind != selectedEffect;
         bool preview = !celebration && ambientPreviewPending && ambientEffectKind == selectedEffect;

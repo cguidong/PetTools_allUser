@@ -222,12 +222,14 @@ public sealed partial class MainWindow
         {
             if (coinJarVisualHost != null)
             {
-                if (!animOn)
+                if (!animOn || !coinBankButton.IsLoaded)
                 {
                     if (coinJarVisualHost.OpacityTransition != null) coinJarVisualHost.OpacityTransition = null;
                 }
                 else if (coinJarVisualHost.OpacityTransition == null || coinJarVisualHost.OpacityTransition.Duration != subDur)
-                    coinJarVisualHost.OpacityTransition = new ScalarTransition { Duration = subDur };
+                {
+                    try { coinJarVisualHost.OpacityTransition = new ScalarTransition { Duration = subDur }; } catch { }
+                }
                 coinJarVisualHost.Opacity = awake ? 1 : 0;
             }
             coinBankButton.IsHitTestVisible = awake;
@@ -380,7 +382,7 @@ public sealed partial class MainWindow
     double WidgetLogicalHeight => 190;
 
     bool? previewShowCoinJar { get => presentation.PreviewShowCoinJar; set => presentation.PreviewShowCoinJar = value; }
-    bool EffectiveShowCoinJar => presentation.GetEffectiveShowCoinJar(settings);
+    bool EffectiveShowCoinJar => !startupSafeModeActive && presentation.GetEffectiveShowCoinJar(settings);
 
     void PreviewShowCoinJar(bool? show)
     {
@@ -419,6 +421,7 @@ public sealed partial class MainWindow
         if (!settings.MouseClickThrough) hoverDragArmed = false;
         ApplyWidgetSize();
         ApplyMouseClickThrough();
+        desktopSource?.ApplyAllowScreenCapture(settings.AllowScreenCapture);
         ApplyStealthHotkey();
         UpdateHoverDragMonitor();
         CloseReminderPopup();

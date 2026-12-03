@@ -12,6 +12,38 @@ internal static class Koi3DHungerPolicy
             : hungryHours >= ReminderStartHours(followHours) ? Koi3DHungryMode.BreachJump
             : Koi3DHungryMode.None;
 
+    internal const int MaxSimultaneousFollowFish = 6;
+
+    internal static double SlotReminderStartHours(int slotIndex, double followHours)
+        => Math.Max(0, slotIndex) * Math.Max(0, followHours) + ReminderStartHours(followHours);
+
+    internal static double SlotFollowStartHours(int slotIndex, double followHours)
+        => (Math.Max(0, slotIndex) + 1) * Math.Max(0, followHours);
+
+    internal static Koi3DHungryMode SlotModeAt(int slotIndex, double hungryHours, double followHours, bool enabled = true)
+    {
+        if (!enabled || slotIndex < 0 || slotIndex >= MaxSimultaneousFollowFish || followHours <= 0)
+            return Koi3DHungryMode.None;
+        if (hungryHours >= SlotFollowStartHours(slotIndex, followHours))
+            return Koi3DHungryMode.FollowCursor;
+        if (hungryHours >= SlotReminderStartHours(slotIndex, followHours))
+            return Koi3DHungryMode.BreachJump;
+        return Koi3DHungryMode.None;
+    }
+
+    internal static int ActiveSlotCount(double hungryHours, double followHours, int availableFishCount, bool enabled = true)
+    {
+        if (!enabled || followHours <= 0 || availableFishCount <= 0) return 0;
+        int cap = Math.Clamp(availableFishCount, 0, MaxSimultaneousFollowFish);
+        int count = 0;
+        for (int i = 0; i < cap; i++)
+        {
+            if (SlotModeAt(i, hungryHours, followHours, enabled) != Koi3DHungryMode.None)
+                count++;
+        }
+        return count;
+    }
+
     internal static double JumpIntervalSeconds(double sample) => 180 + Math.Clamp(sample, 0, 1) * 120;
 }
 

@@ -629,6 +629,7 @@ namespace OffWorkWidget.WinUI
                         {
                             if (privacy.SelectedEffect != effect) await privacy.WriteAsync(writer => writer.SelectEffect(effect));
                             if (windowClosed || rev != selectionRevision || selectedIndex != index) return;
+                            syncIdleEmptyWarning?.Invoke();
                             bridge.PreviewShopEffect(null);
                             SetNotice("");
                         }

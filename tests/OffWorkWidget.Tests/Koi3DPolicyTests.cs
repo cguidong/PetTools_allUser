@@ -44,4 +44,33 @@ public sealed class Koi3DPolicyTests
         batch.RecordLargeFishMeal();
         Assert.True(batch.CanSmallFishEat(singleFishMode: true, foodAge: 0.1f));
     }
+
+    [Fact]
+    public void ProgressiveMultiFishBreakoutFollowsHourlyScheduleUpToSix()
+    {
+        // With followHours = 2:
+        // Fish 0: 1h breach, 2h follow
+        // Fish 1: 3h breach, 4h follow
+        // Fish 2: 5h breach, 6h follow
+        // ...
+        // Fish 5: 11h breach, 12h follow (max 6)
+        Assert.Equal(Koi3DHungryMode.None, Koi3DHungerPolicy.SlotModeAt(0, 0.5, 2));
+        Assert.Equal(Koi3DHungryMode.BreachJump, Koi3DHungerPolicy.SlotModeAt(0, 1.0, 2));
+        Assert.Equal(Koi3DHungryMode.FollowCursor, Koi3DHungerPolicy.SlotModeAt(0, 2.0, 2));
+
+        Assert.Equal(Koi3DHungryMode.None, Koi3DHungerPolicy.SlotModeAt(1, 2.5, 2));
+        Assert.Equal(Koi3DHungryMode.BreachJump, Koi3DHungerPolicy.SlotModeAt(1, 3.0, 2));
+        Assert.Equal(Koi3DHungryMode.FollowCursor, Koi3DHungerPolicy.SlotModeAt(1, 4.0, 2));
+
+        Assert.Equal(Koi3DHungryMode.BreachJump, Koi3DHungerPolicy.SlotModeAt(5, 11.0, 2));
+        Assert.Equal(Koi3DHungryMode.FollowCursor, Koi3DHungerPolicy.SlotModeAt(5, 12.0, 2));
+        Assert.Equal(Koi3DHungryMode.None, Koi3DHungerPolicy.SlotModeAt(6, 20.0, 2));
+
+        Assert.Equal(1, Koi3DHungerPolicy.ActiveSlotCount(2.0, 2, availableFishCount: 6));
+        Assert.Equal(2, Koi3DHungerPolicy.ActiveSlotCount(3.0, 2, availableFishCount: 6));
+        Assert.Equal(2, Koi3DHungerPolicy.ActiveSlotCount(4.0, 2, availableFishCount: 6));
+        Assert.Equal(6, Koi3DHungerPolicy.ActiveSlotCount(12.0, 2, availableFishCount: 10));
+        Assert.Equal(3, Koi3DHungerPolicy.ActiveSlotCount(12.0, 2, availableFishCount: 3));
+        Assert.Equal(0, Koi3DHungerPolicy.ActiveSlotCount(12.0, 2, availableFishCount: 6, enabled: false));
+    }
 }

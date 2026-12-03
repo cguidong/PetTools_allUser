@@ -219,12 +219,12 @@ internal static class SettingsSwitchStyle
             var root = (FrameworkElement)VisualTreeHelper.GetChild(toggle, 0);
             Detach();
             rootEl = root;
-            knob = root.FindName("SwitchKnob") as FrameworkElement;
+            knob = root.FindName("CustomSwitchKnob") as FrameworkElement;
             knobVisual = root.FindName("KnobVisual") as FrameworkElement;
             whiteKnob = root.FindName("WhiteKnob") as FrameworkElement;
             glassKnob = root.FindName("GlassKnob") as FrameworkElement;
             knobShadow = root.FindName("KnobShadow") as FrameworkElement;
-            track = root.FindName("SwitchKnobBounds") as Microsoft.UI.Xaml.Shapes.Rectangle;
+            track = root.FindName("CustomSwitchTrack") as Microsoft.UI.Xaml.Shapes.Rectangle;
             root.AddHandler(UIElement.PointerPressedEvent, pressedHandler, true);
             root.AddHandler(UIElement.PointerMovedEvent, movedHandler, true);
             root.AddHandler(UIElement.PointerReleasedEvent, releasedHandler, true);
@@ -251,7 +251,7 @@ internal static class SettingsSwitchStyle
         };
         toggle.Unloaded += (_, __) => Detach();
         toggle.Loaded += (_, __) => EnsureAttached(forceReattach: true);
-        toggle.SizeChanged += (_, __) => { if (rootEl == null && toggle.ActualWidth > 0) EnsureAttached(); };
+        toggle.SizeChanged += (_, __) => { if (rootEl == null && toggle.ActualWidth > 0) EnsureAttached(); else if (rootEl != null && !dragging) ApplyVisuals(animate: false); };
         toggle.PointerEntered += (_, __) => { if (rootEl == null) EnsureAttached(); EnsureGlassBrush(); };
         return toggle;
     }
@@ -279,19 +279,16 @@ internal static class SettingsSwitchStyle
           <VisualState x:Name="On" />
         </VisualStateGroup>
       </VisualStateManager.VisualStateGroups>
-      <Grid x:Name="SwitchAreaGrid" Height="24" VerticalAlignment="Center" Background="Transparent" Control.IsTemplateFocusTarget="True">
+      <Grid x:Name="CustomSwitchArea" Width="54" Height="24" VerticalAlignment="Center" Background="Transparent" Control.IsTemplateFocusTarget="True">
         <Border x:Name="OuterBorder" Width="54" Height="24" CornerRadius="12" Background="{ThemeResource SettingsSwitchOff}" />
-        <Rectangle x:Name="SwitchKnobBounds" Width="54" Height="24" RadiusX="12" RadiusY="12" Fill="#FF34C759" Opacity="0" />
-        <Grid x:Name="SwitchKnob" Width="34" Height="24" HorizontalAlignment="Left">
+        <Rectangle x:Name="CustomSwitchTrack" Width="54" Height="24" RadiusX="12" RadiusY="12" Fill="#FF34C759" Opacity="0" />
+        <Grid x:Name="CustomSwitchKnob" Width="34" Height="24" HorizontalAlignment="Left">
           <Grid x:Name="KnobVisual" Width="30" Height="20">
             <Border x:Name="KnobShadow" CornerRadius="10" Background="#18000000" Margin="0,1,0,-1" />
             <Border x:Name="GlassKnob" CornerRadius="10" Opacity="0" />
             <Border x:Name="WhiteKnob" CornerRadius="10" Background="White" />
           </Grid>
         </Grid>
-        <Thumb x:Name="SwitchThumb" IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw">
-          <Thumb.Template><ControlTemplate TargetType="Thumb"><Rectangle Fill="Transparent" /></ControlTemplate></Thumb.Template>
-        </Thumb>
       </Grid>
     </Grid>
   </ControlTemplate>

@@ -63,6 +63,8 @@ namespace OffWorkWidget
         public int PayDay = 10;
         public bool Topmost = true;
         public bool MouseClickThrough = false;
+        public bool AllowScreenCapture = false;
+        public System.Collections.Generic.List<DisplayPositionEntry> DisplayPositions = new();
         public bool StealthClockMode = false;
         public string StealthHotkey = "Ctrl+Shift+H";
         public bool CustomGoalEnabled = false;

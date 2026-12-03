@@ -415,10 +415,13 @@ namespace OffWorkWidget.WinUI
             };
             body.Children.Add(backupSection);
 
-            // Contact Author card at the bottom of About
+            // Contact Author card at the bottom of About (with compact diagnostic log export)
             body.Children.Add(new Border { Height = 1, Background = dividerBrush, Opacity = 0.55, IsHitTestVisible = false });
             var contactStack = new StackPanel { Spacing = 8 };
-            var contactHeader = new StackPanel { Spacing = 2 };
+            var contactHeaderRow = new Grid { ColumnSpacing = 10 };
+            contactHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            contactHeaderRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            var contactHeader = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
             contactHeader.Children.Add(new TextBlock
             {
                 Text = "联系作者", FontSize = 13, FontFamily = AppTypography.Ui,
@@ -427,10 +430,78 @@ namespace OffWorkWidget.WinUI
             });
             contactHeader.Children.Add(new TextBlock
             {
-                Text = "有建议、定制想法或遇到问题，欢迎随时来信", FontSize = 11.5, Foreground = subInkBrush,
-                TextWrapping = TextWrapping.Wrap, IsTextScaleFactorEnabled = false
+                Text = "反馈问题或建议欢迎来信", FontSize = 11.5, Foreground = subInkBrush,
+                TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis,
+                IsTextScaleFactorEnabled = false
             });
-            contactStack.Children.Add(contactHeader);
+            contactHeaderRow.Children.Add(contactHeader);
+
+            var exportDiagBtn = MakeBackupActionButton("导出日志");
+            exportDiagBtn.MinWidth = 72;
+            ToolTipService.SetToolTip(exportDiagBtn, "导出脱敏运行日志（不含薪资与隐私）");
+            var diagStatus = new TextBlock
+            {
+                FontSize = 11.5, LineHeight = 18, Foreground = accentBlue,
+                TextWrapping = TextWrapping.NoWrap, TextTrimming = TextTrimming.CharacterEllipsis,
+                Visibility = Visibility.Collapsed, IsTextScaleFactorEnabled = false
+            };
+            var diagStatusTimer = DispatcherQueue.CreateTimer();
+            diagStatusTimer.IsRepeating = false;
+            void ClearDiagStatus()
+            {
+                diagStatusTimer.Stop();
+                if (windowClosed) return;
+                diagStatus.Visibility = Visibility.Collapsed;
+                diagStatus.Text = "";
+            }
+            diagStatusTimer.Tick += (_, __) => ClearDiagStatus();
+            void ShowDiagStatus(string text, bool isError)
+            {
+                if (windowClosed) return;
+                diagStatusTimer.Stop();
+                diagStatus.Foreground = isError ? updateErrorInkBrush : accentBlue;
+                diagStatus.Text = text;
+                diagStatus.Visibility = Visibility.Visible;
+                diagStatusTimer.Interval = TimeSpan.FromMilliseconds(isError ? 5000 : 3500);
+                diagStatusTimer.Start();
+            }
+            HiddenForReuse += ClearDiagStatus;
+            Closed += (_, __) => { diagStatusTimer.Stop(); HiddenForReuse -= ClearDiagStatus; };
+            bool diagBusy = false;
+            exportDiagBtn.Click += async (_, __) =>
+            {
+                if (diagBusy || windowClosed) return;
+                PopSpringElement(exportDiagBtn);
+                diagBusy = true;
+                exportDiagBtn.IsEnabled = false;
+                try
+                {
+                    var picker = new Windows.Storage.Pickers.FileSavePicker
+                    {
+                        SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.Desktop,
+                        SuggestedFileName = "YouPan-Diagnostics-" + DateTime.Now.ToString("yyyyMMdd-HHmm", CultureInfo.InvariantCulture)
+                    };
+                    picker.FileTypeChoices.Add("有盼诊断日志", new List<string> { ".zip" });
+                    WinRT.Interop.InitializeWithWindow.Initialize(picker, hwnd);
+                    var file = await picker.PickSaveFileAsync();
+                    if (file == null || windowClosed) return;
+                    await bridge.ExportDiagnosticsAsync(file.Path);
+                    ShowDiagStatus("✓ 已导出脱敏日志（不含隐私）", isError: false);
+                }
+                catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex))
+                {
+                    ShowDiagStatus("导出诊断失败：" + ex.Message, isError: true);
+                }
+                finally
+                {
+                    diagBusy = false;
+                    if (!windowClosed) exportDiagBtn.IsEnabled = true;
+                }
+            };
+            Grid.SetColumn(exportDiagBtn, 1);
+            contactHeaderRow.Children.Add(exportDiagBtn);
+            contactStack.Children.Add(contactHeaderRow);
+            contactStack.Children.Add(diagStatus);
 
             const string authorEmail = "hi@youpan.dpdns.org";
             var emailRow = new Grid { ColumnSpacing = 8 };

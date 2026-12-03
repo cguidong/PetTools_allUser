@@ -52,7 +52,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             bool anyBigFlee = false;
             for (int bi = 0; bi < bigKois.Count; bi++)
             {
-                if (bi == HungryFishIndex && hungryFishAway) continue;
+                if (IsBigKoiAway(bi)) continue;
                 var bk = bigKois[bi];
                 Vector3 fromBig = f.Pos - bk.Pos;
                 float dB = fromBig.Length();
@@ -336,7 +336,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             Vector3 rootPos = new(blade.World.M41 * plantXScale, blade.World.M42 + blade.Height * 0.45f, blade.World.M43);
             for (int ki = 0; ki < bigKois.Count; ki++)
             {
-                if (ki == HungryFishIndex && hungryFishAway) continue;
+                if (IsBigKoiAway(ki)) continue;
                 var k = bigKois[ki];
                 float d2 = Vector3.DistanceSquared(k.Pos, rootPos);
                 if (d2 < 3.4f)

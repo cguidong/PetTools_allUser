@@ -395,6 +395,33 @@ internal sealed partial class DesktopGlassSource : IDisposable
         RequestFrame();
     }
 
+    internal void ApplyAllowScreenCapture(bool allow)
+    {
+        if (ScreenCaptureExperiment.UserAllowScreenCapture == allow) return;
+        ScreenCaptureExperiment.UserAllowScreenCapture = allow;
+        if (disposed || handle == IntPtr.Zero) return;
+        lock (ScreenCaptureExperiment.RemoteGate)
+        {
+            if (allow)
+            {
+                ScreenCaptureExperiment.RemoteEnabled = false;
+                ScreenCaptureExperiment.AffinityReady = false;
+                SetWindowDisplayAffinity(handle, 0);
+                SyncWin10TimerPrecision(false);
+            }
+        }
+        if (allow)
+        {
+            _ = Task.Run(() => { try { ScreenCaptureExperiment.Release(); } catch { } });
+        }
+        else
+        {
+            ReapplyCaptureAffinity(forceCycle: false);
+        }
+        hasCapturedSceneStamp = false;
+        if (IsActive && !paused && !inFlight) Capture();
+    }
+
     internal void ReapplyCaptureAffinity(bool forceCycle = false)
     {
         if (disposed || handle == IntPtr.Zero) return;
@@ -499,9 +526,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
     internal void UpdateRemoteBackdrop(bool triggerCapture = true)
     {
         if (disposed || !IsActive || Environment.TickCount64 < nextOverlayCheck) return;
-        // Packaged apps use per-window sampling; do not hide the widget from
-        // screenshots when a remote-control overlay appears on Windows 11 either.
-        if (StoreEnvironment.IsPackaged && !ScreenCaptureExperiment.ForceTest) return;
+        // Packaged apps or users who explicitly enabled AllowScreenCapture stay visible to screenshots.
+        if ((StoreEnvironment.IsPackaged || ScreenCaptureExperiment.UserAllowScreenCapture) && !ScreenCaptureExperiment.ForceTest) return;
         // On Windows 10: automatically switch to borderless visible mode while Sunlogin/ToDesk/RDP is active,
         // and switch back to ultra-fast GPU DXGI when remote control disconnects.
         // Probe off the UI thread so EnumWindows/process queries never hitch the UI message pump.

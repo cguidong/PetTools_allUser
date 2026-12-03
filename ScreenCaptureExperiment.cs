@@ -14,10 +14,11 @@ internal static class ScreenCaptureExperiment
     internal static readonly bool ForceTest = Environment.GetEnvironmentVariable("OFFWORKWIDGET_SCREEN_CAPTURE_TEST") == "1";
     internal static volatile bool Win10RemoteVisible;
     internal static volatile bool Win10BlackBoxDetected;
+    internal static volatile bool UserAllowScreenCapture;
     // Desktop duplication requires excluding our HWND to avoid sampling ourselves.
-    // Store users must be able to screenshot the widget on both Windows 10 and 11.
-    internal static bool PreferScreenCapture => IsWin10 && !StoreEnvironment.IsPackaged;
-    internal static bool Enabled => (ForceTest || PreferScreenCapture) && !Win10RemoteVisible && !Win10BlackBoxDetected;
+    // Store users (and users who explicitly enable AllowScreenCapture) stay visible to screenshots.
+    internal static bool PreferScreenCapture => IsWin10 && !StoreEnvironment.IsPackaged && !UserAllowScreenCapture;
+    internal static bool Enabled => (ForceTest || PreferScreenCapture) && !Win10RemoteVisible && !Win10BlackBoxDetected && !UserAllowScreenCapture;
     internal static readonly object RemoteGate = new();
     internal static volatile bool RemoteEnabled;
     internal static bool AffinityReady;

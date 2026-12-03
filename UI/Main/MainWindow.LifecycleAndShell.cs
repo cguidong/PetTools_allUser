@@ -47,6 +47,11 @@ public sealed partial class MainWindow
                 UpdateRenderViewport();
                 desktopSource.Capture();
             }
+            else
+            {
+                RestorePositionForCurrentTopology();
+                EnsureWidgetOnScreen();
+            }
             RememberWindowPosition();
             Save();
             ClearTransparentHostBackground();
@@ -80,6 +85,7 @@ public sealed partial class MainWindow
                 UpdateHoverDragMonitor();
                 Diag("startup-reveal-done");
                 CheckShowJustUpdatedToast();
+                CheckShowSafeModeToast();
                 CheckShowFirstLaunchGuide();
             }
 
@@ -140,6 +146,8 @@ public sealed partial class MainWindow
         guide.Activate();
     }
 
+    DispatcherQueueTimer? justUpdatedHideTimer, justUpdatedRemoveTimer;
+
     void CheckShowJustUpdatedToast()
     {
         if (disposed || exiting) return;
@@ -178,20 +186,202 @@ public sealed partial class MainWindow
         };
         surface.Children.Add(pill);
         DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) pill.Opacity = 1; });
-        var hideTimer = DispatcherQueue.CreateTimer();
-        hideTimer.Interval = TimeSpan.FromMilliseconds(3800);
-        hideTimer.IsRepeating = false;
-        hideTimer.Tick += (_, __) =>
+        justUpdatedHideTimer?.Stop();
+        justUpdatedRemoveTimer?.Stop();
+        justUpdatedHideTimer = DispatcherQueue.CreateTimer();
+        justUpdatedHideTimer.Interval = TimeSpan.FromMilliseconds(3800);
+        justUpdatedHideTimer.IsRepeating = false;
+        justUpdatedHideTimer.Tick += (_, __) =>
         {
+            justUpdatedHideTimer = null;
             if (disposed || exiting) return;
             pill.Opacity = 0;
-            var rmTimer = DispatcherQueue.CreateTimer();
-            rmTimer.Interval = TimeSpan.FromMilliseconds(320);
-            rmTimer.IsRepeating = false;
-            rmTimer.Tick += (_, __) => { if (!disposed && !exiting) try { surface.Children.Remove(pill); } catch { } };
-            rmTimer.Start();
+            justUpdatedRemoveTimer?.Stop();
+            justUpdatedRemoveTimer = DispatcherQueue.CreateTimer();
+            justUpdatedRemoveTimer.Interval = TimeSpan.FromMilliseconds(320);
+            justUpdatedRemoveTimer.IsRepeating = false;
+            justUpdatedRemoveTimer.Tick += (_, __) =>
+            {
+                justUpdatedRemoveTimer = null;
+                if (!disposed && !exiting) try { surface.Children.Remove(pill); } catch { }
+            };
+            justUpdatedRemoveTimer.Start();
         };
-        hideTimer.Start();
+        justUpdatedHideTimer.Start();
+    }
+
+    DispatcherQueueTimer? safeModeToastHideTimer, safeModeToastRemoveTimer;
+    DispatcherQueueTimer? clickThroughToastHideTimer, clickThroughToastRemoveTimer;
+    Border? activeClickThroughToast;
+
+    void DismissClickThroughHintToast()
+    {
+        clickThroughToastHideTimer?.Stop();
+        clickThroughToastHideTimer = null;
+        clickThroughToastRemoveTimer?.Stop();
+        clickThroughToastRemoveTimer = null;
+        if (activeClickThroughToast != null)
+        {
+            var prev = activeClickThroughToast;
+            activeClickThroughToast = null;
+            try { surface.Children.Remove(prev); } catch { }
+        }
+    }
+
+    void ShowClickThroughHintToast()
+    {
+        if (disposed || exiting) return;
+        clickThroughToastHideTimer?.Stop();
+        clickThroughToastRemoveTimer?.Stop();
+        if (activeClickThroughToast != null)
+        {
+            try { surface.Children.Remove(activeClickThroughToast); } catch { }
+            activeClickThroughToast = null;
+        }
+        bool dark = surface.RequestedTheme == ElementTheme.Dark;
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(10, 4, 10, 4),
+            Margin = new Thickness(0, 10, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(220, 32, 34, 40) : Windows.UI.Color.FromArgb(232, 250, 251, 253)),
+            BorderBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(44, 255, 255, 255) : Windows.UI.Color.FromArgb(28, 0, 0, 0)),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
+            Opacity = 0,
+            OpacityTransition = uiSettings.AnimationsEnabled ? new ScalarTransition { Duration = TimeSpan.FromMilliseconds(220) } : null,
+            Child = new TextBlock
+            {
+                Text = "已开启穿透 · 悬停或托盘图标可恢复", FontFamily = AppTypography.Ui, FontSize = 11,
+                FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+                Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(240, 244, 245, 248) : Windows.UI.Color.FromArgb(235, 28, 30, 36)),
+                VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.NoWrap,
+                IsTextScaleFactorEnabled = false
+            }
+        };
+        activeClickThroughToast = pill;
+        surface.Children.Add(pill);
+        DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting && ReferenceEquals(activeClickThroughToast, pill)) pill.Opacity = 1; });
+        clickThroughToastHideTimer = DispatcherQueue.CreateTimer();
+        clickThroughToastHideTimer.Interval = TimeSpan.FromMilliseconds(3200);
+        clickThroughToastHideTimer.IsRepeating = false;
+        clickThroughToastHideTimer.Tick += (_, __) =>
+        {
+            clickThroughToastHideTimer = null;
+            if (disposed || exiting || !ReferenceEquals(activeClickThroughToast, pill)) return;
+            pill.Opacity = 0;
+            clickThroughToastRemoveTimer = DispatcherQueue.CreateTimer();
+            clickThroughToastRemoveTimer.Interval = TimeSpan.FromMilliseconds(260);
+            clickThroughToastRemoveTimer.IsRepeating = false;
+            clickThroughToastRemoveTimer.Tick += (_, __) =>
+            {
+                clickThroughToastRemoveTimer = null;
+                if (!disposed && !exiting && ReferenceEquals(activeClickThroughToast, pill))
+                {
+                    try { surface.Children.Remove(pill); } catch { }
+                    activeClickThroughToast = null;
+                }
+            };
+            clickThroughToastRemoveTimer.Start();
+        };
+        clickThroughToastHideTimer.Start();
+    }
+
+    void CheckShowSafeModeToast()
+    {
+        if (disposed || exiting || !startupSafeModeActive) return;
+        bool dark = surface.RequestedTheme == ElementTheme.Dark;
+        var pillStack = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, VerticalAlignment = VerticalAlignment.Center };
+        pillStack.Children.Add(new TextBlock
+        {
+            Text = "已进入安全模式（临时关闭金币罐与特效）", FontFamily = AppTypography.Ui, FontSize = 11,
+            FontWeight = Microsoft.UI.Text.FontWeights.Normal,
+            Foreground = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(245, 253, 224, 71) : Windows.UI.Color.FromArgb(240, 161, 98, 7)),
+            VerticalAlignment = VerticalAlignment.Center, IsTextScaleFactorEnabled = false
+        });
+        var pill = new Border
+        {
+            CornerRadius = new CornerRadius(12),
+            Padding = new Thickness(10, 4, 10, 4),
+            Margin = new Thickness(0, 10, 0, 0),
+            HorizontalAlignment = HorizontalAlignment.Center,
+            VerticalAlignment = VerticalAlignment.Top,
+            Background = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(225, 32, 34, 40) : Windows.UI.Color.FromArgb(235, 254, 252, 232)),
+            BorderBrush = new SolidColorBrush(dark ? Windows.UI.Color.FromArgb(60, 253, 224, 71) : Windows.UI.Color.FromArgb(48, 202, 138, 4)),
+            BorderThickness = new Thickness(1),
+            IsHitTestVisible = false,
+            Opacity = 1,
+            Child = pillStack
+        };
+        surface.Children.Add(pill);
+        safeModeToastHideTimer?.Stop();
+        safeModeToastRemoveTimer?.Stop();
+        safeModeToastHideTimer = DispatcherQueue.CreateTimer();
+        safeModeToastHideTimer.Interval = TimeSpan.FromMilliseconds(5500);
+        safeModeToastHideTimer.IsRepeating = false;
+        safeModeToastHideTimer.Tick += (_, __) =>
+        {
+            safeModeToastHideTimer = null;
+            if (disposed || exiting) return;
+            pill.Opacity = 0;
+            safeModeToastRemoveTimer = DispatcherQueue.CreateTimer();
+            safeModeToastRemoveTimer.Interval = TimeSpan.FromMilliseconds(260);
+            safeModeToastRemoveTimer.IsRepeating = false;
+            safeModeToastRemoveTimer.Tick += (_, __) =>
+            {
+                safeModeToastRemoveTimer = null;
+                if (!disposed && !exiting) try { surface.Children.Remove(pill); } catch { }
+            };
+            safeModeToastRemoveTimer.Start();
+        };
+        safeModeToastHideTimer.Start();
+    }
+
+    string GetCurrentDisplayTopologyKey()
+    {
+        try
+        {
+            var areas = DisplayArea.FindAll();
+            if (areas == null || areas.Count == 0) return "";
+            var rects = new System.Collections.Generic.List<(int X, int Y, int Width, int Height)>(areas.Count);
+            for (int i = 0; i < areas.Count; i++)
+            {
+                var b = areas[i].OuterBounds;
+                rects.Add((b.X, b.Y, b.Width, b.Height));
+            }
+            return DisplayTopologyPositionPolicy.BuildTopologyKey(rects);
+        }
+        catch
+        {
+            return "";
+        }
+    }
+
+    void RecordCurrentTopologyPosition(double x, double y)
+    {
+        if (x == -1 && y == -1) return;
+        string key = GetCurrentDisplayTopologyKey();
+        if (string.IsNullOrEmpty(key)) return;
+        settings.DisplayPositions ??= new();
+        DisplayTopologyPositionPolicy.UpsertPosition(settings.DisplayPositions, key, x, y);
+    }
+
+    void RestorePositionForCurrentTopology()
+    {
+        if (disposed || exiting || isDragging) return;
+        string key = GetCurrentDisplayTopologyKey();
+        if (string.IsNullOrEmpty(key)) return;
+        if (!DisplayTopologyPositionPolicy.TryGetPosition(settings.DisplayPositions, key, out double savedX, out double savedY))
+            return;
+        int tx = (int)Math.Round(savedX);
+        int ty = (int)Math.Round(savedY);
+        var pos = native.Position;
+        if (pos.X == tx && pos.Y == ty) return;
+        native.Move(new PointInt32(tx, ty));
+        settings.X = tx;
+        settings.Y = ty;
     }
 
     void HideSalary() { if (exiting || disposed) return; salaryPrivacy.Hide(settings); Refresh(); }
@@ -220,6 +410,11 @@ public sealed partial class MainWindow
         if (disposed) return;
         nextSessionRegistrationAttempt = elapsed.Elapsed.TotalSeconds + 5;
         sessionNotificationRegistered = WTSRegisterSessionNotification(hwnd, 0);
+        if (displayPowerNotifyHandle == IntPtr.Zero && hwnd != IntPtr.Zero)
+        {
+            Guid consoleDisplayGuid = new("6FE69556-704A-47A0-8F24-C28D936FDA47"); // GUID_CONSOLE_DISPLAY_STATE
+            displayPowerNotifyHandle = RegisterPowerSettingNotification(hwnd, ref consoleDisplayGuid, 0);
+        }
     }
 
     void OnLayoutHitTest(object? sender, WinUIEx.Messaging.WindowMessageEventArgs args)
@@ -389,7 +584,11 @@ public sealed partial class MainWindow
                     surfaceClipBounds = null;
                     UpdateRenderViewport();
                 }
-                if (displayOrDwmChanged) EnsureWidgetOnScreen();
+                if (displayOrDwmChanged)
+                {
+                    RestorePositionForCurrentTopology();
+                    EnsureWidgetOnScreen();
+                }
             });
             return;
         }
@@ -405,7 +604,7 @@ public sealed partial class MainWindow
                     if (disposed || exiting) return;
                     koi3DRenderer?.CancelBreachApproach();
                     koi3DRenderer?.SetHungryFishAway(false);
-                    koi3DHungryWindow?.Suspend();
+                    koi3DHungryWindow?.Suspend(); SuspendExtraHungryWindows();
                     SyncMusicMonitorSleepState(true);
                     desktopSource.Pause();
                 });
@@ -436,6 +635,27 @@ public sealed partial class MainWindow
                 {
                     if (!disposed && !exiting) UpdateWindowSleepState(force: true);
                 });
+            }
+            else if (powerEvent == 0x8013 /* PBT_POWERSETTINGCHANGE */ && args.Message.LParam != IntPtr.Zero)
+            {
+                try
+                {
+                    var guid = Marshal.PtrToStructure<Guid>(args.Message.LParam);
+                    if (guid == GuidConsoleDisplayState && Marshal.ReadInt32(args.Message.LParam, 16) >= 4)
+                    {
+                        bool nextOff = Marshal.ReadInt32(args.Message.LParam, 20) == 0;
+                        if (nextOff != displayPowerOff)
+                        {
+                            displayPowerOff = nextOff;
+                            Diag("display-power-off=" + nextOff);
+                            DispatcherQueue.TryEnqueue(() =>
+                            {
+                                if (!disposed && !exiting) UpdateWindowSleepState(force: true);
+                            });
+                        }
+                    }
+                }
+                catch { }
             }
             return;
         }
@@ -479,6 +699,14 @@ public sealed partial class MainWindow
     [DllImport("wtsapi32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)] static extern bool WTSUnRegisterSessionNotification(IntPtr window);
 
+    static readonly Guid GuidConsoleDisplayState = new("6FE69556-704A-47A0-8F24-C28D936FDA47");
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern IntPtr RegisterPowerSettingNotification(IntPtr hRecipient, ref Guid PowerSettingGuid, uint Flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)] static extern bool UnregisterPowerSettingNotification(IntPtr Handle);
+
     void OpenSettings()
     {
         if (exiting || disposed) return;
@@ -509,6 +737,7 @@ public sealed partial class MainWindow
         SetPetAnimationsDragPaused(isDragging || settingsWindowDragging || windowSleepPaused || minimalIdleActive);
         desktopSource.SetAuxiliaryWindowDrag(settingsWindowDragging, auxDragCoordinator.ActiveDraggedWindowHandle);
         koi3DHungryWindow?.SetUiDragging(auxDragCoordinator.IsAnyDragActive);
+        SetExtraHungryWindowsUiDragging(auxDragCoordinator.IsAnyDragActive);
         UpdateActivityRegistration();
     }
 
@@ -650,7 +879,7 @@ public sealed partial class MainWindow
         settingsBuildTimer?.Stop();
         settingsBuild?.Dispose(); settingsBuild = null;
         try { welcomeGuideWindow?.Close(); } catch { } welcomeGuideWindow = null;
-        koi3DHungryWindow?.Shutdown(); koi3DHungryWindow = null;
+        koi3DHungryWindow?.Shutdown(); koi3DHungryWindow = null; ShutdownExtraHungryWindows();
         CloseReminderPopup();
         reminderPetActive = false; pendingReminders = reminderDue = 0;
 
@@ -670,6 +899,16 @@ public sealed partial class MainWindow
         pendingScalePreview = null;
         walkTimer?.Stop();
         smokeTimer?.Stop();
+        startupGuardHealthyTimer?.Stop(); startupGuardHealthyTimer = null;
+        safeModeToastHideTimer?.Stop(); safeModeToastHideTimer = null;
+        safeModeToastRemoveTimer?.Stop(); safeModeToastRemoveTimer = null;
+        clickThroughToastHideTimer?.Stop(); clickThroughToastHideTimer = null;
+        clickThroughToastRemoveTimer?.Stop(); clickThroughToastRemoveTimer = null;
+        activeClickThroughToast = null;
+        justUpdatedHideTimer?.Stop(); justUpdatedHideTimer = null;
+        justUpdatedRemoveTimer?.Stop(); justUpdatedRemoveTimer = null;
+        StartupCrashGuard.MarkHealthy(dataFolder);
+        if (displayPowerNotifyHandle != IntPtr.Zero) { try { UnregisterPowerSettingNotification(displayPowerNotifyHandle); } catch { } displayPowerNotifyHandle = IntPtr.Zero; }
         if (sessionNotificationRegistered) { WTSUnRegisterSessionNotification(hwnd); sessionNotificationRegistered = false; }
         sessionMonitor?.Dispose();
         tray?.Dispose();

@@ -31,8 +31,7 @@ internal sealed partial class Koi3DHungryFishWindow
                 jumpSchedule.PauseNearby(now);
                 if (approachRequested)
                 {
-                    tankRenderer.CancelBreachApproach();
-                    tankRenderer.SetHungryFishAway(false);
+                    if (formationSlot == 0) { tankRenderer.CancelBreachApproach(); tankRenderer.SetHungryFishAway(false); }
                     approachRequested = false;
                 }
                 HideOverlay();
@@ -43,7 +42,19 @@ internal sealed partial class Koi3DHungryFishWindow
                 HideOverlay();
                 return;
             }
-            if (tankRenderer != null)
+            if (formationSlot > 0)
+            {
+                float launchNormX = 0.22f + (float)Random.Shared.NextDouble() * 0.56f;
+                float launchNormY = 0.17f;
+                float waterNormY = 0.11f;
+                jumpStartX = widgetRect.X + launchNormX * widgetRect.Width;
+                jumpStartY = widgetRect.Y + launchNormY * widgetRect.Height;
+                jumpWaterLineY = widgetRect.Y + waterNormY * widgetRect.Height;
+                jumpDirSign = launchNormX >= 0.5f ? -1f : 1f;
+                jumpSpanX = Koi3DInteractionMotion.ChooseBreachSpan(launchNormX, jumpDirSign, (float)Random.Shared.NextDouble(), 0.16f, 0.84f) * widgetRect.Width;
+                jumpDirSign = jumpSpanX >= 0f ? 1f : -1f;
+            }
+            else if (tankRenderer != null)
             {
                 if (!approachRequested)
                 {
@@ -94,7 +105,7 @@ internal sealed partial class Koi3DHungryFishWindow
             {
                 jumpLandedNotified = true;
                 float landNormX = Math.Clamp(((jumpStartX + jumpSpanX) - widgetRect.X) / Math.Max(1f, widgetRect.Width), 0.14f, 0.86f);
-                tankRenderer?.CompleteBreachLanding(landNormX, jumpDirSign);
+                if (formationSlot == 0) tankRenderer?.CompleteBreachLanding(landNormX, jumpDirSign);
             }
             jumpStartSec = -1;
             jumpSchedule.Completed(now, Random.Shared.NextDouble());

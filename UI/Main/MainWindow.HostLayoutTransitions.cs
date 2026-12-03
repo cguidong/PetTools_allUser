@@ -32,6 +32,7 @@ public sealed partial class MainWindow
         if (layoutHostActive || scalePreviewHostActive) return;
         settings.X = native.Position.X;
         settings.Y = native.Position.Y;
+        RecordCurrentTopologyPosition(settings.X, settings.Y);
     }
 
     void BeginScalePreviewHost()

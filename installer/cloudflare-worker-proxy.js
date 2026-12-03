@@ -2,27 +2,26 @@
  * 有盼（YouPan）应用内更新 Cloudflare Worker 反向代理脚本
  * ---------------------------------------------------------
  * 用途：
- *   为国内用户稳定加速 GitHub Release 检查与安装包下载，同时通过边缘缓存避免
- *   GitHub 匿名 API 的每小时 60 次限流。
+ *   为国内用户稳定加速 GitHub Release 检查与安装包下载，并通过边缘缓存 +
+ *   网页跳转兜底彻底规避 GitHub 匿名 API 的每小时 60 次 403 限流。
  *
  * 安全限制：
  *   仅转发仓库 chguidong/PetTools_Installer_Release 的最新 Release 元数据与
  *   .exe / .exe.sha256 下载请求，其他路径一律返回 403，防止被滥用为开放代理。
  *
- * 部署步骤：
- *   1. 登录 Cloudflare Dashboard -> Workers & Pages -> 创建 Worker，粘贴本文件保存并部署。
- *   2. 在 Worker 的「设置 -> 域和路由」绑定自己的自定义域名（例如 https://update.yourdomain.com），
- *      国内直连建议绑定自定义域名，不要长期使用默认 *.workers.dev。
- *   3. 将绑定好的域名填到 AppUpdateService.cs 中的 UpdateProxyBaseUrl 常量即可。
+ * 可选环境变量（Cloudflare Worker -> 设置 -> 变量和机密）：
+ *   GITHUB_TOKEN：只读权限（Public Repositories Read-only）的 GitHub Token，
+ *   配置后可将 API 限流从 60 次/小时提升至 5000 次/小时。
  */
 
 const REPO_OWNER = "chguidong";
 const REPO_NAME = "PetTools_Installer_Release";
 const LATEST_API_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+const LATEST_WEB_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 const DOWNLOAD_PREFIX = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/`;
 
 export default {
-  async fetch(request) {
+  async fetch(request, env, ctx) {
     if (request.method !== "GET" && request.method !== "HEAD") {
       return new Response("Method Not Allowed", { status: 405 });
     }
@@ -30,27 +29,96 @@ export default {
     const url = new URL(request.url);
     const path = url.pathname;
 
-    // 1. Release 元数据接口：GET /api/latest（边缘缓存 5 分钟，规避 GitHub 匿名限流）
+    // 1. Release 元数据接口：GET / HEAD /api/latest（5 分钟边缘缓存 + 403 自动网页兜底）
     if (path === "/api/latest") {
-      const upstream = await fetch(LATEST_API_URL, {
-        method: request.method,
-        headers: {
-          "User-Agent": "YouPan-Update-Proxy/1.0",
-          "Accept": "application/vnd.github+json",
-        },
-        cf: {
-          cacheEverything: true,
-          cacheTtlByStatus: { "200-299": 120, "404": 10, "500-599": 0 },
-        },
-      });
+      const cache = caches.default;
+      const cacheKey = new Request(url.toString(), { method: "GET" });
+      let cached = await cache.match(cacheKey);
+      if (cached) {
+        if (request.method === "HEAD") {
+          return new Response(null, { status: cached.status, headers: cached.headers });
+        }
+        return cached;
+      }
 
-      const headers = new Headers(upstream.headers);
-      headers.set("Cache-Control", "public, max-age=120");
-      headers.set("X-YouPan-Proxy", "cf-worker");
-      return new Response(upstream.body, {
-        status: upstream.status,
-        headers,
+      const apiHeaders = {
+        "User-Agent": "YouPan-Update-Proxy/1.0",
+        "Accept": "application/vnd.github+json",
+      };
+      if (env && env.GITHUB_TOKEN) {
+        apiHeaders["Authorization"] = `Bearer ${env.GITHUB_TOKEN}`;
+      }
+
+      let upstreamStatus = 502;
+      let jsonText = null;
+      try {
+        const apiResp = await fetch(LATEST_API_URL, { headers: apiHeaders });
+        upstreamStatus = apiResp.status;
+        if (apiResp.ok) {
+          jsonText = await apiResp.text();
+        }
+      } catch {
+        upstreamStatus = 502;
+      }
+
+      // GitHub API 触发 403 限流或异常时，改走无配额限制的 Releases 网页 302 跳转
+      if (!jsonText) {
+        try {
+          const webResp = await fetch(LATEST_WEB_URL, {
+            method: "HEAD",
+            redirect: "manual",
+            headers: { "User-Agent": "YouPan-Update-Proxy/1.0" },
+          });
+          const loc = webResp.headers.get("location") || "";
+          const m = loc.match(/\/releases\/tag\/([^/?#]+)/i);
+          if (m) {
+            const tag = decodeURIComponent(m[1]);
+            const ver = tag.replace(/^v/i, "");
+            const exeName = `YouPan-Setup-${ver}-x64.exe`;
+            const shaName = `${exeName}.sha256`;
+            const base = `${DOWNLOAD_PREFIX}${encodeURIComponent(tag)}`;
+            jsonText = JSON.stringify({
+              tag_name: tag,
+              draft: false,
+              prerelease: false,
+              body: "",
+              published_at: "",
+              assets: [
+                { name: exeName, browser_download_url: `${base}/${exeName}`, size: 0 },
+                { name: shaName, browser_download_url: `${base}/${shaName}`, size: 0 },
+              ],
+            });
+          }
+        } catch {
+          // 忽略回退异常，走下方统一错误返回
+        }
+      }
+
+      if (!jsonText) {
+        return new Response("Upstream rate limited or unavailable", {
+          status: upstreamStatus || 502,
+          headers: { "X-YouPan-Proxy": "cf-worker" },
+        });
+      }
+
+      const resp = new Response(jsonText, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "Access-Control-Allow-Origin": "*",
+          "X-YouPan-Proxy": "cf-worker",
+        },
       });
+      if (ctx && typeof ctx.waitUntil === "function") {
+        ctx.waitUntil(cache.put(cacheKey, resp.clone()));
+      } else {
+        await cache.put(cacheKey, resp.clone());
+      }
+      if (request.method === "HEAD") {
+        return new Response(null, { status: 200, headers: resp.headers });
+      }
+      return resp;
     }
 
     // 2. 安装包与校验文件下载：GET /download/<tag>/<filename>

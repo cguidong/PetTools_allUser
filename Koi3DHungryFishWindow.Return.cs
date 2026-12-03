@@ -56,11 +56,9 @@ internal sealed partial class Koi3DHungryFishWindow
         if (returnLanded)
         {
             HideOverlayOnWorker();
-            // Keep this state until the worker applies the queued landing, with a 1.5s
-            // safety timeout so sleep/effect-switch cannot wedge the return state machine.
-            if (!tank.HungryFishAway || (returnLandedAtSec >= 0 && now - returnLandedAtSec >= 1.5))
+            if (formationSlot > 0 || !tank.HungryFishAway || (returnLandedAtSec >= 0 && now - returnLandedAtSec >= 1.5))
             {
-                if (tank.HungryFishAway) tank.SetHungryFishAway(false);
+                if (formationSlot == 0 && tank.HungryFishAway) tank.SetHungryFishAway(false);
                 returnLandedAtSec = -1;
                 state.Reset();
                 isReturningToTank = false;
@@ -78,7 +76,16 @@ internal sealed partial class Koi3DHungryFishWindow
             returnInitialized = true;
             returnStartSec = now;
             returnFrom = new Vector2(followX, followY);
-            tank.PrepareCursorReturn((followX - rect.X) / Math.Max(1f, rect.Width), out returnNormX, out float normY);
+            float normY;
+            if (formationSlot > 0)
+            {
+                returnNormX = Math.Clamp((followX - rect.X) / Math.Max(1f, rect.Width), 0.18f, 0.82f);
+                normY = 0.19f;
+            }
+            else
+            {
+                tank.PrepareCursorReturn((followX - rect.X) / Math.Max(1f, rect.Width), out returnNormX, out normY);
+            }
             returnTo = new Vector2(rect.X + returnNormX * rect.Width, rect.Y + normY * rect.Height);
             returnDuration = Math.Clamp(Vector2.Distance(returnFrom, returnTo) / 480f, 0.45f, 1.8f);
             returnVelocity = new Vector2(Math.Clamp(followVx, -300f, 300f), Math.Clamp(followVy, -300f, 300f));
@@ -93,7 +100,7 @@ internal sealed partial class Koi3DHungryFishWindow
         {
             returnLanded = true;
             returnLandedAtSec = now;
-            tank.CompleteBreachLanding(returnNormX, followFacing, returnCursorTarget);
+            if (formationSlot == 0) tank.CompleteBreachLanding(returnNormX, followFacing, returnCursorTarget);
             HideOverlay();
             return;
         }

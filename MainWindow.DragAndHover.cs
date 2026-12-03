@@ -102,10 +102,12 @@ public sealed partial class MainWindow
         }
         StartDragReleaseMonitor();
         UpdateActivityRegistration();
-        // Only wake the render loop on pointer-down (zero capture cost on pure clicks);
-        // wide-atlas capture starts in BeginWindowMove() once the cursor actually moves past the drag threshold.
         desktopSource.DragPending = true;
         desktopSource.WakeRendering();
+        // Pre-warm the 384px drag prefetch atlas immediately on pointer-down (skipping pet taps & double-clicks)
+        // so the very first pixel of drag movement glides on an already-uploaded wide atlas with zero initial freeze.
+        if (!dragStartedOnPet && !sameTapSequence)
+            desktopSource.PrepareWindowMove();
         // Attach fallback VSync drag driver whenever desktopSource is NOT actively rendering
         // (covers 100% opaque Koi3D, sleep/paused glass, or pre-Loaded startup drag).
         if (!desktopSource.IsRendering && !pausedDragRendering)
@@ -139,7 +141,13 @@ public sealed partial class MainWindow
 
     void OnCardPointerMoved(object sender, PointerRoutedEventArgs e)
     {
-        if (isDragging) { e.Handled = true; return; }
+        if (isDragging)
+        {
+            // Trigger first-move immediately on pointer move instead of waiting up to 16ms for the next VSync tick.
+            if (!dragMoved) UpdateDragFrame();
+            e.Handled = true;
+            return;
+        }
         var point = e.GetCurrentPoint(surface).Position;
         glass.SetInteraction(2 * point.X / Math.Max(1, surface.Width) - 1, 2 * point.Y / Math.Max(1, surface.Height) - 1, true);
         if (!cardPointerInside) SetCardPointerInside(true);
@@ -495,9 +503,10 @@ public sealed partial class MainWindow
         // During ultra-fast drags, WinUI 3 can drop XAML pointer capture transiently while
         // the primary mouse button is still physically held down. Keep dragging seamlessly via
         // GetCursorPos in UpdateDragFrame() and let CheckDragRelease() end on actual button-up.
+        // Reacquiring capture from inside this notification can reenter WinUI's input dispatch.
         if (isDragging && dragUsesMouse && IsPrimaryMouseButtonDown())
         {
-            try { card.CapturePointer(e.Pointer); } catch { }
+            GlassProfile.Event("drag-capture-lost-while-down");
             return;
         }
         EndDrag(e.Pointer);
@@ -535,6 +544,7 @@ public sealed partial class MainWindow
                 if (settings.Topmost)
                     SetWindowPos(hwnd, new IntPtr(-1) /* HWND_TOPMOST */, 0, 0, 0, 0, 0x0013 /* SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE */);
                 settings.X = native.Position.X; settings.Y = native.Position.Y;
+                RecordCurrentTopologyPosition(settings.X, settings.Y);
                 Save(); desktopSource.Capture();
             }
         }
@@ -967,22 +977,13 @@ public sealed partial class MainWindow
         Canvas.SetLeft(hoverOrbitHead, 57.2); Canvas.SetTop(hoverOrbitHead, 57.2);
         hoverEffectRoot.Children.Add(hoverOrbitHead);
 
-        var auraA = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.45, .4), RadiusX = .5, RadiusY = .5 };
-        auraA.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(86, 234, 245, 255) });
-        auraA.GradientStops.Add(new GradientStop { Offset = .55, Color = Windows.UI.Color.FromArgb(28, 234, 245, 255) });
-        auraA.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 234, 245, 255) });
-        var auraB = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.5, .5), RadiusX = .5, RadiusY = .5 };
-        auraB.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(92, 159, 212, 255) });
-        auraB.GradientStops.Add(new GradientStop { Offset = .6, Color = Windows.UI.Color.FromArgb(26, 159, 212, 255) });
-        auraB.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 159, 212, 255) });
-        var auraC = new RadialGradientBrush { Center = new Point(.5, .5), GradientOrigin = new Point(.5, .5), RadiusX = .5, RadiusY = .5 };
-        auraC.GradientStops.Add(new GradientStop { Offset = 0, Color = Windows.UI.Color.FromArgb(70, 255, 217, 168) });
-        auraC.GradientStops.Add(new GradientStop { Offset = .6, Color = Windows.UI.Color.FromArgb(20, 255, 217, 168) });
-        auraC.GradientStops.Add(new GradientStop { Offset = 1, Color = Windows.UI.Color.FromArgb(0, 255, 217, 168) });
+        InitAuroraBrush(hoverAuroraBrushA, new Point(.45, .4), .55);
+        InitAuroraBrush(hoverAuroraBrushB, new Point(.5, .5), .6);
+        InitAuroraBrush(hoverAuroraBrushC, new Point(.5, .5), .6);
 
-        hoverAuroraA = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 110, Height = 110, Fill = auraA, Opacity = 0, IsHitTestVisible = false };
-        hoverAuroraB = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 96, Height = 96, Fill = auraB, Opacity = 0, IsHitTestVisible = false };
-        hoverAuroraC = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 72, Height = 72, Fill = auraC, Opacity = 0, IsHitTestVisible = false };
+        hoverAuroraA = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 110, Height = 110, Fill = hoverAuroraBrushA, Opacity = 0, IsHitTestVisible = false };
+        hoverAuroraB = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 96, Height = 96, Fill = hoverAuroraBrushB, Opacity = 0, IsHitTestVisible = false };
+        hoverAuroraC = new Microsoft.UI.Xaml.Shapes.Ellipse { Width = 72, Height = 72, Fill = hoverAuroraBrushC, Opacity = 0, IsHitTestVisible = false };
         Canvas.SetLeft(hoverAuroraA, 4); Canvas.SetTop(hoverAuroraA, 4);
         Canvas.SetLeft(hoverAuroraB, 6); Canvas.SetTop(hoverAuroraB, 6);
         Canvas.SetLeft(hoverAuroraC, 48); Canvas.SetTop(hoverAuroraC, 46);
@@ -1104,29 +1105,55 @@ public sealed partial class MainWindow
         int[] alphas;
         if (dark)
         {
-            companion = Windows.UI.Color.FromArgb(140, 220, 235, 250);
+            companion = Windows.UI.Color.FromArgb(160, 216, 234, 252);
             halo = Windows.UI.Color.FromArgb(255, 255, 255, 255);
-            alphas = new[] { 28, 12, 4, 0, 0 };
+            alphas = new[] { 62, 28, 10, 2, 0 };
         }
         else if (pale)
         {
-            companion = Windows.UI.Color.FromArgb(255, 70, 86, 108);
-            halo = companion;
-            alphas = new[] { 100, 48, 20, 5, 0 };
+            companion = Windows.UI.Color.FromArgb(255, 66, 98, 142);
+            halo = Windows.UI.Color.FromArgb(255, 84, 124, 174);
+            alphas = new[] { 96, 46, 18, 4, 0 };
         }
         else
         {
-            companion = Windows.UI.Color.FromArgb(255, 124, 142, 159);
-            halo = companion;
-            alphas = new[] { 48, 22, 8, 2, 0 };
+            companion = Windows.UI.Color.FromArgb(255, 104, 134, 168);
+            halo = Windows.UI.Color.FromArgb(255, 112, 144, 182);
+            alphas = new[] { 58, 26, 10, 2, 0 };
         }
         hoverEffectAccent.Color = accent;
         hoverEffectCompanion.Color = companion;
         if (hoverReadyRing != null) hoverReadyRing.Stroke = pale ? hoverEffectCompanion : hoverEffectAccent;
-        var orbitColor = dark ? Windows.UI.Color.FromArgb(255, 222, 241, 255) : Windows.UI.Color.FromArgb(255, 130, 190, 242);
+        if (hoverRipple2 != null) hoverRipple2.Stroke = pale ? hoverEffectCompanion : hoverEffectAccent;
+
+        Windows.UI.Color orbitColor;
+        Windows.UI.Color orbitRing;
+        Windows.UI.Color orbitHead;
+        int[] glowAlphas;
+        if (dark)
+        {
+            orbitColor = Windows.UI.Color.FromArgb(255, 214, 238, 255);
+            orbitRing = Windows.UI.Color.FromArgb(110, 186, 222, 252);
+            orbitHead = Microsoft.UI.Colors.White;
+            glowAlphas = new[] { 220, 96, 22, 0 };
+        }
+        else if (pale)
+        {
+            orbitColor = Windows.UI.Color.FromArgb(255, 48, 116, 214);
+            orbitRing = Windows.UI.Color.FromArgb(155, 76, 122, 184);
+            orbitHead = Windows.UI.Color.FromArgb(255, 28, 86, 188);
+            glowAlphas = new[] { 168, 68, 14, 0 };
+        }
+        else
+        {
+            orbitColor = Windows.UI.Color.FromArgb(255, 82, 152, 232);
+            orbitRing = Windows.UI.Color.FromArgb(140, 112, 164, 218);
+            orbitHead = Windows.UI.Color.FromArgb(255, 56, 122, 216);
+            glowAlphas = new[] { 185, 78, 18, 0 };
+        }
         hoverOrbitInk.Color = orbitColor;
-        hoverOrbitRingBrush.Color = Windows.UI.Color.FromArgb(dark ? (byte)100 : (byte)135, 174, 213, 246);
-        hoverOrbitHeadBrush.Color = dark ? Microsoft.UI.Colors.White : Windows.UI.Color.FromArgb(255, 210, 236, 255);
+        hoverOrbitRingBrush.Color = orbitRing;
+        hoverOrbitHeadBrush.Color = orbitHead;
         foreach (var path in new[] { hoverOrbitTrail, hoverOrbitTrailSoft })
         {
             if (path?.Fill is not LinearGradientBrush fill) continue;
@@ -1142,7 +1169,6 @@ public sealed partial class MainWindow
         if (hoverOrbitGlowBrush.GradientStops.Count == 4)
         {
             Windows.UI.Color glow = orbitColor;
-            int[] glowAlphas = { 210, 90, 20, 0 };
             for (int i = 0; i < 4; i++)
                 hoverOrbitGlowBrush.GradientStops[i].Color = Windows.UI.Color.FromArgb((byte)glowAlphas[i], glow.R, glow.G, glow.B);
         }
@@ -1151,6 +1177,42 @@ public sealed partial class MainWindow
             for (int i = 0; i < 5; i++)
                 hoverEffectHalo.GradientStops[i].Color = Windows.UI.Color.FromArgb((byte)alphas[i], halo.R, halo.G, halo.B);
         }
+        if (dark)
+        {
+            SetAuroraBrush(hoverAuroraBrushA, 224, 244, 255, 108, 36);
+            SetAuroraBrush(hoverAuroraBrushB, 128, 206, 255, 112, 34);
+            SetAuroraBrush(hoverAuroraBrushC, 255, 210, 156, 88, 26);
+        }
+        else if (pale)
+        {
+            SetAuroraBrush(hoverAuroraBrushA, 94, 138, 236, 126, 44);
+            SetAuroraBrush(hoverAuroraBrushB, 42, 168, 224, 118, 40);
+            SetAuroraBrush(hoverAuroraBrushC, 238, 152, 92, 104, 34);
+        }
+        else
+        {
+            SetAuroraBrush(hoverAuroraBrushA, 126, 174, 245, 106, 36);
+            SetAuroraBrush(hoverAuroraBrushB, 74, 182, 238, 106, 34);
+            SetAuroraBrush(hoverAuroraBrushC, 246, 176, 118, 90, 28);
+        }
+    }
+
+    static void InitAuroraBrush(RadialGradientBrush brush, Point origin, double midOffset)
+    {
+        brush.Center = new Point(.5, .5);
+        brush.GradientOrigin = origin;
+        brush.RadiusX = brush.RadiusY = .5;
+        brush.GradientStops.Add(new GradientStop { Offset = 0 });
+        brush.GradientStops.Add(new GradientStop { Offset = midOffset });
+        brush.GradientStops.Add(new GradientStop { Offset = 1 });
+    }
+
+    static void SetAuroraBrush(RadialGradientBrush brush, byte r, byte g, byte b, byte centerAlpha, byte midAlpha)
+    {
+        if (brush.GradientStops.Count != 3) return;
+        brush.GradientStops[0].Color = Windows.UI.Color.FromArgb(centerAlpha, r, g, b);
+        brush.GradientStops[1].Color = Windows.UI.Color.FromArgb(midAlpha, r, g, b);
+        brush.GradientStops[2].Color = Windows.UI.Color.FromArgb(0, r, g, b);
     }
 
     void ApplyHoverEffectStyle(bool ready)
@@ -1158,6 +1220,7 @@ public sealed partial class MainWindow
         string style = hoverEffectStyle;
         if (hoverReadyRing != null) hoverReadyRing.Stroke = style == HoverEffects.Orbit ? hoverOrbitRingBrush : hoverEffectPale ? hoverEffectCompanion : hoverEffectAccent;
         if (hoverReadyRingOuter != null) hoverReadyRingOuter.Stroke = style == HoverEffects.Orbit ? hoverOrbitRingBrush : hoverEffectCompanion;
+        if (hoverRipple2 != null) hoverRipple2.Stroke = hoverEffectPale ? hoverEffectCompanion : hoverEffectAccent;
         if (hoverReadyRing != null) hoverReadyRing.Opacity = 0;
         if (hoverReadyRingOuter != null) hoverReadyRingOuter.Opacity = 0;
         hoverReadyScale.ScaleX = hoverReadyScale.ScaleY = 1;
@@ -1419,7 +1482,7 @@ public sealed partial class MainWindow
         hoverOrbitProgressFigure.StartPoint = new Point(60, 40);
         hoverOrbitProgressSegment.Point = new Point(60 + 20 * Math.Cos(end), 60 + 20 * Math.Sin(end));
         hoverOrbitProgressSegment.IsLargeArc = progress > .5;
-        hoverOrbitProgress.Opacity = progress > .02 ? .18 : 0;
+        hoverOrbitProgress.Opacity = progress > .02 ? (hoverEffectPale ? .36 : .24) : 0;
     }
 
     bool TryGetHoverPoint(out Point point)

@@ -29,7 +29,7 @@ internal sealed class TrayMenuWindow : Window
     readonly UISettings systemColors = new();
     readonly bool rounded = OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000);
     WinUIEx.Messaging.WindowMessageMonitor? frameMonitor;
-    bool closed, shuttingDown;
+    bool closed, shuttingDown, currentDark, clickThroughEnabled, stealthClockEnabled, idleTextDimEnabled;
     int focusIndex;
 
     internal bool IsOpen { get; private set; }
@@ -77,7 +77,7 @@ internal sealed class TrayMenuWindow : Window
             BorderThickness = new Thickness(1),
             Child = panel
         };
-        AddItem(panel, 1, "显示挂件", "\uE80F");
+        AddItem(panel, 1, "显示挂件", "\uE8A7");
         AddItem(panel, 3, "设置", "\uE713");
         clickThroughItem = AddItem(panel, 5, "开启鼠标穿透", "\uE962");
         stealthClockItem = AddItem(panel, 6, "开启防窥时钟", "\uE823");
@@ -147,28 +147,53 @@ internal sealed class TrayMenuWindow : Window
     internal void SetClickThrough(bool enabled)
     {
         if (closed) return;
-        string label = enabled ? "关闭鼠标穿透" : "开启鼠标穿透";
-        if (clickThroughItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
-            text.Text = label;
-        AutomationProperties.SetName(clickThroughItem, label);
+        clickThroughEnabled = enabled;
+        UpdateToggleItem(clickThroughItem, enabled, "\uE962", enabled ? "关闭鼠标穿透" : "开启鼠标穿透");
     }
 
     internal void SetStealthClockMode(bool enabled)
     {
         if (closed) return;
-        string label = enabled ? "退出防窥时钟" : "开启防窥时钟";
-        if (stealthClockItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
-            text.Text = label;
-        AutomationProperties.SetName(stealthClockItem, label);
+        stealthClockEnabled = enabled;
+        UpdateToggleItem(stealthClockItem, enabled, enabled ? "\uE890" : "\uE823", enabled ? "退出防窥时钟" : "开启防窥时钟");
     }
 
     internal void SetIdleTextDim(bool enabled)
     {
         if (closed) return;
-        string label = enabled ? "关闭息屏模式" : "开启息屏模式";
-        if (idleTextDimItem.Content is Grid row && row.Children.Count > 1 && row.Children[1] is TextBlock text)
-            text.Text = label;
-        AutomationProperties.SetName(idleTextDimItem, label);
+        idleTextDimEnabled = enabled;
+        UpdateToggleItem(idleTextDimItem, enabled, enabled ? "\uE706" : "\uE708", enabled ? "关闭息屏模式" : "开启息屏模式");
+    }
+
+    void UpdateToggleItem(Button item, bool active, string glyph, string label)
+    {
+        if (item.Content is Grid row)
+        {
+            if (row.Children.Count > 0 && row.Children[0] is FontIcon icon) icon.Glyph = glyph;
+            if (row.Children.Count > 1 && row.Children[1] is TextBlock text) text.Text = label;
+        }
+        AutomationProperties.SetName(item, label);
+        ApplyToggleVisual(item, active);
+    }
+
+    void ApplyToggleVisual(Button item, bool active)
+    {
+        if (item.Content is not Grid row) return;
+        bool highContrast = accessibility.HighContrast;
+        SolidColorBrush? accent = active && !highContrast
+            ? new SolidColorBrush(currentDark ? Windows.UI.Color.FromArgb(255, 96, 205, 255) : Windows.UI.Color.FromArgb(255, 0, 103, 192))
+            : null;
+        if (row.Children.Count > 0 && row.Children[0] is FontIcon icon)
+        {
+            if (accent != null) icon.Foreground = accent;
+            else icon.ClearValue(IconElement.ForegroundProperty);
+        }
+        if (row.Children.Count > 1 && row.Children[1] is TextBlock text)
+        {
+            if (accent != null) text.Foreground = accent;
+            else text.ClearValue(TextBlock.ForegroundProperty);
+            text.FontWeight = active ? Microsoft.UI.Text.FontWeights.SemiBold : Microsoft.UI.Text.FontWeights.Normal;
+        }
     }
 
     internal void ShowAt(int physicalX, int physicalY, bool dark)
@@ -268,6 +293,10 @@ internal sealed class TrayMenuWindow : Window
                 ? new SolidColorBrush(systemColors.UIElementColor(UIElementType.HighlightText)) : foregroundBrush);
             button.Resources.SetResource("ButtonForegroundPressed", button.Resources["ButtonForegroundPointerOver"]);
         }
+        currentDark = dark;
+        ApplyToggleVisual(clickThroughItem, clickThroughEnabled);
+        ApplyToggleVisual(stealthClockItem, stealthClockEnabled);
+        ApplyToggleVisual(idleTextDimItem, idleTextDimEnabled);
         int immersive = dark ? 1 : 0;
         DwmSetWindowAttribute(hwnd, 20, ref immersive, 4);
     }

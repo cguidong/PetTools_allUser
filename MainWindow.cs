@@ -118,6 +118,9 @@ public sealed partial class MainWindow : Window
     Microsoft.UI.Xaml.Shapes.Ellipse? hoverAuroraB;
     Microsoft.UI.Xaml.Shapes.Ellipse? hoverAuroraC;
     Microsoft.UI.Xaml.Shapes.Path? hoverAuroraCrescent;
+    readonly RadialGradientBrush hoverAuroraBrushA = new();
+    readonly RadialGradientBrush hoverAuroraBrushB = new();
+    readonly RadialGradientBrush hoverAuroraBrushC = new();
     readonly RotateTransform hoverAuroraRotate = new();
     readonly ScaleTransform hoverAuroraScale = new();
     readonly ScaleTransform hoverHaloScale = new();
@@ -242,7 +245,11 @@ public sealed partial class MainWindow : Window
     DispatcherQueueTimer? petHoverTimer;
     int petAnimationRevision;
     readonly DispatcherQueueTimer timer;
-    DispatcherQueueTimer? smokeTimer;
+    DispatcherQueueTimer? smokeTimer, smokeSettingsTimer;
+    DispatcherQueueTimer? startupGuardHealthyTimer;
+    bool startupSafeModeActive;
+    bool displayPowerOff;
+    IntPtr displayPowerNotifyHandle;
     bool previewFrozen, countdownIsStatus;
     readonly ReminderSchedule reminders = new ReminderSchedule();
     readonly Stopwatch elapsed = Stopwatch.StartNew();
@@ -373,6 +380,10 @@ public sealed partial class MainWindow : Window
                 Debug.WriteLine("设置文件无法读取，已使用默认设置；隐私数据库保持独立。");
             }
         }
+        var crashGuard = StartupCrashGuard.BeginLaunch(dataFolder);
+        startupSafeModeActive = crashGuard.SafeMode;
+        if (startupSafeModeActive)
+            App.RecordEvent("startup-safe-mode-activated prevCrashes=" + crashGuard.ConsecutiveCrashes);
         calendar = new ChinaHolidayCalendar(Path.Combine(dataFolder, "holidays"));
         settings.Calendar = calendar;
         privacy = new PrivacyStore(Path.Combine(dataFolder, "privacy.db"), settings.Salary);
@@ -484,6 +495,7 @@ public sealed partial class MainWindow : Window
         if (File.Exists(icon)) native.SetIcon(icon);
         glass = GlassBackdrop.Apply(this, backdropCard);
         surface.Loaded += (_, __) => EnsureRenderEraseMonitor();
+        ScreenCaptureExperiment.UserAllowScreenCapture = settings.AllowScreenCapture;
         desktopSource = new DesktopGlassSource(this, surface, backdropCard);
         desktopSource.FrameUpdated = UpdateAppearance;
         glass.InteractionChanged = desktopSource.WakeRendering;
@@ -631,12 +643,22 @@ public sealed partial class MainWindow : Window
             }
         };
         timer.Start();
+        startupGuardHealthyTimer = DispatcherQueue.CreateTimer();
+        startupGuardHealthyTimer.Interval = TimeSpan.FromSeconds(5);
+        startupGuardHealthyTimer.IsRepeating = false;
+        startupGuardHealthyTimer.Tick += (_, __) =>
+        {
+            startupGuardHealthyTimer = null;
+            StartupCrashGuard.MarkHealthy(dataFolder);
+        };
+        startupGuardHealthyTimer.Start();
         if (smokeSettings)
         {
-            var settingsTimer = DispatcherQueue.CreateTimer();
-            settingsTimer.Interval = TimeSpan.FromMilliseconds(1200);
-            settingsTimer.Tick += (_, __) => { settingsTimer.Stop(); OpenSettings(); };
-            settingsTimer.Start();
+            smokeSettingsTimer = DispatcherQueue.CreateTimer();
+            smokeSettingsTimer.Interval = TimeSpan.FromMilliseconds(1200);
+            smokeSettingsTimer.IsRepeating = false;
+            smokeSettingsTimer.Tick += (_, __) => { smokeSettingsTimer?.Stop(); smokeSettingsTimer = null; OpenSettings(); };
+            smokeSettingsTimer.Start();
         }
         if (!smoke) CreateTray(icon);
         Refresh();

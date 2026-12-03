@@ -460,7 +460,72 @@ public sealed class AppUpdateService : IDisposable
                 }
             }
         }
+        if (!allowCustomHost)
+        {
+            string? fallbackJson = await TryFetchLatestReleaseViaWebRedirectAsync(ct).ConfigureAwait(false);
+            if (!string.IsNullOrEmpty(fallbackJson))
+            {
+                App.RecordEvent("update-check-web-redirect-fallback");
+                return (fallbackJson, allowCustomHost, null);
+            }
+        }
         return (null, allowCustomHost, lastError);
+    }
+
+    async Task<string?> TryFetchLatestReleaseViaWebRedirectAsync(CancellationToken ct)
+    {
+        if (customHandler != null) return null;
+        string webLatestUrl = $"https://github.com/{ReleaseRepositoryOwner}/{ReleaseRepositoryName}/releases/latest";
+        foreach (bool useProxy in new[] { false, true })
+        {
+            try
+            {
+                var handler = CreateResilientHandler(useProxy);
+                handler.AllowAutoRedirect = false;
+                using var webClient = new HttpClient(handler, disposeHandler: true) { Timeout = TimeSpan.FromSeconds(15) };
+                webClient.DefaultRequestHeaders.UserAgent.Add(new ProductInfoHeaderValue("YouPan", currentVersionText));
+
+                using var req = new HttpRequestMessage(HttpMethod.Head, webLatestUrl);
+                using var resp = await webClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                Uri? location = resp.Headers.Location ?? resp.RequestMessage?.RequestUri;
+                if (location == null) continue;
+
+                string path = location.IsAbsoluteUri ? location.AbsolutePath : location.OriginalString;
+                const string marker = "/releases/tag/";
+                int idx = path.IndexOf(marker, StringComparison.OrdinalIgnoreCase);
+                if (idx < 0) continue;
+
+                string tag = Uri.UnescapeDataString(path[(idx + marker.Length)..].Trim('/'));
+                if (!TryParseVersion(tag, out Version? parsedVersion)) continue;
+
+                string ver = FormatVersion(parsedVersion!);
+                string exeName = $"YouPan-Setup-{ver}-x64.exe";
+                string shaName = exeName + ".sha256";
+                string baseDownload = $"https://github.com/{ReleaseRepositoryOwner}/{ReleaseRepositoryName}/releases/download/{Uri.EscapeDataString(tag)}";
+
+                return JsonSerializer.Serialize(new
+                {
+                    tag_name = tag,
+                    draft = false,
+                    prerelease = false,
+                    body = "",
+                    published_at = "",
+                    assets = new[]
+                    {
+                        new { name = exeName, browser_download_url = $"{baseDownload}/{exeName}", size = 0L },
+                        new { name = shaName, browser_download_url = $"{baseDownload}/{shaName}", size = 0L }
+                    }
+                });
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch
+            {
+            }
+        }
+        return null;
     }
 
     static string? GetProxyBaseUrl()

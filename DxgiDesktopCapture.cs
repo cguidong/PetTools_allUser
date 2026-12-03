@@ -240,8 +240,8 @@ internal static unsafe class DxgiDesktopCapture
                                         // time-travels backwards to a 250ms-stale frame!
                                         bool syncFullBackup = !hasValidDesktopFrame || lastDesktopTex == IntPtr.Zero ||
                                             lastDesktopTexW != desktopW || lastDesktopTexH != desktopH || lastDesktopTexFormat != desktopFormat ||
-                                            !lastDesktopTexCurrent || CompositorWindowCapture.HostMoving || !copiedDirectly ||
-                                            now - lastFullCopyTick >= 100;
+                                            !lastDesktopTexCurrent || !copiedDirectly ||
+                                            now - lastFullCopyTick >= (CompositorWindowCapture.HostMoving ? 180 : 120);
                                         if (syncFullBackup)
                                         {
                                             EnsureDesktopCopyLocked(desktopW, desktopH, desktopFormat);

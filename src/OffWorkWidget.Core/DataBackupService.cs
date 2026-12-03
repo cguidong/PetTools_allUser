@@ -52,7 +52,7 @@ public static class DataBackupService
                 {
                     formatVersion = 1,
                     app = "YouPan",
-                    appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.1.85" : appVersion,
+                    appVersion = string.IsNullOrWhiteSpace(appVersion) ? "1.1.86" : appVersion,
                     createdUtc = DateTimeOffset.UtcNow.ToString("O", CultureInfo.InvariantCulture),
                     hasSettings,
                     hasPrivacyDb = hasPrivacy

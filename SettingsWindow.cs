@@ -171,6 +171,7 @@ namespace OffWorkWidget.WinUI
         bool settingScaleFromPointer;
         ToggleSwitch holidays = null!, water = null!, walk = null!, topmost = null!;
         ToggleSwitch startup = null!, mouseClickThrough = null!, stealthClock = null!, showCoinJar = null!;
+        ToggleSwitch? allowScreenCapture;
         Button stealthHotkeyButton = null!;
         string stealthHotkeyValue = "Ctrl+Shift+H";
         bool recordingStealthHotkey;
@@ -215,8 +216,9 @@ namespace OffWorkWidget.WinUI
             var items = new List<string>();
             if (topmost?.IsOn == true) items.Add("置顶");
             if (mouseClickThrough?.IsOn == true) items.Add("鼠标穿透");
+            if (allowScreenCapture?.IsOn == true) items.Add("允许截图");
             if (stealthClock?.IsOn == true) items.Add("防窥中");
-            if (idleTextDimEnabled) items.Add(hideAllText ? "纯享隐藏文字" : "息屏淡隐");
+            if (idleTextDimEnabled) items.Add(hideAllText ? "纯享摆件" : (idleMinimalMode ? "极简专注" : "息屏淡隐"));
             if (startup?.IsOn == true) items.Add("开机自启");
             prefSummaryText.Text = items.Count > 0 ? string.Join(" · ", items) : "标准窗口行为";
         }
@@ -331,6 +333,7 @@ namespace OffWorkWidget.WinUI
 
         bool idleTextDimEnabled;
         Action<bool, int?>? syncIdleTextDimFromExternal;
+        Action? syncIdleEmptyWarning;
         bool idleMinimalMode;
         bool hideAllText;
         int idleTextOpacity;

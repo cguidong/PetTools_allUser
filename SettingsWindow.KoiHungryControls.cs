@@ -67,8 +67,6 @@ public sealed partial class SettingsWindow
 
         string BuildStatusText(double followHours)
         {
-            if (IsStealthModeActive)
-                return "防窥模式下已暂停讨食";
             double reminderHours = Koi3DHungerPolicy.ReminderStartHours(followHours);
             DateTimeOffset lastFeed;
             try { lastFeed = privacy.Koi3DLastFeedUtc; }
