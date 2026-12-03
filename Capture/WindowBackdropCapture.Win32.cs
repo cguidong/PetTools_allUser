@@ -122,38 +122,17 @@ internal static partial class WindowBackdropCapture
     //    Electron apps on a light OS) keep their true color with zero flash;
     // 2) Otherwise check DWMWA_USE_IMMERSIVE_DARK_MODE and only fall back to SystemTheme for Chrome/Electron
     //    apps that omit DWM dark mode or when the DWM query fails.
+    internal static volatile bool PreferDarkOcclusion;
+
     private static void GetWindowOcclusionBgra(IntPtr window, string? className, out byte b, out byte g, out byte r)
     {
-        long now = Environment.TickCount64;
-        lock (windowToneCacheLock)
+        if (PreferDarkOcclusion)
         {
-            if (windowToneCache.TryGetValue(window, out var cached) && now - cached.Tick < 60_000)
-            {
-                b = cached.B; g = cached.G; r = cached.R;
-                return;
-            }
-        }
-
-        bool dark = false;
-        int hr = DwmGetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, out int darkVal, 4);
-        if (hr != 0)
-            hr = DwmGetWindowAttribute(window, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 */, out darkVal, 4);
-
-        if (hr == 0 && darkVal != 0)
-        {
-            dark = true;
-        }
-        else if (hr != 0 || string.Equals(className, "Chrome_WidgetWin_1", StringComparison.Ordinal))
-        {
-            dark = SystemTheme.IsDark();
-        }
-        if (dark)
-        {
-            r = 36; g = 38; b = 43; // Soft dark surface (#24262B)
+            r = 48; g = 52; b = 60; // Frosted dark slate (#30343C) matching YouPan Night Mode
         }
         else
         {
-            r = 243; g = 245; b = 248; // Soft light surface (#F3F5F8)
+            r = 243; g = 245; b = 248; // Soft daylight frosted glass (#F3F5F8) matching YouPan Day Mode
         }
     }
 

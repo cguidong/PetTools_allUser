@@ -69,6 +69,7 @@ namespace OffWorkWidget
                 if ((changes & Changes.Parameters) != 0)
                 {
                     koi3DHungryInteractionEnabled = null;
+                    koi3DMultiFishFollowEnabled = null;
                     koi3DHungryFollowHours = null;
                     NotifyWriteSubscribers(EffectParametersChanged);
                 }

@@ -329,8 +329,19 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
         if (bigKois.Count > targetCount)
         {
             bigKois.RemoveRange(targetCount, bigKois.Count - targetCount);
-            if (HungryFishIndex >= targetCount)
+            int validMask = targetCount >= 30 ? int.MaxValue : ((1 << targetCount) - 1);
+            extraAwayFishMask &= validMask;
+            for (int i = targetCount; i < fishLaunches.Length; i++)
+                fishLaunches[i].Ready = false;
+            if (activeBreachFishIndex >= targetCount)
             {
+                activeBreachFishIndex = -1;
+                breachApproachActive = false;
+                breachLaunchReady = false;
+            }
+            if (hungryFishIndex >= targetCount)
+            {
+                hungryFishIndex = Math.Max(0, targetCount - 1);
                 hungryFishAway = false;
                 breachApproachActive = false;
             }
@@ -489,6 +500,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             int celebrationLevel = 0;
             int pingFishIndex = -1;
             (float NormX, float DirX, Vector2? CursorTarget)? landReq = null;
+            System.Collections.Generic.List<FishLandingRecord>? extraLandReqs = null;
 
             lock (inputLock)
             {
@@ -525,6 +537,11 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
                 }
                 landReq = pendingBreachLand;
                 pendingBreachLand = null;
+                if (pendingFishLandings.Count > 0)
+                {
+                    extraLandReqs = new System.Collections.Generic.List<FishLandingRecord>(pendingFishLandings.Count);
+                    while (pendingFishLandings.Count > 0) extraLandReqs.Add(pendingFishLandings.Dequeue());
+                }
                 if (reqBirthCeremony is { } bc)
                 {
                     birthCeremonyActive = true;
@@ -554,6 +571,14 @@ internal sealed unsafe partial class Koi3DAquariumRenderer : IDisposable, IKoi3D
             if (celebrationLevel > 0) TriggerCelebration(celebrationLevel);
             if (pingFishIndex >= 0) TriggerPingFish(pingFishIndex);
             if (landReq.HasValue) ApplyBreachLanding(landReq.Value.NormX, landReq.Value.DirX, landReq.Value.CursorTarget);
+            if (extraLandReqs != null)
+            {
+                for (int li = 0; li < extraLandReqs.Count; li++)
+                {
+                    var lr = extraLandReqs[li];
+                    ApplyFishBreachLanding(lr.FishIndex, lr.NormX, lr.DirX, lr.CursorTarget);
+                }
+            }
             if (doClick && ProcessClick(clickNx, clickNy)) onFoodDropped?.Invoke();
 
             float speedMul = (float)Math.Clamp(parameters.Speed, 0.3, 2.2);

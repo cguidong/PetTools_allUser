@@ -101,9 +101,12 @@ namespace OffWorkWidget
         }
 
         bool? koi3DHungryInteractionEnabled;
+        bool? koi3DMultiFishFollowEnabled;
         double? koi3DHungryFollowHours;
         internal bool Koi3DHungryInteractionEnabled =>
             koi3DHungryInteractionEnabled ??= ReadMeta("koi3d_hungry_interaction_enabled") != "0";
+        internal bool Koi3DMultiFishFollowEnabled =>
+            koi3DMultiFishFollowEnabled ??= ReadMeta("koi3d_multi_fish_follow_enabled") == "1";
         internal double Koi3DHungryFollowHours => koi3DHungryFollowHours ??=
             int.TryParse(ReadMeta("koi3d_hungry_follow_half_hours"), NumberStyles.Integer,
                 CultureInfo.InvariantCulture, out int halfHours) ? Koi3DFollowTime.NormalizeHours(Math.Clamp(halfHours, 4, 16) / 2.0) : 4.0;
@@ -113,6 +116,14 @@ namespace OffWorkWidget
             if (Koi3DHungryInteractionEnabled == enabled) return;
             WriteMeta("koi3d_hungry_interaction_enabled", enabled ? "1" : "0");
             koi3DHungryInteractionEnabled = enabled;
+            EffectParametersChanged?.Invoke();
+        }
+
+        internal void SetKoi3DMultiFishFollowEnabled(bool enabled)
+        {
+            if (Koi3DMultiFishFollowEnabled == enabled) return;
+            WriteMeta("koi3d_multi_fish_follow_enabled", enabled ? "1" : "0");
+            koi3DMultiFishFollowEnabled = enabled;
             EffectParametersChanged?.Invoke();
         }
 

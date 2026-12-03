@@ -494,6 +494,12 @@ internal sealed partial class DesktopGlassSource
                 try { App.RecordEvent("glass pending fill reason=" + (pendingReason ?? "-")); } catch { }
             }
             pendingStreak++;
+            if (pendingReason != null &&
+                ((pendingReason.StartsWith("empty-wgc:", StringComparison.Ordinal) && pendingStreak >= 2) ||
+                 (pendingReason.StartsWith("starting:", StringComparison.Ordinal) && pendingSince != 0 && MotionClock - pendingSince >= 1500)))
+            {
+                TryPromoteWin11AutoDxgi(WindowBackdropCapture.LastPendingWindow, pendingReason);
+            }
             return;
         }
         if (pendingSince != 0 && (pendingHoldLogged || pendingFillLogged))

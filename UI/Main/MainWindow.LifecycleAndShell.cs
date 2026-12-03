@@ -62,12 +62,17 @@ public sealed partial class MainWindow
             // Strip temporary startup WS_EX_LAYERED immediately while hostSurface.Opacity is still 0,
             // so TransparentTintBackdrop never conflicts with a stale WS_EX_LAYERED flag if DWM/Storyboard pauses.
             ApplyMouseClickThrough();
-            desktopSource.ReapplyCaptureAffinity(forceCycle: true);
             UpdateRenderViewport();
             desktopSource.Capture();
             UpdatePetHoverMonitor();
+            // Ensure XAML Island commits layout & non-zero opacity immediately so cold-start pointer hits never drop.
+            if (hostSurface.Opacity < 0.02) hostSurface.Opacity = 0.02;
+            surface.UpdateLayout();
             nextAmbientEffectAt = 0;
-            ShowAmbientShopEffect();
+            DispatcherQueue.TryEnqueue(DispatcherQueuePriority.Low, () =>
+            {
+                if (!disposed && !exiting) ShowAmbientShopEffect();
+            });
 
             void FinishStartupReveal()
             {
@@ -96,7 +101,7 @@ public sealed partial class MainWindow
             }
             var fade = new DoubleAnimation
             {
-                From = 0, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(420)),
+                From = 0.02, To = 1, Duration = new Duration(TimeSpan.FromMilliseconds(420)),
                 EasingFunction = new CubicEase { EasingMode = EasingMode.EaseOut }
             };
             Storyboard.SetTarget(fade, hostSurface); Storyboard.SetTargetProperty(fade, "Opacity");

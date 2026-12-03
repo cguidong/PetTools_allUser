@@ -18,6 +18,51 @@ const REPO_OWNER = "chguidong";
 const REPO_NAME = "PetTools_Installer_Release";
 const LATEST_API_URL = `https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
 const LATEST_WEB_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/latest`;
+const RELEASES_ATOM_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases.atom`;
+
+function htmlToPlainNotes(raw) {
+  if (!raw) return "";
+  const decoded = raw
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, " ")
+    .replace(/&amp;/g, "&");
+  return decoded
+    .replace(/<li[^>]*>/gi, "\n- ")
+    .replace(/<(?:br|\/p|\/div|\/li|\/h[1-6])\s*\/?>/gi, "\n")
+    .replace(/<[^>]+>/g, "")
+    .replace(/\r/g, "")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+async function fetchNotesFromAtom(tag) {
+  try {
+    const atomResp = await fetch(RELEASES_ATOM_URL, {
+      headers: { "User-Agent": "YouPan-Update-Proxy/1.0", Accept: "application/atom+xml, application/xml" },
+    });
+    if (!atomResp.ok) return { body: "", publishedAt: "" };
+    const xml = await atomResp.text();
+    const entries = xml.match(/<entry>[\s\S]*?<\/entry>/gi) || [];
+    const encodedTag = encodeURIComponent(tag);
+    for (const entry of entries) {
+      if (!entry.includes(`/releases/tag/${encodedTag}`) && !entry.includes(`/releases/tag/${tag}`) && !entry.includes(`>${tag}<`)) {
+        continue;
+      }
+      const contentMatch = entry.match(/<content[^>]*>([\s\S]*?)<\/content>/i);
+      const updatedMatch = entry.match(/<updated>([^<]+)<\/updated>/i);
+      const body = contentMatch ? htmlToPlainNotes(contentMatch[1]) : "";
+      const publishedAt = updatedMatch ? updatedMatch[1].trim() : "";
+      return { body, publishedAt };
+    }
+  } catch {
+    // 忽略 atom 抓取失败，不影响主更新流程
+  }
+  return { body: "", publishedAt: "" };
+}
 const DOWNLOAD_PREFIX = `https://github.com/${REPO_OWNER}/${REPO_NAME}/releases/download/`;
 
 export default {
@@ -77,12 +122,13 @@ export default {
             const exeName = `YouPan-Setup-${ver}-x64.exe`;
             const shaName = `${exeName}.sha256`;
             const base = `${DOWNLOAD_PREFIX}${encodeURIComponent(tag)}`;
+            const atomMeta = await fetchNotesFromAtom(tag);
             jsonText = JSON.stringify({
               tag_name: tag,
               draft: false,
               prerelease: false,
-              body: "",
-              published_at: "",
+              body: atomMeta.body,
+              published_at: atomMeta.publishedAt,
               assets: [
                 { name: exeName, browser_download_url: `${base}/${exeName}`, size: 0 },
                 { name: shaName, browser_download_url: `${base}/${shaName}`, size: 0 },

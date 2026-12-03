@@ -533,7 +533,7 @@ public sealed partial class MainWindow
                         if (head)
                         {
                             var swap = new ObjectAnimationUsingKeyFrames();
-                            for (int tick = appear + 260; tick < finish; tick += 280)
+                            for (int tick = appear + 420; tick < finish; tick += 520)
                                 swap.KeyFrames.Add(new DiscreteObjectKeyFrame { KeyTime = KeyTime.FromTimeSpan(TimeSpan.FromMilliseconds(tick / parameters.Speed)),
                                     Value = glyphs[Random.Shared.Next(glyphs.Length)].ToString() });
                             Storyboard.SetTarget(swap, rune); Storyboard.SetTargetProperty(swap, "Text"); storyboard.Children.Add(swap);

@@ -38,6 +38,7 @@ internal sealed partial class Koi3DHungryFishWindow
     {
         public Koi3DHungryMode DesiredMode;
         public int Variant;
+        public int TankFishIndex;
         public float FishGrowthScale;
         public RectInt32 WidgetRect;
         public bool LightTheme;
@@ -49,6 +50,7 @@ internal sealed partial class Koi3DHungryFishWindow
     OverlayInput pendingInput;
     bool suspendRequested;
     bool returnRequested;
+    float pendingReturnDelaySec;
     bool uiDragging;
     bool wakeDisposed;
     volatile bool shutdown;
@@ -93,6 +95,9 @@ internal sealed partial class Koi3DHungryFishWindow
 
     readonly int formationSlot;
     internal bool IsVisuallyOut => isShown || isFollowActive || isReturningToTank;
+
+    static float ComputeRenderedKoiScale(float fishGrowthScale, int widgetHeightPx)
+        => Math.Clamp(Math.Clamp(fishGrowthScale, 0.30f, 1.65f) * (Math.Max(64, widgetHeightPx) / 292.3f), 0.28f, 1.38f);
 
     internal Koi3DHungryFishWindow(int formationSlot = 0)
     {
@@ -154,6 +159,8 @@ internal sealed partial class Koi3DHungryFishWindow
                     suspendRequested = false;
                     doReturn = returnRequested;
                     returnRequested = false;
+                    if (doReturn) returnDelayRemaining = MathF.Max(returnDelayRemaining, pendingReturnDelaySec);
+                    pendingReturnDelaySec = 0f;
                     draggingNow = uiDragging;
                 }
                 currentUiDragging = draggingNow;
@@ -167,7 +174,7 @@ internal sealed partial class Koi3DHungryFishWindow
                     if (doReturn)
                         BeginReturnToTankOnWorker();
                     if (snap.HasInput)
-                        TickOnWorker(snap.DesiredMode, snap.Variant, snap.FishGrowthScale, snap.WidgetRect, snap.LightTheme, snap.Tank);
+                        TickOnWorker(snap.DesiredMode, snap.Variant, snap.TankFishIndex, snap.FishGrowthScale, snap.WidgetRect, snap.LightTheme, snap.Tank);
                 }
 
                 PumpThreadMessages();
@@ -541,6 +548,7 @@ internal sealed partial class Koi3DHungryFishWindow
 
     void HideOverlayOnWorker()
     {
+        ClearSchoolSlotPosition();
         if (shutdown || !isShown || hwnd == IntPtr.Zero) return;
         ShowWindow(hwnd, 0 /* SW_HIDE */);
         isShown = false;
@@ -563,6 +571,7 @@ internal sealed partial class Koi3DHungryFishWindow
 
     void CleanupNativeResourcesOnWorker()
     {
+        ClearSchoolSlotPosition();
         isShown = false;
         hasUploadedBitmap = false;
         excludeFromCaptureApplied = false;

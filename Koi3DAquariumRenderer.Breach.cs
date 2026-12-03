@@ -7,10 +7,31 @@ namespace OffWorkWidget.WinUI;
 // Worker-owned water entry/exit and the synchronized interaction port.
 internal sealed unsafe partial class Koi3DAquariumRenderer
 {
+    struct FishBreachLaunch
+    {
+        public bool Ready;
+        public float NormX, DirX, NormY, WaterNormY, Z;
+    }
+
+    readonly struct FishLandingRecord
+    {
+        public readonly int FishIndex;
+        public readonly float NormX, DirX;
+        public readonly Vector2? CursorTarget;
+        public FishLandingRecord(int fishIndex, float normX, float dirX, Vector2? cursorTarget)
+        {
+            FishIndex = fishIndex; NormX = normX; DirX = dirX; CursorTarget = cursorTarget;
+        }
+    }
+
     volatile bool hungryFishAway;
     volatile int extraAwayFishMask;
     volatile bool breachApproachActive;
     volatile bool breachLaunchReady;
+    int activeBreachFishIndex = -1;
+    float lastBreachLaunchSimTime = -10f;
+    readonly FishBreachLaunch[] fishLaunches = new FishBreachLaunch[30];
+    readonly System.Collections.Generic.Queue<FishLandingRecord> pendingFishLandings = new();
     float breachLaunchNormX = 0.5f;
     float breachLaunchDirX = 1f;
     float breachLaunchNormY = 0.15f, breachWaterNormY = 0.08f;
@@ -25,11 +46,16 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
     long hungrySelectionVersion = -1;
     int hungryAppearanceVariant;
     float hungryAppearanceScale = 0.85f;
+    readonly int[] fishAppearanceVariants = new int[30];
+    readonly float[] fishAppearanceScales = new float[30];
+    int fishAppearanceCount;
     int HungryFishIndex => Math.Clamp(hungryFishIndex, 0, Math.Max(0, bigKois.Count - 1));
+    int ActiveBreachFishIndex => activeBreachFishIndex >= 0 && activeBreachFishIndex < bigKois.Count ? activeBreachFishIndex : HungryFishIndex;
     (float NormX, float DirX, Vector2? CursorTarget)? pendingBreachLand;
     float returnMinNormX = 0.20f, returnMaxNormX = 0.80f, returnCenterNormY = 0.22f, returnWaterNormY = 0.13f;
 
     public bool HungryFishAway => hungryFishAway;
+    public bool IsFishAway(int fishIndex) => fishIndex < 0 ? hungryFishAway : IsBigKoiAway(fishIndex);
     internal int CurrentHungryFishIndex => HungryFishIndex;
     internal void SetExtraAwayFishMask(int mask) => extraAwayFishMask = mask;
     internal bool IsBigKoiAway(int index)
@@ -41,12 +67,27 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         lock (inputLock) { variant = hungryAppearanceVariant; scale = hungryAppearanceScale; }
     }
 
+    internal bool TryGetFishAppearance(int fishIndex, out int variant, out float scale)
+    {
+        lock (inputLock)
+        {
+            if (fishIndex >= 0 && fishIndex < fishAppearanceCount && fishIndex < fishAppearanceVariants.Length)
+            {
+                variant = fishAppearanceVariants[fishIndex];
+                scale = fishAppearanceScales[fishIndex];
+                return true;
+            }
+        }
+        variant = 0; scale = 0.5f;
+        return false;
+    }
+
     void RefreshHungrySelection()
     {
         if (bigKois.Count == 0) return;
         lock (inputLock)
         {
-            if (breachApproachActive && hungrySelectionVersion != breachApproachVersion)
+            if (breachApproachActive && activeBreachFishIndex < 0 && hungrySelectionVersion != breachApproachVersion)
             {
                 hungrySelectionVersion = breachApproachVersion;
                 hungryFishIndex = breachExitIntent == Koi3DExitIntent.FollowCursor && lastJumpFishIndex >= 0
@@ -56,6 +97,13 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
             var koi = bigKois[HungryFishIndex];
             hungryAppearanceVariant = koi.Variant;
             hungryAppearanceScale = koi.Scale > 0.01f ? koi.Scale : 0.5f;
+            int nApp = Math.Min(bigKois.Count, fishAppearanceVariants.Length);
+            fishAppearanceCount = nApp;
+            for (int i = 0; i < nApp; i++)
+            {
+                fishAppearanceVariants[i] = bigKois[i].Variant;
+                fishAppearanceScales[i] = bigKois[i].Scale > 0.01f ? bigKois[i].Scale : 0.5f;
+            }
         }
     }
 
@@ -97,12 +145,38 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         }
     }
 
-    public void SetHungryFishAway(bool away) { hungryFishAway = away; if (!away) extraAwayFishMask = 0; }
+    public void SetHungryFishAway(bool away) => hungryFishAway = away;
+
+    internal void ClearAllAwayFish()
+    {
+        hungryFishAway = false;
+        extraAwayFishMask = 0;
+        lock (inputLock)
+        {
+            Array.Clear(fishLaunches);
+            pendingFishLandings.Clear();
+        }
+    }
+
+    public void SetFishAway(int fishIndex, bool away)
+    {
+        if (fishIndex < 0 || fishIndex == HungryFishIndex)
+        {
+            hungryFishAway = away;
+            return;
+        }
+        if (fishIndex < 30)
+        {
+            if (away) extraAwayFishMask |= (1 << fishIndex);
+            else extraAwayFishMask &= ~(1 << fishIndex);
+        }
+    }
 
     public void RequestBreachApproach(Koi3DExitIntent intent = Koi3DExitIntent.BreachJump)
     {
         lock (inputLock)
         {
+            activeBreachFishIndex = -1;
             breachApproachVersion++;
             breachExitIntent = intent;
             breachLaunchReady = false;
@@ -111,7 +185,27 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         }
     }
 
-    bool UpdateBreachApproach(BigKoiState koi, float scale, float dt,
+    public bool TryRequestFishBreachApproach(int fishIndex, Koi3DExitIntent intent = Koi3DExitIntent.BreachJump)
+    {
+        lock (inputLock)
+        {
+            if (fishIndex < 0 || fishIndex >= 30 || fishIndex >= fishAppearanceCount) return false;
+            if (IsBigKoiAway(fishIndex)) return false;
+            if (fishLaunches[fishIndex].Ready) return true;
+            // Enforce sequential one-by-one water surface exits with a 0.42s gap between fish.
+            if (breachApproachActive && ActiveBreachFishIndex != fishIndex) return false;
+            if (simTime - lastBreachLaunchSimTime < 0.42f) return false;
+            activeBreachFishIndex = fishIndex;
+            breachApproachVersion++;
+            breachExitIntent = intent;
+            fishLaunches[fishIndex].Ready = false;
+            breachApproachElapsed = 0f;
+            breachApproachActive = true;
+            return true;
+        }
+    }
+
+    bool UpdateBreachApproach(BigKoiState koi, int koiIndex, float scale, float dt,
         out Vector3 desired, out float speed, out Vector3 heading)
     {
         desired = Vector3.Zero;
@@ -121,7 +215,7 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         Koi3DExitIntent intent;
         lock (inputLock)
         {
-            if (!breachApproachActive || hungryFishAway) return true;
+            if (!breachApproachActive || IsBigKoiAway(koiIndex) || ActiveBreachFishIndex != koiIndex) return true;
             version = breachApproachVersion;
             intent = breachExitIntent;
         }
@@ -155,15 +249,37 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         lock (inputLock)
         {
             if (!breachApproachActive || version != breachApproachVersion) return true;
-            breachLaunchNormX = clip.W > 0.01f ? Math.Clamp(0.5f + clip.X / clip.W * 0.5f, 0.05f, 0.95f) : 0.5f;
-            breachLaunchNormY = clip.W > 0.01f ? 0.5f - clip.Y / clip.W * 0.5f : 0.15f;
-            breachWaterNormY = water.W > 0.01f ? 0.5f - water.Y / water.W * 0.5f : 0.08f;
-            breachLaunchDirX = breachApproachDirection;
-            breachLaunchZ = koi.Pos.Z;
-            breachLaunchReady = true;
+            float lnx = clip.W > 0.01f ? Math.Clamp(0.5f + clip.X / clip.W * 0.5f, 0.05f, 0.95f) : 0.5f;
+            float lny = clip.W > 0.01f ? 0.5f - clip.Y / clip.W * 0.5f : 0.15f;
+            float wny = water.W > 0.01f ? 0.5f - water.Y / water.W * 0.5f : 0.08f;
+            if (activeBreachFishIndex < 0)
+            {
+                breachLaunchNormX = lnx;
+                breachLaunchNormY = lny;
+                breachWaterNormY = wny;
+                breachLaunchDirX = breachApproachDirection;
+                breachLaunchZ = koi.Pos.Z;
+                breachLaunchReady = true;
+                hungryFishAway = true;
+                lastJumpFishIndex = koiIndex;
+            }
+            else if (koiIndex >= 0 && koiIndex < 30)
+            {
+                fishLaunches[koiIndex] = new FishBreachLaunch
+                {
+                    Ready = true,
+                    NormX = lnx,
+                    DirX = breachApproachDirection,
+                    NormY = lny,
+                    WaterNormY = wny,
+                    Z = koi.Pos.Z
+                };
+                if (koiIndex == HungryFishIndex) hungryFishAway = true;
+                else extraAwayFishMask |= (1 << koiIndex);
+            }
             breachApproachActive = false;
-            hungryFishAway = true;
-            lastJumpFishIndex = HungryFishIndex;
+            activeBreachFishIndex = -1;
+            lastBreachLaunchSimTime = simTime;
             koi.FeedTarget = null;
         }
         SpawnRipple(koi.Pos.X, koi.Pos.Z, 1.40f, 0.78f);
@@ -178,8 +294,57 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         {
             breachApproachVersion++;
             breachApproachActive = false;
+            activeBreachFishIndex = -1;
             breachLaunchReady = false;
             pendingBreachLand = null;
+        }
+    }
+
+    public void CancelFishBreachApproach(int fishIndex)
+    {
+        lock (inputLock)
+        {
+            if (fishIndex >= 0 && fishIndex < 30) fishLaunches[fishIndex].Ready = false;
+            if (breachApproachActive && activeBreachFishIndex == fishIndex)
+            {
+                breachApproachVersion++;
+                breachApproachActive = false;
+                activeBreachFishIndex = -1;
+            }
+        }
+    }
+
+    public bool TryConsumeFishBreachLaunch(int fishIndex, out float normX, out float dirX, out float normY, out float waterNormY)
+    {
+        lock (inputLock)
+        {
+            if (fishIndex >= 0 && fishIndex < 30 && fishLaunches[fishIndex].Ready)
+            {
+                var l = fishLaunches[fishIndex];
+                fishLaunches[fishIndex].Ready = false;
+                normX = l.NormX;
+                dirX = l.DirX;
+                normY = l.NormY;
+                waterNormY = l.WaterNormY;
+                return true;
+            }
+        }
+        normX = 0.5f; dirX = 1f; normY = breachLaunchNormY; waterNormY = breachWaterNormY;
+        return false;
+    }
+
+    public void CompleteFishBreachLanding(int fishIndex, float normX, float dirX, Vector2? cursorTarget = null)
+    {
+        lock (inputLock)
+        {
+            if (fishIndex >= 0 && fishIndex < 30) fishLaunches[fishIndex].Ready = false;
+            if (breachApproachActive && activeBreachFishIndex == fishIndex)
+            {
+                breachApproachVersion++;
+                breachApproachActive = false;
+                activeBreachFishIndex = -1;
+            }
+            pendingFishLandings.Enqueue(new FishLandingRecord(fishIndex, Math.Clamp(normX, 0.14f, 0.86f), dirX >= 0f ? 1f : -1f, cursorTarget));
         }
     }
 
@@ -219,11 +384,17 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
     }
 
     void ApplyBreachLanding(float normX, float dirX, Vector2? cursorTarget)
+        => ApplyFishBreachLanding(HungryFishIndex, normX, dirX, cursorTarget);
+
+    void ApplyFishBreachLanding(int fishIndex, float normX, float dirX, Vector2? cursorTarget)
     {
         if (bigKois.Count == 0) return;
-        var koi = bigKois[HungryFishIndex];
+        int resolvedIndex = Math.Clamp(fishIndex, 0, bigKois.Count - 1);
+        var koi = bigKois[resolvedIndex];
         float scale = koi.Scale > 0.01f ? koi.Scale : (fishScale > 0.01f ? fishScale : 0.5f);
-        float z = breachLaunchZ;
+        float z = (resolvedIndex >= 0 && resolvedIndex < 30 && MathF.Abs(fishLaunches[resolvedIndex].Z) > 0.0001f)
+            ? fishLaunches[resolvedIndex].Z
+            : breachLaunchZ;
         GetCameraRay(normX * 2f - 1f, 1f - breachLaunchNormY * 2f, out Vector3 origin, out Vector3 ray);
         float worldX = MathF.Abs(ray.Z) > 0.001f ? (origin + ray * ((z - origin.Z) / ray.Z)).X : 0f;
         koi.Yaw = dirX >= 0f ? 0f : MathF.PI;
@@ -283,7 +454,8 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         koi.OrbitTurn = koi.NoProgressTimer = 0f;
         koi.ProgressAnchor = koi.OrbitAnchor = koi.Pos;
         if (ReferenceEquals(curiousKoi, koi)) curiousKoi = null;
-        hungryFishAway = false;
+        if (resolvedIndex == HungryFishIndex) hungryFishAway = false;
+        if (resolvedIndex >= 0 && resolvedIndex < 30) extraAwayFishMask &= ~(1 << resolvedIndex);
         // The entry disturbance belongs to the water surface, not the airborne overlay.
         SpawnRipple(worldX, z, 1.85f, 0.88f);
         pendingRipples.Add(new PendingRipple { X = worldX, Z = z, Delay = 0.14f, MaxScale = 1.35f, Opacity = 0.64f });

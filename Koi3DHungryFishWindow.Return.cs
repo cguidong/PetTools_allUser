@@ -14,10 +14,11 @@ internal sealed partial class Koi3DHungryFishWindow
     Vector2 returnFrom, returnTo, returnVelocity;
     float returnNormX;
     Vector2? returnCursorTarget;
+    float returnDelayRemaining;
 
     internal bool IsReturningToTank => isReturningToTank;
 
-    internal bool BeginReturnToTank()
+    internal bool BeginReturnToTank(float delaySeconds = 0f)
     {
         if (shutdown) return false;
         lock (stateLock)
@@ -25,6 +26,7 @@ internal sealed partial class Koi3DHungryFishWindow
             if (shutdown) return false;
             if (isReturningToTank) return true;
             if (!isFollowActive) return false;
+            pendingReturnDelaySec = MathF.Max(0f, delaySeconds);
             returnRequested = true;
             isReturningToTank = true;
             isFollowActive = false;
@@ -33,7 +35,7 @@ internal sealed partial class Koi3DHungryFishWindow
         return true;
     }
 
-    bool BeginReturnToTankOnWorker()
+    bool BeginReturnToTankOnWorker(float delaySeconds = 0f)
     {
         if (state.IsReturning) return true;
         if (!state.TryBeginReturn(followInitialized))
@@ -42,6 +44,7 @@ internal sealed partial class Koi3DHungryFishWindow
             return false;
         }
         returnInitialized = returnLanded = false;
+        returnDelayRemaining = MathF.Max(returnDelayRemaining, MathF.Max(0f, delaySeconds));
         returnCursorTarget = null;
         approachRequested = false;
         jumpStartSec = -1;
@@ -50,19 +53,48 @@ internal sealed partial class Koi3DHungryFishWindow
         return true;
     }
 
-    void StepReturnToTank(double now, float dt, int variant, float scale, RectInt32 rect, bool light, IKoi3DInteractionTank? tank)
+    void StepReturnToTank(double now, float dt, int variant, int tankFishIndex, float scale, RectInt32 rect, bool light, IKoi3DInteractionTank? tank)
     {
         if (tank == null) { SuspendOnWorker(); return; }
         if (returnLanded)
         {
             HideOverlayOnWorker();
-            if (formationSlot > 0 || !tank.HungryFishAway || (returnLandedAtSec >= 0 && now - returnLandedAtSec >= 1.5))
+            bool stillAway = formationSlot == 0 ? tank.HungryFishAway : (tankFishIndex >= 0 && tank.IsFishAway(tankFishIndex));
+            if (!stillAway || (returnLandedAtSec >= 0 && now - returnLandedAtSec >= 1.5))
             {
-                if (formationSlot == 0 && tank.HungryFishAway) tank.SetHungryFishAway(false);
+                if (stillAway)
+                {
+                    if (formationSlot == 0) tank.SetHungryFishAway(false);
+                    else if (tankFishIndex >= 0) tank.SetFishAway(tankFishIndex, false);
+                }
                 returnLandedAtSec = -1;
                 state.Reset();
                 isReturningToTank = false;
             }
+            return;
+        }
+        // Staggered sequential return: hold cleanly outside the tank with gentle deceleration while earlier fish dive in.
+        if (!returnInitialized && returnDelayRemaining > 0f)
+        {
+            returnDelayRemaining = MathF.Max(0f, returnDelayRemaining - dt);
+            float damp = MathF.Max(0f, 1f - dt * 5.0f);
+            followVx *= damp;
+            followVy *= damp;
+            followX += followVx * dt;
+            followY += followVy * dt;
+            if (MathF.Abs(followVx) > 14f) followFacing = followVx >= 0f ? 1 : -1;
+            float wTargetYaw = followFacing > 0 ? 0f : -MathF.PI;
+            curYaw = Math.Clamp(curYaw, -MathF.PI, 0f);
+            float wYawDiff = wTargetYaw - curYaw;
+            curYaw += wYawDiff * MathF.Min(1f, dt * 7.5f);
+            float wSpeed = MathF.Sqrt(followVx * followVx + followVy * followVy);
+            curPitch += (Math.Clamp(-followVy / MathF.Max(140f, wSpeed), -0.35f, 0.35f) - curPitch) * MathF.Min(1f, dt * 8f);
+            curRoll += (Math.Clamp(wYawDiff * 0.16f, -0.25f, 0.25f) - curRoll) * MathF.Min(1f, dt * 8f);
+            curBend += (Math.Clamp(-wYawDiff * 0.24f, -0.35f, 0.35f) - curBend) * MathF.Min(1f, dt * 9f);
+            wagPhase += dt * (7.5f + MathF.Min(8f, wSpeed * 0.025f));
+            float waitScale = ComputeRenderedKoiScale(scale, rect.Height);
+            PresentFrame((int)MathF.Round(followX - BufW * 0.5f), (int)MathF.Round(followY - BufH * 0.5f),
+                variant, 0.15f, 1.0f, waitScale, light, 1f);
             return;
         }
         // Hovering into the tank is a return command even without a click.
@@ -76,16 +108,7 @@ internal sealed partial class Koi3DHungryFishWindow
             returnInitialized = true;
             returnStartSec = now;
             returnFrom = new Vector2(followX, followY);
-            float normY;
-            if (formationSlot > 0)
-            {
-                returnNormX = Math.Clamp((followX - rect.X) / Math.Max(1f, rect.Width), 0.18f, 0.82f);
-                normY = 0.19f;
-            }
-            else
-            {
-                tank.PrepareCursorReturn((followX - rect.X) / Math.Max(1f, rect.Width), out returnNormX, out normY);
-            }
+            tank.PrepareCursorReturn((followX - rect.X) / Math.Max(1f, rect.Width), out returnNormX, out float normY);
             returnTo = new Vector2(rect.X + returnNormX * rect.Width, rect.Y + normY * rect.Height);
             returnDuration = Math.Clamp(Vector2.Distance(returnFrom, returnTo) / 480f, 0.45f, 1.8f);
             returnVelocity = new Vector2(Math.Clamp(followVx, -300f, 300f), Math.Clamp(followVy, -300f, 300f));
@@ -100,7 +123,7 @@ internal sealed partial class Koi3DHungryFishWindow
         {
             returnLanded = true;
             returnLandedAtSec = now;
-            if (formationSlot == 0) tank.CompleteBreachLanding(returnNormX, followFacing, returnCursorTarget);
+            if (formationSlot == 0) tank.CompleteBreachLanding(returnNormX, followFacing, returnCursorTarget); else if (tankFishIndex >= 0) tank.CompleteFishBreachLanding(tankFishIndex, returnNormX, followFacing, returnCursorTarget);
             HideOverlay();
             return;
         }
@@ -118,7 +141,7 @@ internal sealed partial class Koi3DHungryFishWindow
         curRoll += (Math.Clamp(yawDiff * 0.16f, -0.22f, 0.22f) - curRoll) * MathF.Min(1f, dt * 8f);
         curBend += (Math.Clamp(-yawDiff * 0.20f, -0.30f, 0.30f) - curBend) * MathF.Min(1f, dt * 8f);
         wagPhase += dt * (7f + MathF.Min(10f, speed * 0.025f));
-        float renderedScale = Math.Clamp(Math.Clamp(scale, 0.42f, 1.65f) * (rect.Height / 292.3f), 0.34f, 1.38f);
+        float renderedScale = ComputeRenderedKoiScale(scale, rect.Height);
         PresentFrame((int)MathF.Round(path.Position.X - BufW * 0.5f), (int)MathF.Round(path.Position.Y - BufH * 0.5f),
             variant, 0.16f, 1.2f, renderedScale, light, 1f);
     }

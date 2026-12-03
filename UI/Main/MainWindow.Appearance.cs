@@ -242,6 +242,7 @@ public sealed partial class MainWindow
         if (surface.RequestedTheme != latestTheme)
         {
             surface.RequestedTheme = latestTheme;
+            WindowBackdropCapture.PreferDarkOcclusion = latestTheme == ElementTheme.Dark;
             UiTypography.Apply(surface, latestTheme == ElementTheme.Dark);
             countdownStream?.SyncSlimMetrics(latestTheme == ElementTheme.Dark);
             fittedCaptionText = null;

@@ -122,6 +122,7 @@ internal static partial class WindowBackdropCapture
 
     // Diagnostic: the window/reason that kept the last frame incomplete.
     internal static string? LastPendingReason;
+    internal static IntPtr LastPendingWindow;
 
     internal static Frame CaptureAt(IntPtr excludedHandle, int targetX, int targetY, int width, int height,
         byte[]? reusableOutput = null, byte[]? sliceBuffer = null, bool preservePendingScene = true,
@@ -161,6 +162,7 @@ internal static partial class WindowBackdropCapture
             if (ReferenceEquals(output, sliceBuffer)) sliceBuffer = null;
 
             LastPendingReason = null;
+            LastPendingWindow = IntPtr.Zero;
             var ctx = new CapturePassContext(excludedHandle, target, width, height, output, sliceBuffer,
                 preservePendingScene, avoidBlockingSources, allowPendingFill, allowPrintFallback);
 

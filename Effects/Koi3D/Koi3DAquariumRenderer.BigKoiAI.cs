@@ -18,15 +18,20 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
         float ndcY = -(ny * 2f - 1f);
         GetCameraRay(ndcX, ndcY, out Vector3 rayOrigin, out Vector3 rayDir);
 
-        for (int i = 0; i < bigKois.Count; i++)
+        // When fish are hungry or returning from outside the tank, never let a click-on-koi
+        // swallow the user's feeding click — always drop food reliably.
+        if (hungerAnticipation < 0.5f && !hungryFishAway && extraAwayFishMask == 0)
         {
-            if (IsBigKoiAway(i)) continue;
-            var k = bigKois[i];
-            float ksScale = k.Scale > 0.01f ? k.Scale : fishScale;
-            if (RaySphereIntersect(rayOrigin, rayDir, k.Pos, 1.25f * ksScale))
+            for (int i = 0; i < bigKois.Count; i++)
             {
-                StartleBigKoi(k, rayOrigin + rayDir * 8f);
-                return false;
+                if (IsBigKoiAway(i)) continue;
+                var k = bigKois[i];
+                float ksScale = k.Scale > 0.01f ? k.Scale : fishScale;
+                if (RaySphereIntersect(rayOrigin, rayDir, k.Pos, 1.25f * ksScale))
+                {
+                    StartleBigKoi(k, rayOrigin + rayDir * 8f);
+                    return false;
+                }
             }
         }
 
@@ -711,9 +716,9 @@ internal sealed unsafe partial class Koi3DAquariumRenderer
                 }
             }
         }
-        else if (koiIndex == HungryFishIndex && breachApproachActive && !hungryFishAway)
+        else if (koiIndex == ActiveBreachFishIndex && breachApproachActive && !IsBigKoiAway(koiIndex))
         {
-            if (UpdateBreachApproach(koi, koiScale, dt, out desired, out targetSpeed, out Vector3 exitHeading)) return;
+            if (UpdateBreachApproach(koi, koiIndex, koiScale, dt, out desired, out targetSpeed, out Vector3 exitHeading)) return;
             feedingHeading = exitHeading;
             steerResp = 6f;
             pausingAtGlass = true;

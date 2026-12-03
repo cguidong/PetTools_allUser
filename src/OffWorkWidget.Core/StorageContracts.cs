@@ -39,12 +39,14 @@ namespace OffWorkWidget
         bool Koi3DBreedingEnabled { get; }
         int Koi3DWaterStyle { get; }
         bool Koi3DHungryInteractionEnabled { get; }
+        bool Koi3DMultiFishFollowEnabled { get; }
         double Koi3DHungryFollowHours { get; }
         DateTimeOffset Koi3DLastFeedUtc { get; }
 
         void SetKoi3DWaterStyle(int style);
         void SetKoi3DHungryInteractionEnabled(bool enabled);
         void SetKoi3DHungryFollowHours(double hours);
+        void SetKoi3DMultiFishFollowEnabled(bool enabled);
         void RecordKoi3DFeedInteraction();
         (double Scale, int Variant, int Gender)[] GetKoi3DActiveColony();
         bool EvaluateKoi3DHunger(Settings? settings = null);

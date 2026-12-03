@@ -44,7 +44,7 @@ internal sealed partial class Koi3DHungryFishWindow
         HideOverlayOnWorker();
     }
 
-    internal void Update(Koi3DHungryMode desiredMode, int variant, float fishGrowthScale, RectInt32 widgetRect, bool lightTheme, IKoi3DInteractionTank? tankRenderer, int targetMoveFps = 60)
+    internal void Update(Koi3DHungryMode desiredMode, int variant, float fishGrowthScale, RectInt32 widgetRect, bool lightTheme, IKoi3DInteractionTank? tankRenderer, int targetMoveFps = 60, int tankFishIndex = -1)
     {
         if (shutdown) return;
         bool shouldWake;
@@ -56,6 +56,7 @@ internal sealed partial class Koi3DHungryFishWindow
             {
                 DesiredMode = desiredMode,
                 Variant = variant,
+                TankFishIndex = tankFishIndex,
                 FishGrowthScale = fishGrowthScale,
                 WidgetRect = widgetRect,
                 LightTheme = lightTheme,
@@ -69,24 +70,24 @@ internal sealed partial class Koi3DHungryFishWindow
         if (shouldWake) SignalWake();
     }
 
-    void TickOnWorker(Koi3DHungryMode desiredMode, int variant, float fishGrowthScale, RectInt32 widgetRect, bool lightTheme, IKoi3DInteractionTank? tankRenderer)
+    void TickOnWorker(Koi3DHungryMode desiredMode, int variant, int tankFishIndex, float fishGrowthScale, RectInt32 widgetRect, bool lightTheme, IKoi3DInteractionTank? tankRenderer)
     {
         if (shutdown || hwnd == IntPtr.Zero || dibBits == IntPtr.Zero || soloRenderer == null) return;
         double now = clock.Elapsed.TotalSeconds;
         float dt = (float)Math.Clamp(now - lastTickSec, 0.004, 0.05);
         lastTickSec = now;
 
-        if (state.IsReturning || (mode == Koi3DHungryMode.FollowCursor && desiredMode != Koi3DHungryMode.FollowCursor && BeginReturnToTankOnWorker()))
+        if (state.IsReturning || (mode == Koi3DHungryMode.FollowCursor && desiredMode != Koi3DHungryMode.FollowCursor && BeginReturnToTankOnWorker(formationSlot * 0.30f)))
         {
             isReturningToTank = state.IsReturning;
             isFollowActive = false;
             if (returnLanded && desiredMode == Koi3DHungryMode.None)
             {
-                if (formationSlot == 0) tankRenderer?.SetHungryFishAway(false);
+                if (formationSlot == 0) tankRenderer?.SetHungryFishAway(false); else if (tankFishIndex >= 0) tankRenderer?.SetFishAway(tankFishIndex, false);
                 SuspendOnWorker();
                 return;
             }
-            StepReturnToTank(now, dt, variant, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
+            StepReturnToTank(now, dt, variant, tankFishIndex, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
             isReturningToTank = state.IsReturning;
             return;
         }
@@ -95,22 +96,22 @@ internal sealed partial class Koi3DHungryFishWindow
             && state.DecideCursor(Koi3DInteractionMotion.IsInsideTank(cursor.X, cursor.Y, widgetRect.X, widgetRect.Y,
                 widgetRect.Width, widgetRect.Height), followInitialized) != Koi3DCursorAction.FollowOutside)
         {
-            if (BeginReturnToTankOnWorker())
+            if (BeginReturnToTankOnWorker(formationSlot * 0.28f))
             {
                 isReturningToTank = state.IsReturning;
                 isFollowActive = false;
-                StepReturnToTank(now, dt, variant, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
+                StepReturnToTank(now, dt, variant, tankFishIndex, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
                 isReturningToTank = state.IsReturning;
             }
             else
             {
-                if (formationSlot == 0 && followLaunchRequested) tankRenderer.CancelBreachApproach();
+                if (followLaunchRequested) { if (formationSlot == 0) tankRenderer.CancelBreachApproach(); else if (tankFishIndex >= 0) tankRenderer.CancelFishBreachApproach(tankFishIndex); }
                 followLaunchRequested = false;
                 followInitialized = false;
                 isFollowActive = false;
                 isReturningToTank = false;
                 state.Enter(Koi3DHungryMode.FollowCursor);
-                if (formationSlot == 0) tankRenderer.SetHungryFishAway(false);
+                if (formationSlot == 0) tankRenderer.SetHungryFishAway(false); else if (tankFishIndex >= 0) tankRenderer.SetFishAway(tankFishIndex, false);
                 HideOverlayOnWorker();
             }
             return;
@@ -134,7 +135,7 @@ internal sealed partial class Koi3DHungryFishWindow
             }
             else if (mode == Koi3DHungryMode.FollowCursor)
             {
-                if (formationSlot == 0) tankRenderer?.CancelBreachApproach();
+                if (formationSlot == 0) tankRenderer?.CancelBreachApproach(); else if (tankFishIndex >= 0) tankRenderer?.CancelFishBreachApproach(tankFishIndex);
                 followInitialized = false;
                 followLaunchRequested = false;
             }
@@ -143,11 +144,11 @@ internal sealed partial class Koi3DHungryFishWindow
         if (mode == Koi3DHungryMode.BreachJump)
         {
             isFollowActive = false;
-            StepBreachJump(now, dt, variant, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
+            StepBreachJump(now, dt, variant, tankFishIndex, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
         }
         else if (mode == Koi3DHungryMode.FollowCursor)
         {
-            StepFollowCursor(now, dt, variant, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
+            StepFollowCursor(now, dt, variant, tankFishIndex, fishGrowthScale, widgetRect, lightTheme, tankRenderer);
             isFollowActive = followInitialized && !state.IsReturning;
         }
         isReturningToTank = state.IsReturning;

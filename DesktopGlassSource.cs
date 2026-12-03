@@ -521,18 +521,26 @@ internal sealed partial class DesktopGlassSource : IDisposable
         if (card.IsLoaded) Start();
     }
 
-    static readonly string[] RemoteOverlayClasses = { "ORAY_FLUTTER_VIEW_CONTAINER" };
+    IntPtr autoDxgiWindow;
+    long nextAutoDxgiPromoteAt;
+    static readonly string[] RemoteOverlayClasses =
+    {
+        "ORAY_FLUTTER_VIEW_CONTAINER",
+        "FlutterMultiWindow",
+        "FLUTTER_RUNNER_WIN32_WINDOW"
+    };
 
     internal void UpdateRemoteBackdrop(bool triggerCapture = true)
     {
         if (disposed || !IsActive || Environment.TickCount64 < nextOverlayCheck) return;
-        // Packaged apps or users who explicitly enabled AllowScreenCapture stay visible to screenshots.
-        if ((StoreEnvironment.IsPackaged || ScreenCaptureExperiment.UserAllowScreenCapture) && !ScreenCaptureExperiment.ForceTest) return;
+        // Packaged apps stay visible to screenshots. On Win10 standalone, UserAllowScreenCapture also keeps DXGI off.
+        if (StoreEnvironment.IsPackaged && !ScreenCaptureExperiment.ForceTest) return;
         // On Windows 10: automatically switch to borderless visible mode while Sunlogin/ToDesk/RDP is active,
         // and switch back to ultra-fast GPU DXGI when remote control disconnects.
         // Probe off the UI thread so EnumWindows/process queries never hitch the UI message pump.
         if (ScreenCaptureExperiment.PreferScreenCapture && !ScreenCaptureExperiment.ForceTest && !ScreenCaptureExperiment.Win10BlackBoxDetected)
         {
+            if (ScreenCaptureExperiment.UserAllowScreenCapture) return;
             nextOverlayCheck = Environment.TickCount64 + 600;
             if (Interlocked.Exchange(ref remoteCheckInFlight, 1) != 0) return;
             _ = Task.Run(() =>
@@ -574,12 +582,27 @@ internal sealed partial class DesktopGlassSource : IDisposable
         nextOverlayCheck = Environment.TickCount64 + 250;
         if (!GetWindowRect(handle, out var w)) return;
         bool active = false;
+        if (autoDxgiWindow != IntPtr.Zero)
+        {
+            if (WindowBackdropCapture.IsWindowAvailable(autoDxgiWindow) && GetWindowRect(autoDxgiWindow, out var ar) &&
+                ar.Left < w.Right && w.Left < ar.Right && ar.Top < w.Bottom && w.Top < ar.Bottom)
+            {
+                active = true;
+            }
+            else
+            {
+                autoDxgiWindow = IntPtr.Zero;
+            }
+        }
+        if (!active)
         foreach (string cls in RemoteOverlayClasses)
         {
             IntPtr overlay = IntPtr.Zero;
+            bool requireSunloginCheck = cls.StartsWith("Flutter", StringComparison.OrdinalIgnoreCase);
             while ((overlay = FindWindowEx(IntPtr.Zero, overlay, cls, null)) != IntPtr.Zero)
             {
                 if (!WindowBackdropCapture.IsWindowAvailable(overlay) || !GetWindowRect(overlay, out var r)) continue;
+                if (requireSunloginCheck && !WindowBackdropCapture.IsSunloginWindow(overlay)) continue;
                 if (r.Left < w.Right && w.Left < r.Right && r.Top < w.Bottom && w.Top < r.Bottom)
                 {
                     active = true;
@@ -596,6 +619,28 @@ internal sealed partial class DesktopGlassSource : IDisposable
         }
         hasCapturedSceneStamp = false;
         if (triggerCapture && !inFlight) Capture();
+    }
+
+    internal void TryPromoteWin11AutoDxgi(IntPtr culpritWindow, string? reason)
+    {
+        if (disposed || !IsActive || StoreEnvironment.IsPackaged || ScreenCaptureExperiment.Enabled || ScreenCaptureExperiment.RemoteEnabled) return;
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 22000)) return;
+        if (culpritWindow == IntPtr.Zero || culpritWindow == handle) return;
+        long now = Environment.TickCount64;
+        if (now < nextAutoDxgiPromoteAt) return;
+        nextAutoDxgiPromoteAt = now + 500;
+        if (!WindowBackdropCapture.IsWindowAvailable(culpritWindow) || !GetWindowRect(handle, out var w) || !GetWindowRect(culpritWindow, out var r)) return;
+        if (!(r.Left < w.Right && w.Left < r.Right && r.Top < w.Bottom && w.Top < r.Bottom)) return;
+        lock (ScreenCaptureExperiment.RemoteGate)
+        {
+            if (ScreenCaptureExperiment.RemoteEnabled) return;
+            if (!SetWindowDisplayAffinity(handle, 0x11u)) return;
+            ScreenCaptureExperiment.RemoteEnabled = true;
+            autoDxgiWindow = culpritWindow;
+        }
+        try { App.RecordEvent("win11-auto-dxgi-promote reason=" + (reason ?? "-")); } catch { }
+        hasCapturedSceneStamp = false;
+        if (!inFlight && !paused) Capture();
     }
 
     internal void Start()

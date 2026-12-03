@@ -502,14 +502,15 @@ public sealed class AppUpdateService : IDisposable
                 string exeName = $"YouPan-Setup-{ver}-x64.exe";
                 string shaName = exeName + ".sha256";
                 string baseDownload = $"https://github.com/{ReleaseRepositoryOwner}/{ReleaseRepositoryName}/releases/download/{Uri.EscapeDataString(tag)}";
+                var (atomBody, atomPublishedAt) = await TryFetchReleaseNotesFromAtomAsync(webClient, tag, ct).ConfigureAwait(false);
 
                 return JsonSerializer.Serialize(new
                 {
                     tag_name = tag,
                     draft = false,
                     prerelease = false,
-                    body = "",
-                    published_at = "",
+                    body = atomBody,
+                    published_at = atomPublishedAt,
                     assets = new[]
                     {
                         new { name = exeName, browser_download_url = $"{baseDownload}/{exeName}", size = 0L },
@@ -526,6 +527,52 @@ public sealed class AppUpdateService : IDisposable
             }
         }
         return null;
+    }
+
+    static async Task<(string Body, string PublishedAt)> TryFetchReleaseNotesFromAtomAsync(HttpClient webClient, string tag, CancellationToken ct)
+    {
+        try
+        {
+            string atomUrl = $"https://github.com/{ReleaseRepositoryOwner}/{ReleaseRepositoryName}/releases.atom";
+            using var req = new HttpRequestMessage(HttpMethod.Get, atomUrl);
+            req.Headers.Accept.ParseAdd("application/atom+xml");
+            using var resp = await webClient.SendAsync(req, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return ("", "");
+            string xml = await resp.Content.ReadAsStringAsync(ct).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(xml)) return ("", "");
+
+            var doc = System.Xml.Linq.XDocument.Parse(xml);
+            System.Xml.Linq.XNamespace atom = "http://www.w3.org/2005/Atom";
+            string encodedTag = Uri.EscapeDataString(tag);
+            foreach (var entry in doc.Descendants(atom + "entry"))
+            {
+                string linkHref = entry.Element(atom + "link")?.Attribute("href")?.Value ?? "";
+                string entryId = entry.Element(atom + "id")?.Value ?? "";
+                if (!linkHref.Contains($"/releases/tag/{encodedTag}", StringComparison.OrdinalIgnoreCase) &&
+                    !linkHref.Contains($"/releases/tag/{tag}", StringComparison.OrdinalIgnoreCase) &&
+                    !entryId.EndsWith($"/{tag}", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string rawHtml = entry.Element(atom + "content")?.Value ?? "";
+                string publishedAt = (entry.Element(atom + "updated")?.Value ?? "").Trim();
+                string decoded = System.Net.WebUtility.HtmlDecode(rawHtml);
+                string plain = System.Text.RegularExpressions.Regex.Replace(decoded, @"<li[^>]*>", "\n- ", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                plain = System.Text.RegularExpressions.Regex.Replace(plain, @"<(?:br|/p|/div|/li|/h[1-6])\s*/?>", "\n", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                plain = System.Text.RegularExpressions.Regex.Replace(plain, @"<[^>]+>", "");
+                plain = plain.Replace("\r", "");
+                plain = System.Text.RegularExpressions.Regex.Replace(plain, @"[ \t]+\n", "\n");
+                plain = System.Text.RegularExpressions.Regex.Replace(plain, @"\n{3,}", "\n\n").Trim();
+                return (plain, publishedAt);
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch
+        {
+        }
+        return ("", "");
     }
 
     static string? GetProxyBaseUrl()

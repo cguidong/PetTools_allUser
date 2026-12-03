@@ -49,6 +49,7 @@ internal static partial class WindowBackdropCapture
             ClassBuffer.Clear();
             if (GetClassName(source, ClassBuffer, ClassBuffer.Capacity) <= 0) ClassBuffer.Append("?");
             LastPendingReason = reason + ":" + ClassBuffer;
+            LastPendingWindow = source;
             PendingRegion = true;
         }
     }

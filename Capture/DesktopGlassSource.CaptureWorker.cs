@@ -356,6 +356,38 @@ internal sealed partial class DesktopGlassSource
             }
         }
 
+        // Unified Win10 & Win11 anti-dead-black guard (covers DRM hardware-protected video,
+        // Win10 PrintWindow/hardware-accelerated black frames, remote virtual displays, and Store WGC blocks):
+        // whenever >= 99.5% of the card interior is dead pure black, substitute YouPan's Day/Night frosted tone.
+        if (!blackBoxCutout && fresh.Success && !fresh.IsDirectGpu && fresh.PixelsBGRA.Length >= byteCount)
+        {
+            int cardOffX = req.CardX - req.Left;
+            int cardOffY = req.CardY - req.Top;
+            if (BlackBoxCutoutDetector.IsInteriorPureBlack(
+                    fresh.PixelsBGRA, fresh.Width, fresh.Height,
+                    cardOffX, cardOffY, req.CardWidth, req.CardHeight, out double deadBlackRatio) &&
+                deadBlackRatio >= 0.995)
+            {
+                bool preferDark = WindowBackdropCapture.PreferDarkOcclusion;
+                byte r = preferDark ? (byte)48 : (byte)243;
+                byte g = preferDark ? (byte)52 : (byte)245;
+                byte b = preferDark ? (byte)60 : (byte)248;
+                byte[] buf = fresh.PixelsBGRA;
+                for (int i = 0; i + 3 < byteCount; i += 4)
+                {
+                    buf[i] = b;
+                    buf[i + 1] = g;
+                    buf[i + 2] = r;
+                    buf[i + 3] = 255;
+                }
+                if (req.SampleMetrics)
+                {
+                    analysis = ComputeMetrics(buf, fresh.Width, fresh.Height, req.Left, req.Top,
+                        req.CardX, req.CardY, req.CardWidth, req.CardHeight, req.Regions);
+                }
+            }
+        }
+
         var previous = req.Previous;
         bool unchanged = !blackBoxCutout && req.CompareScene && fresh.Success && previous != null && !previous.IsDirectGpu &&
             fresh.LayoutStamp == previous.LayoutStamp &&

@@ -42,11 +42,13 @@ namespace OffWorkWidget
         bool IKoiColonyRepository.Koi3DBreedingEnabled => Koi3DBreedingEnabled;
         int IKoiColonyRepository.Koi3DWaterStyle => Koi3DWaterStyle;
         bool IKoiColonyRepository.Koi3DHungryInteractionEnabled => Koi3DHungryInteractionEnabled;
+        bool IKoiColonyRepository.Koi3DMultiFishFollowEnabled => Koi3DMultiFishFollowEnabled;
         double IKoiColonyRepository.Koi3DHungryFollowHours => Koi3DHungryFollowHours;
         DateTimeOffset IKoiColonyRepository.Koi3DLastFeedUtc => Koi3DLastFeedUtc;
         void IKoiColonyRepository.SetKoi3DWaterStyle(int style) => SetKoi3DWaterStyle(style);
         void IKoiColonyRepository.SetKoi3DHungryInteractionEnabled(bool enabled) => SetKoi3DHungryInteractionEnabled(enabled);
         void IKoiColonyRepository.SetKoi3DHungryFollowHours(double hours) => SetKoi3DHungryFollowHours(hours);
+        void IKoiColonyRepository.SetKoi3DMultiFishFollowEnabled(bool enabled) => SetKoi3DMultiFishFollowEnabled(enabled);
         void IKoiColonyRepository.RecordKoi3DFeedInteraction() => RecordKoi3DFeedInteraction();
         (double Scale, int Variant, int Gender)[] IKoiColonyRepository.GetKoi3DActiveColony() => GetKoi3DActiveColony();
         bool IKoiColonyRepository.EvaluateKoi3DHunger(Settings? settings) => EvaluateKoi3DHunger(settings);
