@@ -56,6 +56,7 @@ internal sealed partial class DesktopGlassSource
         internal ulong SceneLayout;
         internal long SceneContent;
         internal bool BlackBoxCutout;
+        internal bool UsedOcclusionFallback;
     }
 
     CapturePassResult ExecuteCaptureWorker(CapturePassRequest req)
@@ -358,7 +359,8 @@ internal sealed partial class DesktopGlassSource
 
         // Unified Win10 & Win11 anti-dead-black guard (covers DRM hardware-protected video,
         // Win10 PrintWindow/hardware-accelerated black frames, remote virtual displays, and Store WGC blocks):
-        // whenever >= 99.5% of the card interior is dead pure black, substitute YouPan's Day/Night frosted tone.
+        // whenever >= 99.5% of the card interior is dead pure black, trigger 100% DWM transparent fallback.
+        bool usedDeadBlackFallback = false;
         if (!blackBoxCutout && fresh.Success && !fresh.IsDirectGpu && fresh.PixelsBGRA.Length >= byteCount)
         {
             int cardOffX = req.CardX - req.Left;
@@ -368,6 +370,7 @@ internal sealed partial class DesktopGlassSource
                     cardOffX, cardOffY, req.CardWidth, req.CardHeight, out double deadBlackRatio) &&
                 deadBlackRatio >= 0.995)
             {
+                usedDeadBlackFallback = true;
                 bool preferDark = WindowBackdropCapture.PreferDarkOcclusion;
                 byte r = preferDark ? (byte)48 : (byte)243;
                 byte g = preferDark ? (byte)52 : (byte)245;
@@ -380,12 +383,16 @@ internal sealed partial class DesktopGlassSource
                     buf[i + 2] = r;
                     buf[i + 3] = 255;
                 }
-                if (req.SampleMetrics)
-                {
-                    analysis = ComputeMetrics(buf, fresh.Width, fresh.Height, req.Left, req.Top,
-                        req.CardX, req.CardY, req.CardWidth, req.CardHeight, req.Regions);
-                }
             }
+        }
+        bool usedOcclusionFallback = fresh.UsedOcclusionFallback || usedDeadBlackFallback;
+        if (usedOcclusionFallback)
+        {
+            bool darkScene = usedDeadBlackFallback
+                ? WindowBackdropCapture.PreferDarkOcclusion
+                : (fresh.OccludedDarkHint ?? WindowBackdropCapture.PreferDarkOcclusion);
+            double syntheticLum = darkScene ? 0.14 : 0.88;
+            analysis = new Metrics(syntheticLum, syntheticLum, syntheticLum, darkScene);
         }
 
         var previous = req.Previous;
@@ -431,7 +438,8 @@ internal sealed partial class DesktopGlassSource
             StagedOnWorker = stagedOnWorker,
             SceneLayout = sceneLayout,
             SceneContent = sceneContent,
-            BlackBoxCutout = blackBoxCutout
+            BlackBoxCutout = blackBoxCutout,
+            UsedOcclusionFallback = usedOcclusionFallback
         };
     }
 }

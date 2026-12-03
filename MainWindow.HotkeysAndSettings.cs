@@ -326,7 +326,7 @@ public sealed partial class MainWindow
     internal async Task ExportDiagnosticsBundleAsync(string destinationZipPath)
     {
         if (exiting || disposed) throw new InvalidOperationException("应用正在退出。");
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.88";
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.89";
         string displaySummary = GetCurrentDisplayTopologyKey();
         var hw = HardwareCapabilityProbe.Current;
         string gpuSummary = $"HasHardwareGpu={hw.HasHardwareGpu}, Discrete={hw.IsDiscreteGpu}, Tier={hw.Tier}, RamMb={hw.TotalRamMb}";
@@ -357,7 +357,7 @@ public sealed partial class MainWindow
         try
         {
             await privacy.CreatePortableBackupDbAsync(tempPortableDb);
-            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.88";
+            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.89";
             await Task.Run(() => DataBackupService.ExportBackup(dataFolder, destinationZipPath, ver, overridePrivacyDbPath: tempPortableDb));
         }
         finally
@@ -376,7 +376,7 @@ public sealed partial class MainWindow
         await Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, rev));
         await FlushActivityCoinsForExitAsync();
         await privacy.CheckpointForBackupAsync();
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.88";
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.89";
         var result = await Task.Run(() => DataBackupService.StageRestore(sourceZipPath, dataFolder, ver));
         if (result.Valid)
         {

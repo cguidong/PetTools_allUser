@@ -72,6 +72,9 @@ internal sealed partial class DesktopGlassSource : IDisposable
     long lastMetricsAt, lastPublishAt, lastStallLogAt;
     int captureGeneration, pendingStreak, activeCaptureWorkers;
     int hardwareReprobeFailures;
+    bool usingOcclusionFallback;
+    int consecutiveCleanCaptureFrames;
+    int consecutiveOcclusionFrames;
     long pendingSince;
     string? pendingReason;
     bool pendingHoldLogged;
@@ -304,6 +307,13 @@ internal sealed partial class DesktopGlassSource : IDisposable
     internal bool IsReady => IsActive && presenter?.HasPublishedSurface == true && LastError == null;
     internal bool IsRecovering => IsActive && LastError == null && FrameCount > 0 &&
         presenter is CompositionSwapChainPresenter { HasPublishedSurface: false, IsPermanentlyFailed: false };
+    internal bool IsUsingOcclusionFallback => usingOcclusionFallback;
+    internal void SetCaptureVisualHidden(bool hidden)
+    {
+        double targetOpacity = hidden ? 0.0 : 1.0;
+        if (Math.Abs(image.Opacity - targetOpacity) > 0.001)
+            image.Opacity = targetOpacity;
+    }
     internal int FrameCount { get; private set; }
     internal int CapturedWindows { get; private set; }
 

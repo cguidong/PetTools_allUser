@@ -97,16 +97,24 @@ internal sealed partial class DesktopGlassSource
         WakeRendering();
         // Always mark a pending frame so an in-flight pass chains immediately on completion with zero idle gap.
         Volatile.Write(ref backgroundFrameWanted, 1);
-        // Fire immediately on UI thread without an extra DispatcherQueue hop for minimum stationary
-        // background-window crossing latency, while keeping low-priority throttling for aux Settings drags.
+        // Coalesce bursty WinEvent storms (Alt-Tab / taskbar click / maximize often emit 4-8 hooks in <10ms)
+        // onto a single high-priority dispatcher turn instead of synchronously running RequestFrame inside the hook.
         if (auxWindowDragging)
         {
             double auxPaceMs = Math.Max(66.0, PacedMotionIntervalMs);
             if (!inFlight && ElapsedMsSince(lastPassStamp) >= auxPaceMs) KickBackgroundFrame();
         }
-        else if (!inFlight && ElapsedMsSince(lastPassStamp) >= PacedMotionIntervalMs)
+        else if (!inFlight)
         {
-            RequestFrame();
+            double minWindowSwitchPaceMs = Math.Max(24.0, PacedMotionIntervalMs);
+            if (ElapsedMsSince(lastPassStamp) >= minWindowSwitchPaceMs)
+            {
+                KickBackgroundFrame();
+            }
+            else if ((int)timer.Interval.TotalMilliseconds > motionInterval)
+            {
+                timer.Interval = TimeSpan.FromMilliseconds(motionInterval);
+            }
         }
     }
 

@@ -221,7 +221,15 @@ public sealed partial class MainWindow
         if (CheckDragRelease()) return;
         if (!GetCursorPos(out Win32Point currentCursor)) return;
         int dx = currentCursor.X - initialCursor.X, dy = currentCursor.Y - initialCursor.Y;
-        if (!dragMoved && Math.Abs(dx) < GetSystemMetrics(68) && Math.Abs(dy) < GetSystemMetrics(69)) return;
+        if (!dragMoved)
+        {
+            if (cachedDragThresholdX <= 0)
+            {
+                cachedDragThresholdX = Math.Max(1, GetSystemMetrics(68));
+                cachedDragThresholdY = Math.Max(1, GetSystemMetrics(69));
+            }
+            if (Math.Abs(dx) < cachedDragThresholdX && Math.Abs(dy) < cachedDragThresholdY) return;
+        }
         var target = new PointInt32(initialWindowPos.X + dx, initialWindowPos.Y + dy);
         if (target.X == lastDragPosition.X && target.Y == lastDragPosition.Y)
         {
@@ -293,6 +301,9 @@ public sealed partial class MainWindow
     NativeClientRect dragLastMonitorBounds;
     int dragSnappedEdgeX, dragSnappedEdgeY;
     int dragChildInsetX, dragChildInsetY;
+    int cachedDragThresholdX, cachedDragThresholdY;
+    long lastAltKeyCheckMs;
+    bool cachedAltHeld;
 
     PointInt32 ClampDragPosition(PointInt32 position)
     {
@@ -331,7 +342,13 @@ public sealed partial class MainWindow
         }
         // Keep the entire glass source on a real display, including the taskbar area.
         var (cx, cy) = WidgetDragPhysics.ClampToBounds(position.X, position.Y, size.Width, size.Height, left, top, right, bottom);
-        bool altHeld = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+        long altNow = elapsed.ElapsedMilliseconds;
+        if (altNow - lastAltKeyCheckMs >= 32)
+        {
+            lastAltKeyCheckMs = altNow;
+            cachedAltHeld = (GetAsyncKeyState(0x12) & 0x8000) != 0;
+        }
+        bool altHeld = cachedAltHeld;
         if (!altHeld)
         {
             int snapPx = Math.Max(6, (int)Math.Round(8.0 * dragDpi / 96.0));

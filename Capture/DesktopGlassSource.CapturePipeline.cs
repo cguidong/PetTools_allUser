@@ -375,6 +375,47 @@ internal sealed partial class DesktopGlassSource
         }
 
         UpdatePendingState(frame);
+        bool prevOcclusionFallback = usingOcclusionFallback;
+        bool nextOcclusionFallback;
+        if (captured.UsedOcclusionFallback)
+        {
+            consecutiveCleanCaptureFrames = 0;
+            consecutiveOcclusionFrames++;
+            // Enter transparent fallback immediately on initial startup/recovery or after 2 consecutive
+            // occluded/dead-black frames so a 1-frame mid-switch capture hiccup never causes a visual flash.
+            nextOcclusionFallback = prevOcclusionFallback || FrameCount <= 2 || consecutiveOcclusionFrames >= 2;
+        }
+        else if (!prevOcclusionFallback)
+        {
+            consecutiveCleanCaptureFrames = 0;
+            consecutiveOcclusionFrames = 0;
+            nextOcclusionFallback = false;
+        }
+        else if (frame.PendingRegion)
+        {
+            consecutiveCleanCaptureFrames = 0;
+            nextOcclusionFallback = true;
+        }
+        else
+        {
+            consecutiveOcclusionFrames = 0;
+            consecutiveCleanCaptureFrames++;
+            if (consecutiveCleanCaptureFrames >= 3)
+            {
+                consecutiveCleanCaptureFrames = 0;
+                nextOcclusionFallback = false;
+            }
+            else
+            {
+                nextOcclusionFallback = true;
+            }
+        }
+        bool occlusionFallbackChanged = nextOcclusionFallback != prevOcclusionFallback;
+        if (occlusionFallbackChanged)
+        {
+            usingOcclusionFallback = nextOcclusionFallback;
+            try { App.RecordEvent(nextOcclusionFallback ? "glass-mode=pure-transparent-fallback" : "glass-mode=liquid-glass-restored"); } catch { }
+        }
         lastCaptureCompletedUtc = DateTime.UtcNow;
         blockingCooldown = BlockingCooldownMilliseconds;
         lastPublishAt = MotionClock;
@@ -461,6 +502,8 @@ internal sealed partial class DesktopGlassSource
                 MetricsUpdated?.Invoke();
             }
         }
+        if (occlusionFallbackChanged)
+            FrameUpdated?.Invoke();
     }
 
     void HandleFailedCaptureFrame(WindowBackdropCapture.Frame frame)
@@ -539,7 +582,16 @@ internal sealed partial class DesktopGlassSource
         inFlight = false;
         if (retryLatestBounds && !disposed && !frozen && !paused && IsActive)
         {
-            surface.DispatcherQueue.TryEnqueue(RequestFrame);
+            if (visualDrag && rendering)
+            {
+                // Let the live VSync OnRendering tick consume the updated bounds in phase with SetWindowPos
+                // instead of spinning an unthrottled UI-thread capture loop during rapid drag.
+                Volatile.Write(ref backgroundFrameWanted, 1);
+            }
+            else
+            {
+                surface.DispatcherQueue.TryEnqueue(RequestFrame);
+            }
             return;
         }
         if (Volatile.Read(ref backgroundFrameWanted) == 0 || disposed || frozen || paused || !IsActive)

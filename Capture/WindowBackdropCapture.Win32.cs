@@ -124,6 +124,27 @@ internal static partial class WindowBackdropCapture
     //    apps that omit DWM dark mode or when the DWM query fails.
     internal static volatile bool PreferDarkOcclusion;
 
+    internal static bool TryProbeWindowDarkMode(IntPtr window, out bool isDark)
+    {
+        isDark = false;
+        if (window == IntPtr.Zero) return false;
+        try
+        {
+            if (DwmGetWindowAttribute(window, 20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */, out int dark20, 4) == 0)
+            {
+                isDark = dark20 != 0;
+                return true;
+            }
+            if (DwmGetWindowAttribute(window, 19 /* DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1 */, out int dark19, 4) == 0)
+            {
+                isDark = dark19 != 0;
+                return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
     private static void GetWindowOcclusionBgra(IntPtr window, string? className, out byte b, out byte g, out byte r)
     {
         if (PreferDarkOcclusion)

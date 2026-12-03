@@ -70,6 +70,11 @@ public sealed partial class MainWindow : Window
     Microsoft.UI.Composition.CompositionRoundedRectangleGeometry? surfaceGeometry;
     readonly Border card = new Border { CornerRadius = new CornerRadius(36), Margin = new Thickness(0) };
     readonly Border backdropCard = new Border();
+    readonly Grid transparentRimOverlay = new Grid { IsHitTestVisible = false, Visibility = Visibility.Collapsed, Opacity = 0, Margin = new Thickness(1) };
+    readonly Border transparentRimOuterHalo = new Border { IsHitTestVisible = false, BorderThickness = new Thickness(1.5) };
+    readonly Border transparentRimInnerBevel = new Border { IsHitTestVisible = false, Margin = new Thickness(1), BorderThickness = new Thickness(1) };
+    readonly LinearGradientBrush transparentRimOuterBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
+    readonly LinearGradientBrush transparentRimBrush = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
     readonly Canvas ambientEffects = new Canvas { IsHitTestVisible = false };
     readonly Grid idleEffectsHost = new Grid { IsHitTestVisible = false };
     readonly ScaleTransform ambientEffectScale = new ScaleTransform();
@@ -433,6 +438,8 @@ public sealed partial class MainWindow : Window
         hostSurface.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
         surface.Background = new SolidColorBrush(Windows.UI.Color.FromArgb(0, 0, 0, 0));
         surface.Children.Add(backdropCard);
+        InitTransparentRimOverlay();
+        surface.Children.Add(transparentRimOverlay);
         ambientEffects.RenderTransform = ambientEffectScale;
         idleEffectsHost.Children.Add(ambientEffects);
         surface.Children.Add(idleEffectsHost);

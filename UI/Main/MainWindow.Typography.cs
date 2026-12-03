@@ -357,6 +357,11 @@ public sealed partial class MainWindow
         surfaceGeometry.CornerRadius = new System.Numerics.Vector2(clipRadius);
         if (backdropCard.CornerRadius.TopLeft != 0)
             backdropCard.CornerRadius = new CornerRadius(0);
+        if (transparentRimOuterHalo.CornerRadius.TopLeft != clipRadius)
+        {
+            transparentRimOuterHalo.CornerRadius = new CornerRadius(clipRadius);
+            transparentRimInnerBevel.CornerRadius = new CornerRadius(Math.Max(1f, clipRadius - 1f));
+        }
         glass.SynchronizeScale(PhysicalScale);
         glass.Brush.ShapeRadius = Math.Clamp(outerRadius / Math.Max(1, Math.Min(surface.Width, surface.Height) * .5), 0, 1);
     }

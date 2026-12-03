@@ -26,6 +26,8 @@ internal static partial class WindowBackdropCapture
         internal bool PassedSelf;
         internal bool HasTransparency;
         internal bool PendingRegion;
+        internal bool UsedOcclusionFallback;
+        internal bool? OccludedDarkHint;
 
         internal CapturePassContext(IntPtr excludedHandle, Rect target, int width, int height,
             byte[] output, byte[]? sliceBuffer, bool preservePendingScene,
@@ -529,6 +531,9 @@ internal static partial class WindowBackdropCapture
                 GetWindowOcclusionBgra(layer.Window, layer.ClassText, out byte ob, out byte og, out byte orr);
                 foreach (Rect hit in solidHits)
                     FillOpaqueRect(ctx.Output, ctx.Width, ctx.Target, hit, ob, og, orr, ctx.HasTransparency);
+                ctx.UsedOcclusionFallback = true;
+                if (!ctx.OccludedDarkHint.HasValue)
+                    ctx.OccludedDarkHint = TryProbeWindowDarkMode(layer.Window, out bool winDark) ? winDark : PreferDarkOcclusion;
                 paintedAny = true;
                 SubtractCoveredRects(ctx, solidHits);
             }

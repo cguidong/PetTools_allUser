@@ -37,10 +37,11 @@ public sealed partial class MainWindow
         }
         double textTarget;
         double glassTarget;
-        bool holdLastToneDuringRecovery = !desktopSource.IsReady && desktopSource.LastError == null;
+        bool captureMetricsTrusted = desktopSource.IsReady;
+        bool holdLastToneDuringRecovery = !captureMetricsTrusted && desktopSource.LastError == null;
         if (settings.AutomaticAppearance)
         {
-            if (desktopSource.IsReady)
+            if (captureMetricsTrusted)
             {
                 double textLight = desktopSource.TextRegionLuminance ?? desktopSource.TextLuminance;
                 textTarget = textLight < .51 ? 1 : textLight > .60 ? 0 : textAppearanceInitialized ? textTargetTone : textLight < .55 ? 1 : 0;
@@ -64,7 +65,7 @@ public sealed partial class MainWindow
         else
         {
             glassTarget = settings.NightMode ? 1.0 : 0.0;
-            if (desktopSource.IsReady)
+            if (captureMetricsTrusted)
             {
                 // Both manual materials stay fixed, but the outer heading
                 // follows the background so it stays readable on any wallpaper.
@@ -103,8 +104,8 @@ public sealed partial class MainWindow
         // ink follows the background.
         if (settings.AutomaticAppearance)
         {
-            if (desktopSource.IsReady && desktopSource.StatsDark is bool dark) statsDark = dark;
-            else if (!desktopSource.IsReady && !statsAppearanceInitialized) statsDark = textTarget > .5;
+            if (captureMetricsTrusted && desktopSource.StatsDark is bool dark) statsDark = dark;
+            else if (!captureMetricsTrusted && !statsAppearanceInitialized) statsDark = textTarget > .5;
         }
         else statsDark = settings.NightMode;
         double targetTone = statsDark ? 1 : 0;
@@ -128,25 +129,38 @@ public sealed partial class MainWindow
             }
         }
         UpdateStatsTransition();
-        bool showStatsCard = EffectiveShowStatsCard;
-        Brush statsBrush = !showStatsCard
-            ? transparentStatsBrush
-            : (string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) ? statsGlass : statsBackground);
-        if (stats.Background != statsBrush) stats.Background = statsBrush;
-
-        bool glassReady = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) && desktopSource.IsReady;
-        bool glassRecovering = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError) && desktopSource.IsRecovering;
-        var expBg = glassReady ? (Brush)glass.Brush : glassFallback;
-        if (backdropCard.Background != expBg) backdropCard.Background = expBg;
-        // Let the LiquidGlass optical shader own the bevel/Fresnel rim when ready;
-        // only draw a fallback border while capture is genuinely unavailable (not during a 30ms GPU reset).
-        var fallbackBorder = (glassReady || glassRecovering) ? new Thickness(0) : new Thickness(1);
-        if (backdropCard.BorderThickness != fallbackBorder)
+        bool liquidGlassHealthy = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError);
+        bool useLiquidGlass = liquidGlassHealthy && desktopSource.IsReady &&
+            (!desktopSource.IsUsingOcclusionFallback || koi3DPausedGlass);
+        bool pureTransparentFallback = !useLiquidGlass;
+        if (pureTransparentFallback != lastPureTransparentFallback)
         {
-            backdropCard.BorderThickness = fallbackBorder;
-            backdropCard.BorderBrush = (glassReady || glassRecovering) ? null : new SolidColorBrush(Windows.UI.Color.FromArgb(60, 255, 255, 255));
+            lastPureTransparentFallback = pureTransparentFallback;
+            UpdateTextTransition();
+            UpdateStatsTransition();
         }
-        if (!glassReady && backdropCard.CornerRadius.TopLeft != 0)
+        UpdateTransparentRimBrush();
+        desktopSource.SetCaptureVisualHidden(pureTransparentFallback);
+
+        bool showStatsCard = EffectiveShowStatsCard;
+        Brush statsBrush = (!showStatsCard || pureTransparentFallback)
+            ? transparentStatsBrush
+            : (liquidGlassHealthy ? (Brush)statsGlass : statsBackground);
+        if (stats.Background != statsBrush) stats.Background = statsBrush;
+        if (stats.BorderThickness.Top != 0)
+        {
+            stats.BorderThickness = new Thickness(0);
+            stats.BorderBrush = null;
+        }
+
+        var expBg = useLiquidGlass ? (Brush)glass.Brush : glassFallback;
+        if (backdropCard.Background != expBg) backdropCard.Background = expBg;
+        if (backdropCard.BorderThickness.Top != 0)
+        {
+            backdropCard.BorderThickness = new Thickness(0);
+            backdropCard.BorderBrush = null;
+        }
+        if (!useLiquidGlass && backdropCard.CornerRadius.TopLeft != 0)
             backdropCard.CornerRadius = new CornerRadius(0);
 
         // Manual modes only dye the glass when the wallpaper fights the chosen
@@ -255,7 +269,7 @@ public sealed partial class MainWindow
 
     double lastRenderedGlassTone = double.NaN, lastRenderedGlassTint = double.NaN;
     double lastRenderedTextTone = double.NaN;
-    bool lastRenderedTextCelestial, lastRenderedTextRich3D;
+    bool lastRenderedTextCelestial, lastRenderedTextRich3D, lastPureTransparentFallback, lastRenderedTextTransparent;
     double lastRenderedStatsTone = double.NaN, lastRenderedStatsLightness = double.NaN;
     bool lastRenderedStatsShowCard, lastRenderedStatsCelestial, lastRenderedStatsRich3D;
     byte lastRenderedEyeTone = 255;
@@ -330,7 +344,7 @@ public sealed partial class MainWindow
             double tintRGB = 255 + (darkGlassTint - 255) * glassTone;
             if (Math.Abs(glass.Brush.TintR - tintRGB) > .5) glass.Brush.TintR = glass.Brush.TintG = glass.Brush.TintB = tintRGB;
             if (Math.Abs(glass.Brush.TintA - glassTint) > .001) glass.Brush.TintA = glassTint;
-            var fallback = Windows.UI.Color.FromArgb(200, (byte)Math.Round(245 - 205 * glassTone), (byte)Math.Round(245 - 205 * glassTone), (byte)Math.Round(248 - 204 * glassTone));
+            var fallback = Windows.UI.Color.FromArgb(0, 0, 0, 0);
             if (glassFallback.Color != fallback) glassFallback.Color = fallback;
             if (glass.Brush.FallbackColor != fallback) glass.Brush.FallbackColor = fallback;
         }
@@ -362,13 +376,17 @@ public sealed partial class MainWindow
         }
         bool celestialWhite = UsesCelestialLightHeading();
         bool rich3DEffect = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
-        if (lightness == lastRenderedTextTone && celestialWhite == lastRenderedTextCelestial && rich3DEffect == lastRenderedTextRich3D)
+        bool transparentCard = lastPureTransparentFallback;
+        if (lightness == lastRenderedTextTone && celestialWhite == lastRenderedTextCelestial &&
+            rich3DEffect == lastRenderedTextRich3D && transparentCard == lastRenderedTextTransparent)
             return;
         lastRenderedTextTone = lightness;
         lastRenderedTextCelestial = celestialWhite;
         lastRenderedTextRich3D = rich3DEffect;
+        lastRenderedTextTransparent = transparentCard;
 
-        byte channel = (byte)Math.Round(20 + 235 * lightness);
+        // Cap upper luminance at ~224 instead of pure 255 so white ink on dark/black backgrounds feels soft and comfortable rather than glaring
+        byte channel = (byte)Math.Round(20 + 204 * lightness);
         var color = Windows.UI.Color.FromArgb(255, channel, channel, channel);
         if (foreground.Color != color) foreground.Color = color;
         var headingColor = celestialWhite ? Colors.White : color;
@@ -385,6 +403,12 @@ public sealed partial class MainWindow
             captionStream.SetSoftShadow(0.32f * lift, 4.5f, 0.8f);
             countdownStream.SetSoftShadow(0.46f * lift, 6.0f, 1.0f);
         }
+        else if (transparentCard && lightness >= 0.5)
+        {
+            // Very gentle shadow for soft off-white ink on dark transparent background without glare or halo
+            captionStream.SetSoftShadow(0.18f, 3.0f, 0.6f);
+            countdownStream.SetSoftShadow(0.24f, 4.0f, 0.7f);
+        }
         else
         {
             captionStream.SetSoftShadow(0f);
@@ -392,6 +416,46 @@ public sealed partial class MainWindow
         }
         var ringColor = Windows.UI.Color.FromArgb(255, (byte)Math.Round(154 + 46 * lightness), (byte)Math.Round(126 + 55 * lightness), (byte)Math.Round(67 + 67 * lightness));
         if (coinScoreRingAccent.Color != ringColor) coinScoreRingAccent.Color = ringColor;
+        if (transparentCard) UpdateTransparentRimBrush();
+    }
+
+    void InitTransparentRimOverlay()
+    {
+        transparentRimOuterBrush.GradientStops.Add(new GradientStop { Offset = 0.0, Color = Windows.UI.Color.FromArgb(14, 255, 255, 255) });
+        transparentRimOuterBrush.GradientStops.Add(new GradientStop { Offset = 0.5, Color = Windows.UI.Color.FromArgb(3, 255, 255, 255) });
+        transparentRimOuterBrush.GradientStops.Add(new GradientStop { Offset = 1.0, Color = Windows.UI.Color.FromArgb(8, 255, 255, 255) });
+
+        transparentRimBrush.GradientStops.Add(new GradientStop { Offset = 0.0, Color = Windows.UI.Color.FromArgb(18, 255, 255, 255) });
+        transparentRimBrush.GradientStops.Add(new GradientStop { Offset = 0.45, Color = Windows.UI.Color.FromArgb(4, 255, 255, 255) });
+        transparentRimBrush.GradientStops.Add(new GradientStop { Offset = 0.78, Color = Windows.UI.Color.FromArgb(3, 255, 255, 255) });
+        transparentRimBrush.GradientStops.Add(new GradientStop { Offset = 1.0, Color = Windows.UI.Color.FromArgb(10, 255, 255, 255) });
+
+        transparentRimOuterHalo.BorderBrush = transparentRimOuterBrush;
+        transparentRimInnerBevel.BorderBrush = transparentRimBrush;
+        transparentRimOverlay.Children.Add(transparentRimOuterHalo);
+        transparentRimOverlay.Children.Add(transparentRimInnerBevel);
+    }
+
+    void UpdateTransparentRimBrush()
+    {
+        // Smoothly feather in only on dark backgrounds (lightness 0.5 -> 1.0); completely hidden on light backgrounds
+        double targetOpacity = lastPureTransparentFallback ? Math.Clamp((lightness - 0.5) * 2.0, 0.0, 1.0) : 0.0;
+        double currentOpacity = transparentRimOverlay.Opacity;
+        if (Math.Abs(targetOpacity - currentOpacity) < 0.002)
+        {
+            var settledVis = targetOpacity > 0.005 ? Visibility.Visible : Visibility.Collapsed;
+            if (transparentRimOverlay.Visibility != settledVis)
+                transparentRimOverlay.Visibility = settledVis;
+            return;
+        }
+        double nextOpacity = Math.Abs(targetOpacity - currentOpacity) < 0.02
+            ? targetOpacity
+            : currentOpacity + (targetOpacity - currentOpacity) * 0.35;
+        if (Math.Abs(transparentRimOverlay.Opacity - nextOpacity) > 0.001)
+            transparentRimOverlay.Opacity = nextOpacity;
+        var rimVis = nextOpacity > 0.005 ? Visibility.Visible : Visibility.Collapsed;
+        if (transparentRimOverlay.Visibility != rimVis)
+            transparentRimOverlay.Visibility = rimVis;
     }
 
     void UpdateStatsTransition()
@@ -412,7 +476,7 @@ public sealed partial class MainWindow
         }
         bool showStatsCard = EffectiveShowStatsCard;
         bool celestialWhite = UsesCelestialLightHeading();
-        bool rich3DStats = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26;
+        bool rich3DStats = ambientEffectKind is Koi3DShopEffect or 13 or 25 or 26 || (lastPureTransparentFallback && lightness >= 0.5);
         if (statsTone == lastRenderedStatsTone &&
             lightness == lastRenderedStatsLightness &&
             showStatsCard == lastRenderedStatsShowCard &&
@@ -432,7 +496,7 @@ public sealed partial class MainWindow
         byte inkTone = (byte)Math.Round(20 + 235 * statsInkLevel);
         var ink = Windows.UI.Color.FromArgb(255, inkTone, inkTone, inkTone);
         if (statsForeground.Color != ink) statsForeground.Color = ink;
-        float stats3DAlpha = rich3DStats ? (lightness >= 0.45 ? 0.40f : 0.18f) : 0f;
+        float stats3DAlpha = rich3DStats ? (lastPureTransparentFallback ? 0.24f : (lightness >= 0.45 ? 0.40f : 0.18f)) : 0f;
         foreach (var (host, isValue) in statShadowHosts)
             host.SetSoftShadow(celestialWhite ? (isValue ? 0.80f : 0.72f) : (isValue ? stats3DAlpha : stats3DAlpha * 0.82f), isValue ? 6.5f : 5.0f, 1.0f);
         // The eye sits on the stats card, so derive its chip tone from the card

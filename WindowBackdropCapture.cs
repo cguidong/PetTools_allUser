@@ -15,6 +15,8 @@ internal static partial class WindowBackdropCapture
         internal int CapturedWindows { get; init; }
         internal string? Error { get; init; }
         internal bool PendingRegion { get; init; }
+        internal bool UsedOcclusionFallback { get; init; }
+        internal bool? OccludedDarkHint { get; init; }
         internal bool LiveUpdates { get; init; }
         internal int ScreenX { get; init; }
         internal int ScreenY { get; init; }
@@ -202,7 +204,9 @@ internal static partial class WindowBackdropCapture
                 ScreenX = targetX,
                 ScreenY = targetY,
                 LayoutStamp = sceneLayout,
-                PendingRegion = ctx.PendingRegion
+                PendingRegion = ctx.PendingRegion,
+                UsedOcclusionFallback = ctx.UsedOcclusionFallback,
+                OccludedDarkHint = ctx.OccludedDarkHint
             };
         }
         catch (Exception exception)
