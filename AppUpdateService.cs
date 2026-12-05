@@ -42,7 +42,12 @@ public sealed record UpdateUiSnapshot(
     string StatusMessage,
     string? ErrorMessage,
     string? FailureLogPath,
-    bool CanStartUpdate);
+    bool CanStartUpdate)
+{
+    public bool StoreUpdateAvailable { get; init; }
+    public string StoreUpdateVersion { get; init; } = "";
+    public bool CanIgnoreUpdate { get; init; }
+}
 
 public sealed class AppUpdateService : IDisposable
 {
@@ -53,6 +58,7 @@ public sealed class AppUpdateService : IDisposable
     // Optional Cloudflare Worker proxy base URL (e.g. "https://update.yourdomain.com").
     // When configured, the client tries the proxy first for China connectivity and automatically falls back to direct GitHub.
     public const string UpdateProxyBaseUrl = "https://update.youpan.dpdns.org";
+    public const string StoreVersionManifestUrl = "https://raw.githubusercontent.com/cguidong/PetTools_allUser/透明与玻璃/store-release.json";
 
     public static readonly TimeSpan DefaultInitialDelay = TimeSpan.FromMinutes(2);
     public static readonly TimeSpan DefaultCheckInterval = TimeSpan.FromHours(12);
@@ -73,6 +79,10 @@ public sealed class AppUpdateService : IDisposable
     readonly Version currentVersion;
     readonly string currentVersionText;
 
+    readonly Func<CancellationToken, Task<bool>>? storeUpdateQuery;
+    bool storeUpdateAvailable;
+    readonly SemaphoreSlim scheduleChanged = new(0, 1);
+    int scheduleStarted;
     CachedReleaseInfo? availableUpdate;
     UpdatePhase phase = UpdatePhase.Idle;
     double downloadProgress;
@@ -97,8 +107,10 @@ public sealed class AppUpdateService : IDisposable
         Action prepareAndExitForInstall,
         Func<DateTimeOffset>? utcNow = null,
         HttpMessageHandler? httpMessageHandler = null,
-        Version? currentVersionOverride = null)
+        Version? currentVersionOverride = null,
+        Func<CancellationToken, Task<bool>>? storeUpdateQuery = null)
     {
+        this.storeUpdateQuery = storeUpdateQuery;
         this.dataFolder = dataFolder;
         this.settings = settings;
         this.persistSettings = persistSettings;
@@ -123,8 +135,24 @@ public sealed class AppUpdateService : IDisposable
         ConfigureApiClient(http, currentVersionText);
         if (directHttp != null) ConfigureApiClient(directHttp, currentVersionText);
 
-        LoadCachedStateFromSettings();
-        LoadLastInstallFailure();
+        if (storeUpdateQuery == null)
+        {
+            LoadCachedStateFromSettings();
+            LoadLastInstallFailure();
+        }
+        else
+        {
+            storeUpdateAvailable = settings.StoreUpdateAvailableForVersion == currentVersionText;
+            if (!storeUpdateAvailable && !string.IsNullOrEmpty(settings.StoreUpdateAvailableForVersion))
+            {
+                settings.StoreUpdateAvailableForVersion = "";
+                settings.CachedStoreUpdateVersion = "";
+                settings.IgnoredStoreUpdateVersion = "";
+                settings.StoreUpdateLastAttemptUtc = "";
+                settings.StoreUpdateCheckFailureCount = 0;
+                SafePersistSettings();
+            }
+        }
     }
 
     public string CurrentVersionDisplay => "v" + currentVersionText;
@@ -134,163 +162,172 @@ public sealed class AppUpdateService : IDisposable
         lock (stateLock)
         {
             bool busy = phase is UpdatePhase.Checking or UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.PreparingInstall;
+            bool installing = phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.PreparingInstall;
+            bool ignored = availableUpdate != null &&
+                settings.IgnoredUpdateVersion == availableUpdate.Version && !installing;
+            bool storeIgnored = storeUpdateAvailable && !string.IsNullOrEmpty(settings.CachedStoreUpdateVersion) &&
+                settings.IgnoredStoreUpdateVersion == settings.CachedStoreUpdateVersion;
+            bool visibleStoreUpdate = storeUpdateAvailable && !storeIgnored;
             return new UpdateUiSnapshot(
                 CurrentVersionDisplay,
-                availableUpdate,
+                ignored ? null : availableUpdate,
                 phase,
                 downloadProgress,
-                statusMessage,
+                (ignored || storeIgnored) && string.IsNullOrWhiteSpace(errorMessage)
+                    ? "已忽略此版本，后台继续检查；点击“检查更新”可重新查看。" : statusMessage,
                 errorMessage,
                 failureLogPath,
-                availableUpdate != null && !busy);
+                ((availableUpdate != null && !ignored) || visibleStoreUpdate) && !busy)
+            {
+                StoreUpdateAvailable = visibleStoreUpdate,
+                StoreUpdateVersion = settings.CachedStoreUpdateVersion,
+                CanIgnoreUpdate = !busy && (storeUpdateQuery == null
+                    ? availableUpdate != null && !ignored
+                    : visibleStoreUpdate && !string.IsNullOrEmpty(settings.CachedStoreUpdateVersion))
+            };
         }
     }
 
     public void StartBackgroundSchedule()
     {
-        if (disposed) return;
+        if (disposed || Interlocked.Exchange(ref scheduleStarted, 1) != 0) return;
         _ = RunScheduledLoopAsync(lifetimeCts.Token);
+    }
+
+    TimeSpan GetNextCheckDelay(TimeSpan minimum)
+    {
+        DateTimeOffset now = utcNow();
+        lock (stateLock)
+        {
+            int failures = storeUpdateQuery == null ? settings.UpdateCheckFailureCount : settings.StoreUpdateCheckFailureCount;
+            TimeSpan interval = failures switch
+            {
+                <= 0 => GetCheckInterval(),
+                1 => TimeSpan.FromMinutes(15),
+                2 => TimeSpan.FromHours(1),
+                _ => TimeSpan.FromHours(3)
+            };
+            if (!TryGetLastAttemptUtc(out var lastAttempt)) return minimum;
+            // Recheck after a backwards clock adjustment instead of waiting on a future timestamp.
+            if (lastAttempt > now) return minimum;
+            TimeSpan remaining = interval - (now - lastAttempt);
+            return remaining > minimum ? remaining : minimum;
+        }
     }
 
     async Task RunScheduledLoopAsync(CancellationToken ct)
     {
         try
         {
-            TimeSpan initialDelay = GetInitialDelay();
-            TimeSpan interval = GetCheckInterval();
-
-            DateTimeOffset now = utcNow();
-            TimeSpan wait = initialDelay;
-            if (TryGetLastAttemptUtc(out DateTimeOffset lastAttempt))
-            {
-                TimeSpan elapsed = now - lastAttempt;
-                if (elapsed < interval)
-                {
-                    TimeSpan remaining = interval - elapsed;
-                    if (remaining > wait) wait = remaining;
-                }
-            }
-
-            await Task.Delay(wait, ct).ConfigureAwait(false);
-
+            TimeSpan wait = GetNextCheckDelay(GetInitialDelay());
             while (!ct.IsCancellationRequested)
             {
-                await TryCheckForUpdatesAsync(ct).ConfigureAwait(false);
-                await Task.Delay(interval, ct).ConfigureAwait(false);
+                // A manual check also reschedules this wait, including when it fails.
+                bool changed = await scheduleChanged.WaitAsync(wait, ct).ConfigureAwait(false);
+                if (!changed) await TryCheckForUpdatesAsync(ct).ConfigureAwait(false);
+                wait = GetNextCheckDelay(TimeSpan.FromSeconds(1));
             }
         }
-        catch (OperationCanceledException)
-        {
-        }
+        catch (OperationCanceledException) { }
         catch (Exception ex)
         {
             App.RecordEvent("update-schedule-error " + ex.GetType().Name);
         }
     }
 
-    public async Task<bool> TryCheckForUpdatesAsync(CancellationToken ct = default)
-    {
-        if (disposed) return false;
-        if (!await checkGate.WaitAsync(0, ct).ConfigureAwait(false))
-            return false;
+    public Task<bool> TryCheckForUpdatesAsync(CancellationToken ct = default)
+        => CheckForUpdatesAsync(manual: false, ct);
 
+    public async Task CheckForUpdatesManuallyAsync(CancellationToken ct = default)
+        => await CheckForUpdatesAsync(manual: true, ct).ConfigureAwait(false);
+
+    async Task<bool> CheckForUpdatesAsync(bool manual, CancellationToken ct)
+    {
+        if (disposed || Volatile.Read(ref updateRunning) != 0) return false;
+        bool ownsGate = false, attempted = false, succeeded = false;
         try
         {
-            DateTimeOffset now = utcNow();
-            TimeSpan interval = GetCheckInterval();
-            if (TryGetLastAttemptUtc(out DateTimeOffset lastAttempt) && (now - lastAttempt) < interval)
-                return false;
+            ownsGate = await checkGate.WaitAsync(0, ct).ConfigureAwait(false);
+            if (!ownsGate || disposed) return false;
+            if (!manual && GetNextCheckDelay(TimeSpan.Zero) > TimeSpan.Zero) return false;
 
-            // Always persist attempt timestamp first so restarts, offline state, or errors still honor the 12h interval.
-            lock (stateLock) settings.UpdateLastAttemptUtc = now.ToString("O", CultureInfo.InvariantCulture);
-            SafePersistSettings();
+            if (manual)
+            {
+                lock (stateLock)
+                {
+                    if (storeUpdateQuery == null) settings.IgnoredUpdateVersion = "";
+                    else settings.IgnoredStoreUpdateVersion = "";
+                }
+                SafePersistSettings();
+            }
+            RecordUpdateAttempt(utcNow());
+            attempted = true;
+            SetPhase(UpdatePhase.Checking, 0, "正在检查更新…", null, null);
+
+            if (storeUpdateQuery != null)
+            {
+                bool found = await CheckStoreUpdatesAsync(ct).ConfigureAwait(false);
+                succeeded = true;
+                return found;
+            }
 
             var (json, allowCustomHost, httpError) = await FetchLatestReleaseJsonAsync(ct).ConfigureAwait(false);
-            if (json == null)
-            {
-                if (httpError != null) App.RecordEvent("update-check-failed " + httpError);
-                return false;
-            }
+            if (json == null) throw new HttpRequestException(httpError ?? "Update request failed.");
             if (!TryParseLatestRelease(json, allowCustomHost, out CachedReleaseInfo? parsed))
-            {
-                // Release was draft, prerelease, invalid tag, or missing required .exe / .exe.sha256 assets.
-                return false;
-            }
+                throw new InvalidDataException("Update metadata is incomplete.");
+            if (!TryParseVersion(parsed!.Version, out Version? releaseVersion))
+                throw new InvalidDataException("Update version is invalid.");
 
-            if (!TryParseVersion(parsed!.Version, out Version? releaseVersion) || releaseVersion! <= currentVersion)
-            {
-                ClearCachedUpdate();
-                return false;
-            }
-
-            SetCachedUpdate(parsed);
-            return true;
+            bool hasUpdate = releaseVersion! > currentVersion;
+            if (hasUpdate) SetCachedUpdate(parsed);
+            else ClearCachedUpdate(notify: false);
+            SetPhase(UpdatePhase.Idle, 0, hasUpdate ? "" : "当前已是最新版本（刚刚检查）", null, null);
+            succeeded = true;
+            return hasUpdate;
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (ct.IsCancellationRequested || disposed)
         {
+            if (!disposed) SetPhase(UpdatePhase.Idle, 0, "", null, null);
             return false;
         }
         catch (Exception ex)
         {
             App.RecordEvent("update-check-failed " + ex.GetType().Name);
+            if (!disposed)
+                SetPhase(UpdatePhase.Error, 0, "", storeUpdateQuery != null
+                    ? "暂时无法检查商城更新，将自动重试，也可手动检查。"
+                    : "检查更新失败，将自动重试，也可手动检查。", null);
             return false;
         }
         finally
         {
-            checkGate.Release();
+            if (attempted) RecordCheckOutcome(succeeded);
+            if (ownsGate) checkGate.Release();
         }
     }
-
-    public async Task CheckForUpdatesManuallyAsync(CancellationToken ct = default)
+    public void IgnoreAvailableUpdate()
     {
-        if (disposed) return;
-        if (Volatile.Read(ref updateRunning) != 0) return;
-        if (!await checkGate.WaitAsync(0, ct).ConfigureAwait(false))
-            return;
-
-        try
+        lock (stateLock)
         {
-            SetPhase(UpdatePhase.Checking, 0, "正在检查更新…", null, null);
-            DateTimeOffset now = utcNow();
-            lock (stateLock) settings.UpdateLastAttemptUtc = now.ToString("O", CultureInfo.InvariantCulture);
-            SafePersistSettings();
-
-            var (json, allowCustomHost, httpError) = await FetchLatestReleaseJsonAsync(ct).ConfigureAwait(false);
-            if (json == null)
+            if (disposed || phase is not (UpdatePhase.Idle or UpdatePhase.Error) ||
+                Volatile.Read(ref updateRunning) != 0) return;
+            if (storeUpdateQuery == null)
             {
-                App.RecordEvent("update-manual-check-failed " + (httpError ?? "network"));
-                SetPhase(UpdatePhase.Error, 0, "", $"检查更新失败（{httpError ?? "网络连接异常"}），请稍后重试。", null);
-                return;
+                if (availableUpdate == null) return;
+                settings.IgnoredUpdateVersion = availableUpdate.Version;
             }
-            if (!TryParseLatestRelease(json, allowCustomHost, out CachedReleaseInfo? parsed))
+            else
             {
-                SetPhase(UpdatePhase.Idle, 0, "当前已是最新版本（刚刚检查）", null, null);
-                return;
+                if (!storeUpdateAvailable || string.IsNullOrEmpty(settings.CachedStoreUpdateVersion)) return;
+                settings.IgnoredStoreUpdateVersion = settings.CachedStoreUpdateVersion;
             }
-
-            if (!TryParseVersion(parsed!.Version, out Version? releaseVersion) || releaseVersion! <= currentVersion)
-            {
-                ClearCachedUpdate(notify: false);
-                SetPhase(UpdatePhase.Idle, 0, "当前已是最新版本（刚刚检查）", null, null);
-                return;
-            }
-
-            SetCachedUpdate(parsed);
-            SetPhase(UpdatePhase.Idle, 0, "", null, null);
+            phase = UpdatePhase.Idle;
+            statusMessage = "";
+            errorMessage = null;
+            failureLogPath = null;
         }
-        catch (OperationCanceledException)
-        {
-            SetPhase(UpdatePhase.Idle, 0, "", null, null);
-        }
-        catch (Exception ex)
-        {
-            App.RecordEvent("update-manual-check-failed " + ex.GetType().Name);
-            SetPhase(UpdatePhase.Error, 0, "", "检查更新失败：网络连接异常，请稍后重试。", null);
-        }
-        finally
-        {
-            checkGate.Release();
-        }
+        SafePersistSettings();
+        NotifyStateChanged();
     }
 
     public void CancelUpdate()
@@ -298,9 +335,67 @@ public sealed class AppUpdateService : IDisposable
         try { downloadCts?.Cancel(); } catch { }
     }
 
+    async Task<bool> CheckStoreUpdatesAsync(CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetimeCts.Token);
+        timeout.CancelAfter(TimeSpan.FromSeconds(30));
+        bool found = await storeUpdateQuery!(timeout.Token).WaitAsync(timeout.Token).ConfigureAwait(false);
+        string? publishedVersion = found ? await FetchStorePublishedVersionAsync(timeout.Token).ConfigureAwait(false) : null;
+        if (disposed) throw new OperationCanceledException();
+        lock (stateLock)
+        {
+            storeUpdateAvailable = found;
+            settings.StoreUpdateAvailableForVersion = found ? currentVersionText : "";
+            if (!found) settings.CachedStoreUpdateVersion = "";
+            else if (publishedVersion != null) settings.CachedStoreUpdateVersion = publishedVersion;
+        }
+        SafePersistSettings();
+        SetPhase(UpdatePhase.Idle, 0, found ? "Microsoft Store 有可用更新" : "Microsoft Store 暂无可用更新", null, null);
+        return found;
+    }
+    async Task<string?> FetchStorePublishedVersionAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var response = await http.GetAsync(StoreVersionManifestUrl, ct).ConfigureAwait(false);
+            response.EnsureSuccessStatusCode();
+            using var json = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false));
+            var root = json.RootElement;
+            if (root.GetProperty("channel").GetString() != "microsoft-store" ||
+                !root.GetProperty("published").GetBoolean() ||
+                !Version.TryParse(root.GetProperty("version").GetString(), out var version) || version.Revision < 0)
+                return null;
+            var installed = new Version(currentVersion.Major, currentVersion.Minor,
+                Math.Max(0, currentVersion.Build), Math.Max(0, currentVersion.Revision));
+            return version > installed ? version.ToString(4) : null;
+        }
+        catch (Exception ex)
+        {
+            // Missing release metadata must not hide an update confirmed by Microsoft Store.
+            App.RecordEvent("store-version-metadata-unavailable " + ex.GetType().Name);
+            return null;
+        }
+    }
+
     public async Task StartUpdateAsync()
     {
         if (disposed) return;
+        lock (stateLock)
+            if (phase == UpdatePhase.Checking) return;
+        if (storeUpdateQuery != null)
+        {
+            try
+            {
+                if (!await Windows.System.Launcher.LaunchUriAsync(new Uri("ms-windows-store://updates")))
+                    SetPhase(UpdatePhase.Error, 0, "", "无法打开 Microsoft Store，请从开始菜单打开商城更新。", null);
+            }
+            catch (Exception ex)
+            {
+                SetPhase(UpdatePhase.Error, 0, "", "无法打开 Microsoft Store，请从开始菜单打开商城更新。", null);
+                App.RecordEvent("store-update-launch-failed " + ex.GetType().Name);
+            }
+            return;
+        }
         CachedReleaseInfo? target;
         lock (stateLock)
         {
@@ -1083,15 +1178,39 @@ try {{
 
     string GetInstallErrorPath() => Path.Combine(dataFolder, "updates", "last-update-error.json");
 
-    bool TryGetLastAttemptUtc(out DateTimeOffset lastAttempt)
+    void RecordUpdateAttempt(DateTimeOffset now)
     {
-        return DateTimeOffset.TryParse(
-            settings.UpdateLastAttemptUtc,
-            CultureInfo.InvariantCulture,
-            DateTimeStyles.RoundtripKind,
-            out lastAttempt);
+        lock (stateLock)
+        {
+            string timestamp = now.ToString("O", CultureInfo.InvariantCulture);
+            if (storeUpdateQuery == null) settings.UpdateLastAttemptUtc = timestamp;
+            else settings.StoreUpdateLastAttemptUtc = timestamp;
+        }
+        SafePersistSettings();
     }
 
+    void RecordCheckOutcome(bool succeeded)
+    {
+        lock (stateLock)
+        {
+            if (storeUpdateQuery == null)
+                settings.UpdateCheckFailureCount = succeeded ? 0 : Math.Clamp(settings.UpdateCheckFailureCount, 0, 2) + 1;
+            else
+                settings.StoreUpdateCheckFailureCount = succeeded ? 0 : Math.Clamp(settings.StoreUpdateCheckFailureCount, 0, 2) + 1;
+        }
+        SafePersistSettings();
+        try { scheduleChanged.Release(); } catch (SemaphoreFullException) { }
+    }
+
+    bool TryGetLastAttemptUtc(out DateTimeOffset lastAttempt)
+    {
+        lock (stateLock)
+        {
+            return DateTimeOffset.TryParse(
+                storeUpdateQuery == null ? settings.UpdateLastAttemptUtc : settings.StoreUpdateLastAttemptUtc,
+                CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out lastAttempt);
+        }
+    }
     void SetPhase(UpdatePhase nextPhase, double progress, string status, string? error, string? logPath)
     {
         lock (stateLock)
@@ -1201,6 +1320,13 @@ try {{
     public static void CopyUpdateState(OffWorkWidget.Settings from, OffWorkWidget.Settings to)
     {
         to.UpdateLastAttemptUtc = from.UpdateLastAttemptUtc;
+        to.UpdateCheckFailureCount = from.UpdateCheckFailureCount;
+        to.StoreUpdateLastAttemptUtc = from.StoreUpdateLastAttemptUtc;
+        to.StoreUpdateCheckFailureCount = from.StoreUpdateCheckFailureCount;
+        to.StoreUpdateAvailableForVersion = from.StoreUpdateAvailableForVersion;
+        to.IgnoredUpdateVersion = from.IgnoredUpdateVersion;
+        to.CachedStoreUpdateVersion = from.CachedStoreUpdateVersion;
+        to.IgnoredStoreUpdateVersion = from.IgnoredStoreUpdateVersion;
         to.CachedUpdateVersion = from.CachedUpdateVersion;
         to.CachedUpdateTag = from.CachedUpdateTag;
         to.CachedUpdateNotes = from.CachedUpdateNotes;

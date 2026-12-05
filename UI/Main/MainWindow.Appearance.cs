@@ -79,6 +79,21 @@ public sealed partial class MainWindow
             else textTarget = SystemTheme.IsDark() ? 1.0 : 0.0;
         }
 
+        bool liquidGlassHealthy = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError);
+        bool useLiquidGlass = liquidGlassHealthy && desktopSource.IsReady &&
+            (!desktopSource.IsUsingOcclusionFallback || koi3DPausedGlass);
+        bool pureTransparentFallback = !useLiquidGlass;
+        if (pureTransparentFallback != lastPureTransparentFallback)
+        {
+            if (textAppearanceClock.IsRunning)
+            {
+                UpdateTextTransition();
+                textFromTone = lightness;
+                textAppearanceClock.Restart();
+            }
+            lastPureTransparentFallback = pureTransparentFallback;
+        }
+
         if (!textAppearanceInitialized)
         {
             textAppearanceInitialized = true;
@@ -129,16 +144,6 @@ public sealed partial class MainWindow
             }
         }
         UpdateStatsTransition();
-        bool liquidGlassHealthy = string.IsNullOrEmpty(LiquidGlassWinUI.LiquidGlassBrush.LastError);
-        bool useLiquidGlass = liquidGlassHealthy && desktopSource.IsReady &&
-            (!desktopSource.IsUsingOcclusionFallback || koi3DPausedGlass);
-        bool pureTransparentFallback = !useLiquidGlass;
-        if (pureTransparentFallback != lastPureTransparentFallback)
-        {
-            lastPureTransparentFallback = pureTransparentFallback;
-            UpdateTextTransition();
-            UpdateStatsTransition();
-        }
         UpdateTransparentRimBrush();
         desktopSource.SetCaptureVisualHidden(pureTransparentFallback);
 
@@ -271,7 +276,7 @@ public sealed partial class MainWindow
     double lastRenderedTextTone = double.NaN;
     bool lastRenderedTextCelestial, lastRenderedTextRich3D, lastPureTransparentFallback, lastRenderedTextTransparent;
     double lastRenderedStatsTone = double.NaN, lastRenderedStatsLightness = double.NaN;
-    bool lastRenderedStatsShowCard, lastRenderedStatsCelestial, lastRenderedStatsRich3D;
+    bool lastRenderedStatsShowCard, lastRenderedStatsCelestial, lastRenderedStatsRich3D, lastRenderedStatsTransparent;
     byte lastRenderedEyeTone = 255;
     int cachedCelestialEffectId = -1;
     bool cachedCelestialEnabled;
@@ -363,8 +368,10 @@ public sealed partial class MainWindow
         bool running = textAppearanceClock.IsRunning && uiSettings.AnimationsEnabled;
         if (running)
         {
-            double durationMs = isDragging ? 150 : 320;
-            double progress = Math.Clamp(textAppearanceClock.Elapsed.TotalMilliseconds / durationMs, 0, 1);
+            // Ignore a momentary reversal before fading the transparent ink to its new contrast.
+            double holdMs = lastPureTransparentFallback ? 24 : 0;
+            double durationMs = lastPureTransparentFallback ? 64 : isDragging ? 150 : 320;
+            double progress = Math.Clamp((textAppearanceClock.Elapsed.TotalMilliseconds - holdMs) / durationMs, 0, 1);
             double eased = progress * progress * (3 - 2 * progress);
             lightness = textFromTone + (textTargetTone - textFromTone) * eased;
             if (progress >= 1) textAppearanceClock.Stop();
@@ -391,6 +398,8 @@ public sealed partial class MainWindow
         if (foreground.Color != color) foreground.Color = color;
         var headingColor = celestialWhite ? Colors.White : color;
         if (headingForeground.Color != headingColor) headingForeground.Color = headingColor;
+        if (GlassProfile.Enabled && transparentCard && !celestialWhite && lightness == textTargetTone)
+            GlassProfile.Event(textTargetTone > .5 ? "transparent-ink-light" : "transparent-ink-dark");
         if (celestialWhite)
         {
             captionStream.SetSoftShadow(0.75f, 5.5f, 1.0f);
@@ -481,7 +490,7 @@ public sealed partial class MainWindow
             lightness == lastRenderedStatsLightness &&
             showStatsCard == lastRenderedStatsShowCard &&
             celestialWhite == lastRenderedStatsCelestial &&
-            rich3DStats == lastRenderedStatsRich3D &&
+            rich3DStats == lastRenderedStatsRich3D && lastPureTransparentFallback == lastRenderedStatsTransparent &&
             eyeGlass.GradientStops.Count > 0)
             return;
         lastRenderedStatsTone = statsTone;
@@ -489,10 +498,11 @@ public sealed partial class MainWindow
         lastRenderedStatsShowCard = showStatsCard;
         lastRenderedStatsCelestial = celestialWhite;
         lastRenderedStatsRich3D = rich3DStats;
+        lastRenderedStatsTransparent = lastPureTransparentFallback;
 
         byte Mix(double light, double dark) => (byte)Math.Round(light + (dark - light) * statsTone);
         // Match top celestial white-text + soft-shadow style in light mode so top & bottom stay 100% unified.
-        double statsInkLevel = celestialWhite ? 1.0 : (showStatsCard && statsTone > 0.5 ? Math.Max(lightness, statsTone) : lightness);
+        double statsInkLevel = celestialWhite ? 1.0 : (showStatsCard && !lastPureTransparentFallback && statsTone > 0.5 ? Math.Max(lightness, statsTone) : lightness);
         byte inkTone = (byte)Math.Round(20 + 235 * statsInkLevel);
         var ink = Windows.UI.Color.FromArgb(255, inkTone, inkTone, inkTone);
         if (statsForeground.Color != ink) statsForeground.Color = ink;

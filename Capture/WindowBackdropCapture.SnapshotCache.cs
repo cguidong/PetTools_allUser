@@ -20,9 +20,9 @@ internal static partial class WindowBackdropCapture
         internal byte[] Pixels = Array.Empty<byte>();
         internal byte[]? Spare;
         internal Rect[] Coverage = Array.Empty<Rect>();
-        internal long Updated, Used;
+        internal long Updated, Used, PixelsUpdated;
         internal readonly object PrintLock = new object();
-        internal bool Refreshing;
+        internal bool Refreshing, ModeProbePending;
     }
     private static readonly object snapshotLock = new object();
     private static readonly Dictionary<IntPtr, WindowSnapshot> snapshots = new();
@@ -71,7 +71,7 @@ internal static partial class WindowBackdropCapture
                 else CompositorWindowCapture.RequestRefresh(window);
             }
         }
-        return CaptureWindowSlice(window, bounds, target, reusable, minimumRefreshMilliseconds: 1000);
+        return CaptureWindowSlice(window, bounds, target, out _, reusable, minimumRefreshMilliseconds: 1000);
     }
 
     private static bool HasCachedSnapshot(IntPtr window, int nativeWidth, int nativeHeight)
@@ -85,16 +85,19 @@ internal static partial class WindowBackdropCapture
         }
     }
 
-    private static byte[]? CaptureWindowSlice(IntPtr window, Rect bounds, Rect target, byte[]? reusable = null,
+    private static byte[]? CaptureWindowSlice(IntPtr window, Rect bounds, Rect target, out long snapshotAt, byte[]? reusable = null,
         List<Rect>? trayCoverage = null, List<Rect>? windowCoverage = null, int minimumRefreshMilliseconds = 100)
     {
+        snapshotAt = 0;
         if (!IsWindowAvailable(window) || !GetWindowRect(window, out bounds)) return null;
         int width = bounds.Right - bounds.Left, height = bounds.Bottom - bounds.Top;
         if (width <= 0 || height <= 0 || (long)width * height > SnapshotPixelBudget)
         {
             trayCoverage?.Add(bounds);
             AddScreenCoverage(GetWindowCoverage(window, width, height), bounds, windowCoverage);
-            return CaptureWindowSliceUncached(window, bounds, target);
+            var uncached = CaptureWindowSliceUncached(window, bounds, target);
+            if (uncached != null) snapshotAt = Environment.TickCount64;
+            return uncached;
         }
         WindowSnapshot? snapshot;
         WindowSnapshot? resizedPrevious = null;
@@ -124,7 +127,9 @@ internal static partial class WindowBackdropCapture
             }
             else
             {
-                snapshot = new WindowSnapshot { Width = width, Height = height, Pixels = initial, Coverage = coverage, Updated = now, Used = now };
+                long sampledAt = Environment.TickCount64;
+                snapshot = new WindowSnapshot { Width = width, Height = height, Pixels = initial, Coverage = coverage,
+                    Updated = sampledAt, PixelsUpdated = sampledAt, Used = now };
                 lock (snapshotLock)
                 {
                     snapshots.Remove(window);
@@ -148,12 +153,17 @@ internal static partial class WindowBackdropCapture
         lock (snapshotLock)
         {
             snapshot.Used = now;
-            if (!snapshot.Refreshing && now - snapshot.Updated >= minimumRefreshMilliseconds)
+            // Request one early confirmation after a black/clear edge, then resume normal pacing.
+            bool probe = snapshot.ModeProbePending && windowCoverage != null;
+            int refreshAfter = probe ? Math.Min(20, minimumRefreshMilliseconds) : minimumRefreshMilliseconds;
+            if (!snapshot.Refreshing && now - snapshot.Updated >= refreshAfter)
             {
                 snapshot.Refreshing = true;
+                if (probe) snapshot.ModeProbePending = false;
                 var pending = snapshot;
                 _ = Task.Run(() =>
                 {
+                    bool notifyModeProbe = false;
                     try
                     {
                         byte[]? fresh = null;
@@ -161,6 +171,17 @@ internal static partial class WindowBackdropCapture
                         lock (pending.PrintLock)
                             if (IsWindowAvailable(window) && GetWindowRect(window, out Rect current) && current.Right - current.Left == width && current.Bottom - current.Top == height)
                                 fresh = CaptureShapedWindow(window, current, pending.Spare, out coverage);
+                        long sampledAt = Environment.TickCount64;
+                        bool changed = false;
+                        if (fresh != null && windowCoverage != null && pending.Width == width && pending.Height == height &&
+                            Intersect(bounds, target, out var crop))
+                        {
+                            int x = crop.Left - bounds.Left, y = crop.Top - bounds.Top;
+                            int w = crop.Right - crop.Left, h = crop.Bottom - crop.Top;
+                            bool wasBlack = BlackBoxCutoutDetector.IsInteriorPureBlack(pending.Pixels, width, height, x, y, w, h, out _);
+                            bool isBlack = BlackBoxCutoutDetector.IsInteriorPureBlack(fresh, width, height, x, y, w, h, out _);
+                            changed = wasBlack != isBlack;
+                        }
                         lock (snapshotLock)
                         {
                             if (fresh != null && IsWindowAvailable(window) && snapshots.TryGetValue(window, out var existing) && ReferenceEquals(existing, pending))
@@ -168,12 +189,16 @@ internal static partial class WindowBackdropCapture
                                 pending.Spare = pending.Pixels;
                                 pending.Pixels = fresh;
                                 pending.Coverage = coverage;
+                                pending.PixelsUpdated = sampledAt;
+                                pending.ModeProbePending |= changed;
+                                notifyModeProbe = changed || probe;
                             }
-                            pending.Updated = Environment.TickCount64;
+                            pending.Updated = sampledAt;
                         }
                     }
                     catch (Exception ex) when (FeatureFaultBoundary.IsRecoverable(ex)) { }
                     finally { lock (snapshotLock) pending.Refreshing = false; }
+                    if (notifyModeProbe) CompositorWindowCapture.NotifyContentChanged();
                 });
             }
         }
@@ -184,6 +209,7 @@ internal static partial class WindowBackdropCapture
         {
             snapPixels = snapshot.Pixels;
             snapCoverage = snapshot.Coverage;
+            snapshotAt = snapshot.PixelsUpdated;
             snapW = snapshot.Width;
             snapH = snapshot.Height;
         }

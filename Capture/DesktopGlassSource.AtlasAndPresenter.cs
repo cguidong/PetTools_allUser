@@ -168,7 +168,11 @@ internal sealed partial class DesktopGlassSource
         displayedX = outOfAtlas ? int.MinValue : x; displayedY = y; displayedWidth = w; displayedHeight = h; displayedVersion = atlasVersion;
         FrameCount++;
         long appearanceStarted = GlassProfile.Timestamp();
-        if (FrameCount <= 2 || (!visualDrag && MotionClock >= backgroundMotionUntil))
+        if (TryFinishGlassRestore())
+        {
+            lastAppearanceAtlasVersion = atlasVersion;
+        }
+        else if (FrameCount <= 2 || (!visualDrag && MotionClock >= backgroundMotionUntil))
         {
             lastAppearanceAtlasVersion = atlasVersion;
             FrameUpdated?.Invoke();

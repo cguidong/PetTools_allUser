@@ -6,7 +6,7 @@
     and release package integrity (Inno Setup EXE + SHA256, Store MSIX/MSIXUPLOAD).
 #>
 param(
-    [string]$ExpectedVersion = "1.1.89",
+    [string]$ExpectedVersion = "1.1.91",
     [string]$InstallerOutDir = "D:\Pet\installer-out",
     [string]$PublishDir = "$PSScriptRoot\..\publish",
     [string]$StoreOutDir = "$PSScriptRoot\..\bin\StorePackages",

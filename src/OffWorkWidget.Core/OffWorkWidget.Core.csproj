@@ -5,9 +5,9 @@
     <Nullable>enable</Nullable>
     <RootNamespace>OffWorkWidget</RootNamespace>
     <AssemblyName>OffWorkWidget.Core</AssemblyName>
-    <Version>1.1.89</Version>
-    <AssemblyVersion>1.1.89.0</AssemblyVersion>
-    <FileVersion>1.1.89.0</FileVersion>
+    <Version>1.1.91</Version>
+    <AssemblyVersion>1.1.91.0</AssemblyVersion>
+    <FileVersion>1.1.91.0</FileVersion>
   </PropertyGroup>
 
   <ItemGroup>

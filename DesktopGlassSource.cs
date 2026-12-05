@@ -73,8 +73,16 @@ internal sealed partial class DesktopGlassSource : IDisposable
     int captureGeneration, pendingStreak, activeCaptureWorkers;
     int hardwareReprobeFailures;
     bool usingOcclusionFallback;
-    int consecutiveCleanCaptureFrames;
-    int consecutiveOcclusionFrames;
+    long glassModeCandidateSince = -1;
+    long glassModeCandidateSnapshot;
+    bool glassRestoreConfirmed;
+
+    const int GlassModeProbeInterval = 20;
+    const int GlassEnterStableMilliseconds = 18;
+    const int GlassRestoreStableMilliseconds = 24;
+    bool GlassModeConfirmationPending => glassModeCandidateSince >= 0 && !glassRestoreConfirmed;
+    int IdleWindowCaptureInterval(bool live) => GlassModeConfirmationPending ? GlassModeProbeInterval
+        : usingOcclusionFallback || !live ? CaptureInterval : LiveIdleInterval;
     long pendingSince;
     string? pendingReason;
     bool pendingHoldLogged;
@@ -264,6 +272,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
 
     internal void NotifyDisplayOrGpuReset()
     {
+        ResetGlassModeConfirmation();
         if (disposed) return;
         hardwareReprobeFailures = 0;
         RefreshDisplayMetrics();
@@ -370,6 +379,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
         pendingHoldLogged = false;
         pendingFillLogged = false;
         pendingStreak = 0;
+        ResetGlassModeConfirmation();
         SyncWin10TimerPrecision(false);
         timer.Stop();
         RestRendering();
@@ -720,7 +730,8 @@ internal sealed partial class DesktopGlassSource : IDisposable
             if (!visualDrag && !preparingWindowMove && !followMovingHost && !DragPending && !win10LiveNow &&
                 !inFlight && Volatile.Read(ref backgroundFrameWanted) == 0 && Volatile.Read(ref windowMotionDirty) == 0 &&
                 (atlas == null || (uploadedVersion == atlasVersion && uploadedIsFullAtlas == visualDrag && presenter?.HasPublishedSurface == true)) &&
-                pendingSince == 0 && MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
+                pendingSince == 0 && !GlassModeConfirmationPending &&
+                MotionClock >= backgroundMotionUntil && NeedsAnimation?.Invoke() != true)
             {
                 if (atlas != null && lastAppearanceAtlasVersion != atlasVersion)
                 {
@@ -731,7 +742,7 @@ internal sealed partial class DesktopGlassSource : IDisposable
                 {
                     int restMs = ScreenCaptureExperiment.Enabled
                         ? CaptureInterval
-                        : (atlas?.LiveUpdates == true ? LiveIdleInterval : CaptureInterval);
+                        : IdleWindowCaptureInterval(atlas?.LiveUpdates == true);
                     timer.Interval = TimeSpan.FromMilliseconds(restMs);
                 }
                 RestRendering();

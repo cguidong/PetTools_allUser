@@ -144,7 +144,8 @@ internal sealed partial class DesktopGlassSource
         {
             // During active drag on Win10, reuse the uploaded atlas at full native Hz via GPU transform
             // until the card approaches the velocity-scaled prefetch runway or live refresh window elapses.
-            if (followMovingHost && atlas != null && !atlas.PendingRegion && AtlasCovers(x, y, w, h))
+            if (!GlassModeConfirmationPending && followMovingHost && atlas != null &&
+                !atlas.PendingRegion && AtlasCovers(x, y, w, h))
             {
                 bool comfortablyInside = GlassDragPrefetchPolicy.IsComfortablyInside(
                     x, y, w, h, atlasX, atlasY, atlas.Width, atlas.Height,
@@ -155,7 +156,7 @@ internal sealed partial class DesktopGlassSource
                     return false;
             }
         }
-        else if (followMovingHost && hasCapturedSceneStamp && atlas != null && !atlas.PendingRegion &&
+        else if (!GlassModeConfirmationPending && followMovingHost && hasCapturedSceneStamp && atlas != null && !atlas.PendingRegion &&
             AtlasCovers(x, y, w, h) && Volatile.Read(ref windowMotionDirty) == 0 &&
             now >= Volatile.Read(ref layoutBurstUntil) &&
             CompositorWindowCapture.Revision == capturedContentRevision)
@@ -233,6 +234,8 @@ internal sealed partial class DesktopGlassSource
         var activePresenter = presenter;
         bool atlasMissingCard = !AtlasCovers(x, y, w, h);
         int pendingGraceMs = (visualDrag && atlasMissingCard) ? DragPendingFillAfterMilliseconds : PendingFillAfterMilliseconds;
+        if (!visualDrag && pendingReason?.StartsWith("empty-wgc:", StringComparison.Ordinal) == true)
+            pendingGraceMs = 80;
         int metricsIntervalMs = visualDrag ? DragMetricsRefreshMilliseconds : MetricsRefreshMilliseconds;
         bool metricsElapsed = lastMetricsAt == 0 || MotionClock - lastMetricsAt >= metricsIntervalMs;
 
@@ -258,7 +261,7 @@ internal sealed partial class DesktopGlassSource
             MovingScene = movingScene,
             InBlockingCooldown = inBlockingCooldown,
             AvoidBlockingSources = movingScene || preparingWindowMove || MotionClock < backgroundLayoutUntil || inBlockingCooldown,
-            CapturedStamp = hasCapturedSceneStamp,
+            CapturedStamp = hasCapturedSceneStamp && !GlassModeConfirmationPending,
             PreviousLayout = capturedLayoutStamp,
             PreviousContent = capturedContentRevision,
             StartingContentRevision = CompositorWindowCapture.Revision,
@@ -375,47 +378,7 @@ internal sealed partial class DesktopGlassSource
         }
 
         UpdatePendingState(frame);
-        bool prevOcclusionFallback = usingOcclusionFallback;
-        bool nextOcclusionFallback;
-        if (captured.UsedOcclusionFallback)
-        {
-            consecutiveCleanCaptureFrames = 0;
-            consecutiveOcclusionFrames++;
-            // Enter transparent fallback immediately on initial startup/recovery or after 2 consecutive
-            // occluded/dead-black frames so a 1-frame mid-switch capture hiccup never causes a visual flash.
-            nextOcclusionFallback = prevOcclusionFallback || FrameCount <= 2 || consecutiveOcclusionFrames >= 2;
-        }
-        else if (!prevOcclusionFallback)
-        {
-            consecutiveCleanCaptureFrames = 0;
-            consecutiveOcclusionFrames = 0;
-            nextOcclusionFallback = false;
-        }
-        else if (frame.PendingRegion)
-        {
-            consecutiveCleanCaptureFrames = 0;
-            nextOcclusionFallback = true;
-        }
-        else
-        {
-            consecutiveOcclusionFrames = 0;
-            consecutiveCleanCaptureFrames++;
-            if (consecutiveCleanCaptureFrames >= 3)
-            {
-                consecutiveCleanCaptureFrames = 0;
-                nextOcclusionFallback = false;
-            }
-            else
-            {
-                nextOcclusionFallback = true;
-            }
-        }
-        bool occlusionFallbackChanged = nextOcclusionFallback != prevOcclusionFallback;
-        if (occlusionFallbackChanged)
-        {
-            usingOcclusionFallback = nextOcclusionFallback;
-            try { App.RecordEvent(nextOcclusionFallback ? "glass-mode=pure-transparent-fallback" : "glass-mode=liquid-glass-restored"); } catch { }
-        }
+        bool enteredTransparentMode = ConfirmGlassMode(captured.UsedOcclusionFallback, frame.PendingRegion, frame.PrintSnapshotTimestamp);
         lastCaptureCompletedUtc = DateTime.UtcNow;
         blockingCooldown = BlockingCooldownMilliseconds;
         lastPublishAt = MotionClock;
@@ -502,12 +465,68 @@ internal sealed partial class DesktopGlassSource
                 MetricsUpdated?.Invoke();
             }
         }
-        if (occlusionFallbackChanged)
+        if (enteredTransparentMode)
+        {
             FrameUpdated?.Invoke();
+            App.RecordEvent("glass-mode=pure-transparent-fallback");
+        }
+        if (glassRestoreConfirmed &&
+            (displayedX != latestX || displayedY != latestY || displayedWidth != latestWidth ||
+             displayedHeight != latestHeight || !TryFinishGlassRestore())) WakeRendering();
+    }
+
+    bool ConfirmGlassMode(bool occluded, bool pendingRegion, long snapshotAt)
+    {
+        // A contrary or incomplete sample cancels the candidate. Waiting a short
+        // elapsed time makes confirmation independent of the capture/display rate.
+        if (occluded == usingOcclusionFallback || (!occluded && pendingRegion))
+        {
+            ResetGlassModeConfirmation();
+            return false;
+        }
+        if (glassRestoreConfirmed) return false;
+        long now = MotionClock;
+        if (glassModeCandidateSince < 0)
+        {
+            glassModeCandidateSince = now;
+            glassModeCandidateSnapshot = snapshotAt;
+        }
+        // Multiple crops from the same PrintWindow bitmap are still one observation.
+        if ((!occluded || IsReady) && snapshotAt > 0 && snapshotAt <= glassModeCandidateSnapshot) return false;
+        if (!occluded)
+        {
+            glassRestoreConfirmed = now - glassModeCandidateSince >= GlassRestoreStableMilliseconds;
+            return false;
+        }
+        if (IsReady && now - glassModeCandidateSince < GlassEnterStableMilliseconds) return false;
+        ResetGlassModeConfirmation();
+        usingOcclusionFallback = true;
+        return true;
+    }
+
+    void ResetGlassModeConfirmation()
+    {
+        glassModeCandidateSince = -1;
+        glassModeCandidateSnapshot = 0;
+        glassRestoreConfirmed = false;
+    }
+
+    bool TryFinishGlassRestore()
+    {
+        // Never uncover the last occlusion texture while a clean frame is still queued.
+        if (!glassRestoreConfirmed || LastError != null || uploadedVersion != atlasVersion ||
+            uploadedIsFullAtlas != visualDrag || displayedX == int.MinValue ||
+            presenter?.HasPublishedSurface != true) return false;
+        ResetGlassModeConfirmation();
+        usingOcclusionFallback = false;
+        FrameUpdated?.Invoke();
+        App.RecordEvent("glass-mode=liquid-glass-restored");
+        return true;
     }
 
     void HandleFailedCaptureFrame(WindowBackdropCapture.Frame frame)
     {
+        ResetGlassModeConfirmation();
         if (!frame.PendingRegion)
         {
             bool wasReady = LastError == null;
@@ -570,7 +589,7 @@ internal sealed partial class DesktopGlassSource
         {
             var interval = TimeSpan.FromMilliseconds(ScreenCaptureExperiment.Enabled
                 ? (DxgiDesktopCapture.IsActive ? 33 : CaptureInterval)
-                : (frame.LiveUpdates ? LiveIdleInterval : CaptureInterval));
+                : IdleWindowCaptureInterval(frame.LiveUpdates));
             if (timer.Interval != interval) timer.Interval = interval;
         }
     }
@@ -594,8 +613,10 @@ internal sealed partial class DesktopGlassSource
             }
             return;
         }
-        if (Volatile.Read(ref backgroundFrameWanted) == 0 || disposed || frozen || paused || !IsActive)
-            return;
+        if (disposed || frozen || paused || !IsActive) return;
+        if (GlassModeConfirmationPending && timer.Interval.TotalMilliseconds > GlassModeProbeInterval)
+            timer.Interval = TimeSpan.FromMilliseconds(GlassModeProbeInterval);
+        if (Volatile.Read(ref backgroundFrameWanted) == 0) return;
 
         bool needsFollowUp =
             (followMovingHost && (!TryGetRenderBounds(out int cx, out int cy, out int cw, out int ch) || !AtlasCovers(cx, cy, cw, ch))) ||

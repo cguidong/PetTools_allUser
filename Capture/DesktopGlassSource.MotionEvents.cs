@@ -191,7 +191,7 @@ internal sealed partial class DesktopGlassSource
         {
             int idle = ScreenCaptureExperiment.Enabled
                 ? (atlas.LiveUpdates || ScreenCaptureExperiment.IsLiveActive ? motionInterval : CaptureInterval)
-                : (atlas.LiveUpdates ? LiveIdleInterval : CaptureInterval);
+                : IdleWindowCaptureInterval(atlas.LiveUpdates);
             if ((int)timer.Interval.TotalMilliseconds != idle) timer.Interval = TimeSpan.FromMilliseconds(idle);
             if (inFlight || layoutProbeInFlight || now - lastLayoutProbe < IdleLayoutProbeInterval) return;
         }
@@ -223,7 +223,7 @@ internal sealed partial class DesktopGlassSource
         }
         else
         {
-            int idleInterval = atlas?.LiveUpdates == true ? LiveIdleInterval : CaptureInterval;
+            int idleInterval = IdleWindowCaptureInterval(atlas?.LiveUpdates == true);
             if ((int)timer.Interval.TotalMilliseconds != idleInterval)
                 timer.Interval = TimeSpan.FromMilliseconds(idleInterval);
         }

@@ -121,6 +121,13 @@ namespace OffWorkWidget
         public double X = -1;
         public double Y = -1;
         public string UpdateLastAttemptUtc = "";
+        public int UpdateCheckFailureCount;
+        public string StoreUpdateLastAttemptUtc = "";
+        public int StoreUpdateCheckFailureCount;
+        public string StoreUpdateAvailableForVersion = "";
+        public string IgnoredUpdateVersion = "";
+        public string CachedStoreUpdateVersion = "";
+        public string IgnoredStoreUpdateVersion = "";
         public string CachedUpdateVersion = "";
         public string CachedUpdateTag = "";
         public string CachedUpdateNotes = "";

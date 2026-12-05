@@ -141,6 +141,12 @@ internal static partial class CompositorWindowCapture
     internal static event Action? ContentChanged;
     internal static string? LastError => Volatile.Read(ref lastError);
 
+    internal static void NotifyContentChanged()
+    {
+        Interlocked.Increment(ref revision);
+        ContentChanged?.Invoke();
+    }
+
     static bool PixelsEqualFast(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
     {
         if (a.Length != b.Length) return false;

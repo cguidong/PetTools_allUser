@@ -192,3 +192,11 @@ QA 实际安装：卸载列表显示“下班倒计时 1.0.8 清透”，Display
 - 仓库已内置现成的 Cloudflare Worker 代理脚本：`installer/cloudflare-worker-proxy.js`（严格限制仅转发 `chguidong/PetTools_Installer_Release` 的最新 Release 元数据与 `.exe`/`.exe.sha256` 下载，并对 `/api/latest` 开启 5 分钟边缘缓存）。
 - 部署后将绑定的自定义域名（如 `https://update.yourdomain.com`）填入 `AppUpdateService.cs` 的 `UpdateProxyBaseUrl` 常量；客户端将**优先走代理加速，代理异常时自动回退直连 GitHub**，且下载完成后均强制执行本地 SHA-256 校验。
 - 本地未重新编译前也可通过环境变量 `OFFWORKWIDGET_UPDATE_PROXY_URL=https://update.yourdomain.com` 抢先测试代理链路。
+
+## 商城版忽略版本提示的发布同步
+
+商城审核通过且该版本已向用户开放后，将仓库根目录 store-release.json 中的 version 更新为商城包的四段版本号，并将 published 设为 true，然后提交到 cguidong/PetTools_allUser 的“透明与玻璃”分支。程序通过公开的 raw.githubusercontent.com 地址读取此文件，先向 Microsoft Store 确认可用更新，再用文件中的版本区分被忽略版本和下一版。
+
+准备下一次构建时，公共文件保留当前已上线的版本信息，等下一版商城正式开放后再替换。仅构建或提交审核均不能标记为已上线。当前文件 published=false，表示尚未登记商城上线版本。发布前须在未登录状态验证该文件可以公开读取，并核对版本与商城实际可用包一致。
+
+独立版继续使用发布接口中的版本号。两个渠道均支持“忽略此版本”，手动检查会取消本渠道的忽略状态。商城版本信息缺失或不可用时，程序保留微软确认的更新提示；未取得目标版本时隐藏忽略按钮。

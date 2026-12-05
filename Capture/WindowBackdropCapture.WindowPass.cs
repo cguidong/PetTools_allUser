@@ -28,6 +28,7 @@ internal static partial class WindowBackdropCapture
         internal bool PendingRegion;
         internal bool UsedOcclusionFallback;
         internal bool? OccludedDarkHint;
+        internal long PrintSnapshotTimestamp;
 
         internal CapturePassContext(IntPtr excludedHandle, Rect target, int width, int height,
             byte[] output, byte[]? sliceBuffer, bool preservePendingScene,
@@ -396,8 +397,10 @@ internal static partial class WindowBackdropCapture
         int refreshMs = !AllowBorderlessWgc
             ? (ctx.AvoidBlockingSources ? 48 : Math.Clamp(CompositorWindowCapture.TargetFrameIntervalMs * 2, 16, 48))
             : ((StoreEnvironment.IsPackaged || ctx.AvoidBlockingSources) ? 160 : 80);
-        byte[]? slice = CaptureWindowSlice(window, layer.Bounds, ctx.Target, ctx.SliceBuffer, trayCoverage, windowCoverage,
-            minimumRefreshMilliseconds: refreshMs);
+        byte[]? slice = CaptureWindowSlice(window, layer.Bounds, ctx.Target, out long snapshotAt,
+            ctx.SliceBuffer, trayCoverage, windowCoverage, minimumRefreshMilliseconds: refreshMs);
+        if (slice != null && snapshotAt > 0)
+            ctx.PrintSnapshotTimestamp = ctx.PrintSnapshotTimestamp == 0 ? snapshotAt : Math.Min(ctx.PrintSnapshotTimestamp, snapshotAt);
         // PrintWindow supplies BGR pixels, but its alpha byte is undefined.
         if (slice != null && Intersect(ctx.Target, layer.NativeHit, out var screenCrop) &&
             IsBlackCapture(slice, ctx.Width, new Rect(screenCrop.Left - ctx.Target.Left, screenCrop.Top - ctx.Target.Top,

@@ -252,6 +252,13 @@ public sealed partial class MainWindow
             X = s.X,
             Y = s.Y,
             UpdateLastAttemptUtc = s.UpdateLastAttemptUtc,
+            UpdateCheckFailureCount = s.UpdateCheckFailureCount,
+            StoreUpdateLastAttemptUtc = s.StoreUpdateLastAttemptUtc,
+            StoreUpdateCheckFailureCount = s.StoreUpdateCheckFailureCount,
+            StoreUpdateAvailableForVersion = s.StoreUpdateAvailableForVersion,
+            IgnoredUpdateVersion = s.IgnoredUpdateVersion,
+            CachedStoreUpdateVersion = s.CachedStoreUpdateVersion,
+            IgnoredStoreUpdateVersion = s.IgnoredStoreUpdateVersion,
             CachedUpdateVersion = s.CachedUpdateVersion,
             CachedUpdateTag = s.CachedUpdateTag,
             CachedUpdateNotes = s.CachedUpdateNotes,
@@ -326,7 +333,7 @@ public sealed partial class MainWindow
     internal async Task ExportDiagnosticsBundleAsync(string destinationZipPath)
     {
         if (exiting || disposed) throw new InvalidOperationException("应用正在退出。");
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.89";
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.91";
         string displaySummary = GetCurrentDisplayTopologyKey();
         var hw = HardwareCapabilityProbe.Current;
         string gpuSummary = $"HasHardwareGpu={hw.HasHardwareGpu}, Discrete={hw.IsDiscreteGpu}, Tier={hw.Tier}, RamMb={hw.TotalRamMb}";
@@ -357,7 +364,7 @@ public sealed partial class MainWindow
         try
         {
             await privacy.CreatePortableBackupDbAsync(tempPortableDb);
-            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.89";
+            string ver = updateService?.CurrentVersionDisplay ?? "v1.1.91";
             await Task.Run(() => DataBackupService.ExportBackup(dataFolder, destinationZipPath, ver, overridePrivacyDbPath: tempPortableDb));
         }
         finally
@@ -376,7 +383,7 @@ public sealed partial class MainWindow
         await Task.Run(() => WriteSettingsSnapshot(snapshot, dataFolder, rev));
         await FlushActivityCoinsForExitAsync();
         await privacy.CheckpointForBackupAsync();
-        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.89";
+        string ver = updateService?.CurrentVersionDisplay ?? "v1.1.91";
         var result = await Task.Run(() => DataBackupService.StageRestore(sourceZipPath, dataFolder, ver));
         if (result.Valid)
         {

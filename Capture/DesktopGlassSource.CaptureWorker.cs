@@ -360,7 +360,7 @@ internal sealed partial class DesktopGlassSource
         // Unified Win10 & Win11 anti-dead-black guard (covers DRM hardware-protected video,
         // Win10 PrintWindow/hardware-accelerated black frames, remote virtual displays, and Store WGC blocks):
         // whenever >= 99.5% of the card interior is dead pure black, trigger 100% DWM transparent fallback.
-        bool usedDeadBlackFallback = false;
+        bool? deadBlackDarkHint = null;
         if (!blackBoxCutout && fresh.Success && !fresh.IsDirectGpu && fresh.PixelsBGRA.Length >= byteCount)
         {
             int cardOffX = req.CardX - req.Left;
@@ -370,8 +370,10 @@ internal sealed partial class DesktopGlassSource
                     cardOffX, cardOffY, req.CardWidth, req.CardHeight, out double deadBlackRatio) &&
                 deadBlackRatio >= 0.995)
             {
-                usedDeadBlackFallback = true;
-                bool preferDark = WindowBackdropCapture.PreferDarkOcclusion;
+                bool preferDark = fresh.OccludedDarkHint ??
+                    (fresh.SourceWindows.Length == 1 && WindowBackdropCapture.TryProbeWindowDarkMode(fresh.SourceWindows[0], out bool windowDark)
+                        ? windowDark : WindowBackdropCapture.PreferDarkOcclusion);
+                deadBlackDarkHint = preferDark;
                 byte r = preferDark ? (byte)48 : (byte)243;
                 byte g = preferDark ? (byte)52 : (byte)245;
                 byte b = preferDark ? (byte)60 : (byte)248;
@@ -385,12 +387,10 @@ internal sealed partial class DesktopGlassSource
                 }
             }
         }
-        bool usedOcclusionFallback = fresh.UsedOcclusionFallback || usedDeadBlackFallback;
+        bool usedOcclusionFallback = fresh.UsedOcclusionFallback || deadBlackDarkHint.HasValue;
         if (usedOcclusionFallback)
         {
-            bool darkScene = usedDeadBlackFallback
-                ? WindowBackdropCapture.PreferDarkOcclusion
-                : (fresh.OccludedDarkHint ?? WindowBackdropCapture.PreferDarkOcclusion);
+            bool darkScene = deadBlackDarkHint ?? fresh.OccludedDarkHint ?? WindowBackdropCapture.PreferDarkOcclusion;
             double syntheticLum = darkScene ? 0.14 : 0.88;
             analysis = new Metrics(syntheticLum, syntheticLum, syntheticLum, darkScene);
         }

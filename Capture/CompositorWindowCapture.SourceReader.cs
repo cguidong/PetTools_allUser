@@ -89,11 +89,7 @@ internal static partial class CompositorWindowCapture
             {
                 lock (gate) { retryAfter.Remove(Handle); }
             }
-            if (notifyDirectGpu)
-            {
-                Interlocked.Increment(ref revision);
-                ContentChanged?.Invoke();
-            }
+            if (notifyDirectGpu) NotifyContentChanged();
             if (failedEx != null) Fail(failedEx, deferRelease: true);
         }
 
@@ -226,8 +222,7 @@ internal static partial class CompositorWindowCapture
                                         if (changed)
                                         {
                                             Volatile.Write(ref contentActiveUntil, Environment.TickCount64 + 600);
-                                            Interlocked.Increment(ref revision);
-                                            ContentChanged?.Invoke();
+                                            NotifyContentChanged();
                                         }
                                         break;
                                     }

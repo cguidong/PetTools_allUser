@@ -17,6 +17,7 @@ internal static partial class WindowBackdropCapture
         internal bool PendingRegion { get; init; }
         internal bool UsedOcclusionFallback { get; init; }
         internal bool? OccludedDarkHint { get; init; }
+        internal long PrintSnapshotTimestamp { get; init; }
         internal bool LiveUpdates { get; init; }
         internal int ScreenX { get; init; }
         internal int ScreenY { get; init; }
@@ -206,7 +207,8 @@ internal static partial class WindowBackdropCapture
                 LayoutStamp = sceneLayout,
                 PendingRegion = ctx.PendingRegion,
                 UsedOcclusionFallback = ctx.UsedOcclusionFallback,
-                OccludedDarkHint = ctx.OccludedDarkHint
+                OccludedDarkHint = ctx.OccludedDarkHint,
+                PrintSnapshotTimestamp = ctx.PrintSnapshotTimestamp
             };
         }
         catch (Exception exception)

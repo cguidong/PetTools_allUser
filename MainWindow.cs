@@ -398,8 +398,10 @@ public sealed partial class MainWindow : Window
             dataFolder,
             settings,
             () => DispatcherQueue.TryEnqueue(() => { if (!disposed && !exiting) Save(false); }),
-            () => DispatcherQueue.TryEnqueue(() => { exitReason = "in-app-update"; Exit(); }));
-        if (!smoke && !StoreEnvironment.IsPackaged) updateService.StartBackgroundSchedule();
+            () => DispatcherQueue.TryEnqueue(() => { exitReason = "in-app-update"; Exit(); }),
+            storeUpdateQuery: StoreEnvironment.IsPackaged
+                ? ct => StoreEnvironment.CheckForUpdatesAsync(hwnd, DispatcherQueue, ct) : null);
+        if (!smoke) updateService.StartBackgroundSchedule();
         settings.Salary = privacy.LoadSalary(); settings.HideAmount = true;
         if (wishAnchorRepaired) Save();
         emittedCoins = privacy.CoinCount;
@@ -510,7 +512,7 @@ public sealed partial class MainWindow : Window
             statsAppearanceClock.IsRunning || glassAppearanceClock.IsRunning;
         desktopSource.MetricsUpdated = UpdateAppearance;
         desktopSource.GpuDeviceRecovered = () => ScheduleDwmTransparencyRecovery(recreateGlassBrush: true);
-        desktopSource.BeforeRender = () => { UpdateDragFrame(); UpdateScalePreviewBounds(rendering: true); UpdateStatsTransition(); UpdateTextTransition(); UpdateGlassTransition(); };
+        desktopSource.BeforeRender = () => { UpdateDragFrame(); UpdateScalePreviewBounds(rendering: true); UpdateTextTransition(); UpdateStatsTransition(); UpdateGlassTransition(); };
         surface.Loaded += (_, __) => UpdateRenderViewport();
         hostSurface.Loaded += (_, __) => BeginStartupReveal();
         surface.LayoutUpdated += (_, __) => analysisRegionsDirty = true;

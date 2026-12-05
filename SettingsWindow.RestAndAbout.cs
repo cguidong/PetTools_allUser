@@ -61,11 +61,6 @@ namespace OffWorkWidget.WinUI
             checkNowButton.Click += (_, __) =>
             {
                 PopSpringElement(checkNowButton);
-                if (StoreEnvironment.IsPackaged)
-                {
-                    _ = Windows.System.Launcher.LaunchUriAsync(new Uri("ms-windows-store://updates"));
-                    return;
-                }
                 if (updateService == null) return;
                 _ = updateService.CheckForUpdatesManuallyAsync();
             };
@@ -157,6 +152,21 @@ namespace OffWorkWidget.WinUI
                 _ = updateService.StartUpdateAsync();
             };
             updateCardStack.Children.Add(updateButton);
+            var ignoreUpdateButton = new Button
+            {
+                Content = "忽略此版本", Height = 30, MinWidth = 96,
+                HorizontalAlignment = HorizontalAlignment.Left,
+                Padding = new Thickness(12, 0, 12, 0),
+                CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(0),
+                Background = inputBackgroundBrush, Foreground = subInkBrush,
+                FontSize = 12, FontWeight = Microsoft.UI.Text.FontWeights.Medium,
+                Visibility = Visibility.Collapsed
+            };
+            ignoreUpdateButton.Resources.SetResource("ButtonBackgroundPointerOver", timeHoverBrush);
+            ignoreUpdateButton.Resources.SetResource("ButtonBackgroundPressed", timePressedBrush);
+            ToolTipService.SetToolTip(ignoreUpdateButton, "隐藏这一版的提示，后台继续检查；下一版发布后再提醒。");
+            ignoreUpdateButton.Click += (_, __) => updateService?.IgnoreAvailableUpdate();
+            updateCardStack.Children.Add(ignoreUpdateButton);
 
             var updateCard = new Border
             {
@@ -642,8 +652,47 @@ namespace OffWorkWidget.WinUI
                 currentLogPath = snap.FailureLogPath;
 
                 bool hasUpdate = snap.AvailableUpdate != null;
+                if (StoreEnvironment.IsPackaged)
+                {
+                    bool storeChecking = snap.Phase == UpdatePhase.Checking;
+                    bool storeError = !string.IsNullOrWhiteSpace(snap.ErrorMessage);
+                    summaryText.Text = snap.CurrentVersion + (snap.StoreUpdateAvailable ? " · 商城有可用更新" : "");
+                    summaryText.Foreground = snap.StoreUpdateAvailable ? accentBlue : subInkBrush;
+                    checkNowButton.Content = storeChecking ? "检查中…" : "检查更新";
+                    checkNowButton.IsEnabled = !storeChecking;
+                    upToDateHint.Text = storeChecking ? "正在检查 Microsoft Store 更新…" :
+                        string.IsNullOrWhiteSpace(snap.StatusMessage) ? "由 Microsoft Store 托管更新，后台将定期检查" : snap.StatusMessage;
+                    upToDateHint.Visibility = Visibility.Visible;
+                    updateCard.Visibility = snap.StoreUpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
+                    newVersionLabel.Text = string.IsNullOrEmpty(snap.StoreUpdateVersion)
+                        ? "Microsoft Store 有可用更新" : "发现新版本 v" + snap.StoreUpdateVersion;
+                    ignoreUpdateButton.Visibility = !string.IsNullOrEmpty(snap.StoreUpdateVersion)
+                        ? Visibility.Visible : Visibility.Collapsed;
+                    ignoreUpdateButton.IsEnabled = snap.CanIgnoreUpdate;
+                    sizeLabel.Text = "";
+                    notesText.Text = "前往 Microsoft Store 查看版本说明并更新。";
+                    updateButton.Content = "前往商城更新";
+                    updateButton.IsEnabled = !storeChecking;
+                    progressPanel.Visibility = cancelDownloadButton.Visibility = Visibility.Collapsed;
+                    errorBanner.Visibility = storeError ? Visibility.Visible : Visibility.Collapsed;
+                    errorText.Text = snap.ErrorMessage ?? "";
+                    retryButton.Visibility = openLogButton.Visibility = Visibility.Collapsed;
+                    if (headerUpdateButton != null)
+                    {
+                        headerUpdateButton.Visibility = snap.StoreUpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
+                        headerUpdateButton.IsEnabled = !storeChecking;
+                        if (headerUpdateDot != null)
+                            headerUpdateDot.Visibility = snap.StoreUpdateAvailable ? Visibility.Visible : Visibility.Collapsed;
+                        string tip = "商城有可用更新，点击前往 Microsoft Store";
+                        ToolTipService.SetToolTip(headerUpdateButton, tip);
+                        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(headerUpdateButton, tip);
+                    }
+                    return;
+                }
                 bool checking = snap.Phase == UpdatePhase.Checking;
                 bool busy = snap.Phase is UpdatePhase.Downloading or UpdatePhase.Verifying or UpdatePhase.PreparingInstall;
+                ignoreUpdateButton.Visibility = hasUpdate ? Visibility.Visible : Visibility.Collapsed;
+                ignoreUpdateButton.IsEnabled = snap.CanIgnoreUpdate;
                 bool hasError = !string.IsNullOrWhiteSpace(snap.ErrorMessage);
 
                 if (checking)
@@ -757,21 +806,7 @@ namespace OffWorkWidget.WinUI
                 }
             }
 
-            if (StoreEnvironment.IsPackaged)
-            {
-                summaryText.Text = updateService?.CurrentVersionDisplay ?? "Microsoft Store 版";
-                summaryText.Foreground = subInkBrush;
-                upToDateHint.Text = "已由 Microsoft Store 托管自动更新";
-                upToDateHint.Visibility = Visibility.Visible;
-                checkNowButton.Content = "商店更新";
-                checkNowButton.Visibility = Visibility.Visible;
-                checkNowButton.IsEnabled = true;
-                updateCard.Visibility = Visibility.Collapsed;
-                errorBanner.Visibility = Visibility.Collapsed;
-                if (headerUpdateButton != null)
-                    headerUpdateButton.Visibility = Visibility.Collapsed;
-            }
-            else if (updateService != null)
+            if (updateService != null)
             {
                 ApplySnapshot(updateService.GetSnapshot());
                 void OnStateChanged(UpdateUiSnapshot snap)
